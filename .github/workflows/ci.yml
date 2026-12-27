@@ -90,16 +90,17 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Concurrent Windows jobs must not publish different builds to the same cache.
-          key: ${{ matrix.suite == 'windows-clippy' && 'clippy' || '' }}
+          # Both Windows jobs restore the same dependencies. Only one publishes.
+          save-if: ${{ matrix.suite != 'windows-clippy' }}
       - if: matrix.suite == 'ubuntu-latest'
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: nextest, mold
-      - if: matrix.suite == 'windows-latest'
+      - if: matrix.suite != 'ubuntu-latest'
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: nextest
+          # Keep the partition algorithm identical across both Windows jobs.
+          tool: nextest@0.9.154
       - if: matrix.suite == 'ubuntu-latest'
         run: cargo fmt --all -- --check
       - if: matrix.suite != 'windows-latest'
@@ -115,6 +116,17 @@ jobs:
           cargo nextest run --profile ci --locked --workspace
           cargo test --locked --workspace --doc
           cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+      - name: Run half of the Windows workspace tests
+        if: matrix.suite != 'ubuntu-latest'
+        shell: pwsh
+        env:
+          INSTA_UPDATE: "no"
+          PARTITION: ${{ matrix.suite == 'windows-clippy' && 'hash:2/2' || 'hash:1/2' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:HOME -ErrorAction SilentlyContinue
+          cargo nextest run --profile ci-windows --locked --workspace --partition $env:PARTITION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: matrix.suite == 'windows-latest'
         shell: pwsh
         env:
@@ -122,8 +134,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Remove-Item Env:HOME -ErrorAction SilentlyContinue
-          cargo nextest run --profile ci --locked --workspace
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --workspace --doc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --profile ci --locked -p tv-vault --features raw-custody

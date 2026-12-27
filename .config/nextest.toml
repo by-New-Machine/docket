@@ -5,8 +5,11 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 status-level = "fail"
 final-status-level = "slow"
 
-# Start the two 500+ case fixtures early so shorter Windows tests can overlap their I/O.
-[[profile.ci.overrides]]
+[profile.ci-windows]
+inherits = "ci"
+
+# Start the two 500+ case fixtures early in the partitioned Windows jobs.
+[[profile.ci-windows.overrides]]
 platform = 'cfg(windows)'
 filter = 'test(=newer_restricted_cases_cannot_displace_searchable_evidence) | test(=analytics_include_every_searchable_case_beyond_the_list_limit)'
 priority = 10
