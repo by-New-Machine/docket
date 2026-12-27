@@ -288,38 +288,19 @@ fn index_enforces_fts_exclusion_immutability_ratchet_and_state_machine() -> Test
 }
 
 #[test]
-fn index_filters_error_tag_before_limit_preserves_latest_and_ratchets_all_revisions() -> TestResult
-{
+fn ratcheting_older_and_newer_revisions_preserves_the_latest_title() -> TestResult {
     let tmp = TempDir::new()?;
     let idx = SqliteIndex::open(&tmp.path().join("index.sqlite"))?;
 
-    let w_a = sample_write(
+    let unrelated = sample_write(
         "2026-12-03_t3_aaaa1111",
         1,
         DataRights::OwnOpen,
         Sensitivity::Normal,
-        "Timeout timeout timeout without target tag",
-        &["other_tag"],
+        "Unrelated case",
+        &[],
     )?;
-    let w_b = sample_write(
-        "2026-12-03_t3_bbbb2222",
-        1,
-        DataRights::OwnOpen,
-        Sensitivity::Normal,
-        "Timeout with target tag",
-        &["tls_protocol_error"],
-    )?;
-    idx.record_distilled_revision(&w_a)?;
-    idx.record_distilled_revision(&w_b)?;
-
-    let hits = idx.search_fts(&SearchQuery {
-        query: "timeout".to_owned(),
-        error_tag: Some("tls_protocol_error".to_owned()),
-        limit: 1,
-        ..SearchQuery::default()
-    })?;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].case_id.as_str(), "2026-12-03_t3_bbbb2222");
+    idx.record_distilled_revision(&unrelated)?;
 
     let w_c2 = sample_write(
         "2026-12-03_t3_cccc3333",
@@ -356,7 +337,11 @@ fn index_filters_error_tag_before_limit_preserves_latest_and_ratchets_all_revisi
     assert_eq!(rev1.classification.sensitivity(), Sensitivity::Secret);
     assert_eq!(latest.classification.data_rights(), DataRights::ClientNda);
     assert_eq!(latest.classification.sensitivity(), Sensitivity::Secret);
-    assert_eq!(idx.list_all_revisions()?.len(), 4);
+    assert_eq!(idx.list_all_revisions()?.len(), 3);
+    let other = idx
+        .get_revision(&CaseId::parse("2026-12-03_t3_aaaa1111")?, None)?
+        .ok_or("missing unrelated revision")?;
+    assert_eq!(other.classification.data_rights(), DataRights::OwnOpen);
     Ok(())
 }
 

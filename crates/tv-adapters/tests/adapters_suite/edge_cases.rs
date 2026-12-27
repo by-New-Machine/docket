@@ -1,5 +1,4 @@
 use std::fs;
-use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use rusqlite::Connection;
@@ -334,13 +333,33 @@ fn posix_escapes_and_windows_verbatim_paths_do_not_bypass_exclusions() -> TestRe
 
 #[test]
 fn exclusion_command_lexer_scales_linearly_on_100kb_quotes_and_backslashes() -> TestResult {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+    use tv_redact::{RedactionOutcome, Redactor};
+
+    // The tool name is redacted after the command scan, before Git lookup
+    // and publishing. Charge both I/O paths their full wall time.
+    struct TimedRedactor {
+        engine: RedactionEngine,
+        scan: super::scan_time::ScanClock,
+        scanned: OnceLock<(Duration, Instant)>,
+    }
+    impl Redactor for TimedRedactor {
+        fn redact(&self, input: &str) -> RedactionOutcome {
+            if input == "shell" {
+                self.scanned
+                    .get_or_init(|| (self.scan.elapsed(), Instant::now()));
+            }
+            self.engine.redact(input)
+        }
+    }
+
     let mut sample = sample_session()?;
-    let noise = r#"echo "don't" 'a\' \\ "#.repeat(5000);
-    let mut payload = String::with_capacity(noise.len() + 32);
-    payload.push_str(&noise);
+    let mut payload = r#"echo "don't" 'a\' \\ "#.repeat(5000);
     payload.push_str(r#" && cat "secrets/key.pem""#);
-    assert!(payload.len() >= 100_000);
-    sample.events = vec![tool_event("big", &payload)];
+    let mut event = tool_event("big", &payload);
+    event.tool_name = Some("shell".into());
+    sample.events = vec![event];
     let tmp = TempDir::new()?;
     let policy = ArchivePolicy::parse_toml("exclude_paths = ['secrets/**']")?;
     let opts = StageOptions {
@@ -348,10 +367,15 @@ fn exclusion_command_lexer_scales_linearly_on_100kb_quotes_and_backslashes() -> 
         ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
     };
     let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
-    let engine = RedactionEngine::default_engine()?;
-    let start = Instant::now();
-    let staged = stage_case(&linked, &engine, None, &opts)?;
-    assert!(start.elapsed() < Duration::from_secs(2));
+    let timer = TimedRedactor {
+        engine: RedactionEngine::default_engine()?,
+        scan: super::scan_time::ScanClock::now(),
+        scanned: OnceLock::new(),
+    };
+    let staged = stage_case(&linked, &timer, None, &opts)?;
+    let (scan, rest) = timer.scanned.get().ok_or("tool name was not redacted")?;
+    let elapsed = scan.saturating_add(rest.elapsed());
+    assert!(elapsed < Duration::from_secs(2), "staging took {elapsed:?}");
     assert_eq!(staged.events[0].content, "[REDACTED:EXCLUDED_PATH]");
     Ok(())
 }

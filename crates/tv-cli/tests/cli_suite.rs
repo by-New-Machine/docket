@@ -163,7 +163,6 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
     let cli = CliFixture::new()?;
     let help = cli.run(&["--help"], 0)?;
     assert!(!help.lines().any(|line| line.trim().is_empty()));
-    assert!(help.contains("TRACEVAULT_HOME"));
     insta::assert_snapshot!("help", help);
     documented(&tv_cli::Cli::command());
     for subcommand in ["discover", "sync", "collect", "doctor"] {

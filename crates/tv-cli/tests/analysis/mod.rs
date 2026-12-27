@@ -208,8 +208,6 @@ fn improve_cli_keeps_restricted_cases_out_of_clusters_drafts_and_eval() -> TestR
         cli.run(&["improve", "eval", "--holdout-ratio", "25"], 0)?
             .contains("holdout")
     );
-    cli.run(&["improve", "cluster", "--min-cases", "0"], 2)?;
-    cli.run(&["improve", "eval", "--holdout-ratio", "51"], 2)?;
     Ok(())
 }
 

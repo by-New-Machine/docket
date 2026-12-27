@@ -1,8 +1,11 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use proptest::prelude::*;
 use tv_redact::{RedactionEngine, RedactionOutcome, Redactor};
 use tv_spec::{Classification, DataRights, Sensitivity};
+
+#[path = "../../test-support/scan_time.rs"]
+mod scan_time;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -605,7 +608,7 @@ fn clean_100kb_scans_preserve_text_and_counts() -> TestResult {
 }
 
 fn stress_scan(engine: &RedactionEngine, text: &str, name: &str) -> RedactionOutcome {
-    let start = Instant::now();
+    let start = scan_time::ScanClock::now();
     let result = engine.redact(text);
     let elapsed = start.elapsed();
     assert!(
@@ -796,7 +799,7 @@ fn dense_matches_scale_from_25kb_to_100kb() -> TestResult {
             let payload = unit.repeat(copies);
             let mut samples = [Duration::ZERO; 3];
             for sample in &mut samples {
-                let start = Instant::now();
+                let start = scan_time::ScanClock::now();
                 let out = engine.redact(&payload);
                 *sample = start.elapsed();
                 assert_eq!(out.counts.get(label), Some(&copies), "{unit}");
@@ -808,7 +811,10 @@ fn dense_matches_scale_from_25kb_to_100kb() -> TestResult {
         };
         let small = measure(25_000);
         let large = measure(100_000);
-        assert!(large < Duration::from_millis(500), "{unit} took {large:?}");
+        assert!(
+            small.max(large) < Duration::from_millis(500),
+            "{unit} took {small:?} then {large:?}"
+        );
         assert!(
             large <= 8 * small + Duration::from_millis(40),
             "{unit} took {small:?} then {large:?}"

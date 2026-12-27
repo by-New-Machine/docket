@@ -4331,6 +4331,7 @@ dependencies = [
  "proptest",
  "regex",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -4472,6 +4473,7 @@ dependencies = [
  "aho-corasick",
  "proptest",
  "regex",
+ "rustix",
  "thiserror 2.0.21",
  "tv-spec",
 ]

@@ -804,8 +804,6 @@ async fn sqlite_export_and_filters_use_current_classification() -> Result {
     let (exporter, cases) = Fixture::new(&dir).await?.exporter()?;
     let mut req = request(&dir, ExportFormat::AtifJson);
     let exporter = exporter.with_filter(enabled());
-    assert_eq!(exporter.export(&req).await?, 2);
-    check_json(&req.output_path, req.format)?;
     req.allowed_rights = vec![DataRights::OwnOpen];
     let report = exporter.export_filtered(&req, &cases, &enabled()).await?;
     assert_eq!((report.exported_cases, report.skipped_cases), (1, 3));

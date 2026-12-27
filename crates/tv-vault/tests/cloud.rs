@@ -121,7 +121,9 @@ fn gdrive_refuses_non_atomic_metadata_initialization_before_network_io() -> Test
     use std::task::{Context, Poll, Waker};
     use tv_vault::{VaultBackend, VaultMeta};
 
-    let vault = OpenDalVault::from_config(&drive())?;
+    let config = drive();
+    let vault = OpenDalVault::from_config(&config)?;
+    assert_eq!(vault.backend_id(), config.backend_id());
     let meta = VaultMeta {
         format_version: "0.2".into(),
         hash_algorithm: "blake3".into(),
@@ -141,20 +143,16 @@ fn gdrive_refuses_non_atomic_metadata_initialization_before_network_io() -> Test
 }
 
 #[test]
-fn cloud_backends_can_be_constructed_offline() -> TestResult {
-    for config in [
-        drive(),
-        BackendConfig::S3 {
-            backend_id: "s3".into(),
-            bucket: "vault".into(),
-            region: "us-east-1".into(),
-            endpoint: Some("https://example.invalid".into()),
-            root: None,
-        },
-    ] {
-        let vault = OpenDalVault::from_config(&config)?;
-        assert_eq!(vault.backend_id(), config.backend_id());
-    }
+fn s3_can_be_constructed_offline() -> TestResult {
+    let config = BackendConfig::S3 {
+        backend_id: "s3".into(),
+        bucket: "vault".into(),
+        region: "us-east-1".into(),
+        endpoint: Some("https://example.invalid".into()),
+        root: None,
+    };
+    let vault = OpenDalVault::from_config(&config)?;
+    assert_eq!(vault.backend_id(), config.backend_id());
     Ok(())
 }
 

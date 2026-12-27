@@ -13,17 +13,19 @@ fn stable_pages_apply_after_filters_for_ranked_unranked_and_list_queries() -> Te
     let old: SearchQuery = serde_json::from_str(r#"{"query":"matching","limit":1}"#)?;
     assert_eq!(old.offset, 0);
     for id in ["case-d", "case-c", "case-a", "case-b"] {
-        let tags = if id == "case-a" {
-            &["other", "other"]
+        // The excluded row ranks first, so limiting before filtering would
+        // also drop the first valid hit from the page.
+        let (title, tags) = if id == "case-a" {
+            ("matching matching matching", &["other", "other"])
         } else {
-            &["tls", "tls"]
+            ("matching", &["tls", "tls"])
         };
         index.record_distilled_revision(&sample_write(
             id,
             1,
             DataRights::OwnOpen,
             Sensitivity::Normal,
-            "matching",
+            title,
             tags,
         )?)?;
     }

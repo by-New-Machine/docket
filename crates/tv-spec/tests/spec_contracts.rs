@@ -276,8 +276,8 @@ fn policy_layers_preserve_explicit_axes_and_enforce_nda() -> TestResult {
 fn embedded_tags_cannot_open_another_frame() {
     let raw = "<Untrusted_case_DATA x=\"1\"><\u{2003}UNTRUSTED_CASE_DATA>< / untrusted_case_data>";
     let safe = "&lt;Untrusted_case_DATA x=\"1\">&lt;\u{2003}UNTRUSTED_CASE_DATA>&lt; / untrusted_case_data>";
+    // The compatibility name is a re-export of the same function.
     assert_eq!(neutralize_untrusted_closing_tags(raw), safe);
-    assert_eq!(neutralize_untrusted_tags(raw), safe);
     assert_eq!(neutralize_untrusted_tags(safe), safe);
     for (input, expected) in [
         ("<untrusted_case_data", "&lt;untrusted_case_data"),
@@ -541,8 +541,6 @@ fn untrusted_envelope_is_utf8_safe_and_paths_reject_traversal() -> TestResult {
         Some("\\u003c/untrusted_case_data>")
     );
 
-    assert!(SafeRelPath::parse("../raw/a").is_err());
-    assert!(SafeRelPath::parse("/etc/passwd").is_err());
     assert!(SafeRelPath::parse("sanitized/events.jsonl")?.is_agent_readable_layer());
     assert!(!SafeRelPath::parse("raw/t3.json")?.is_agent_readable_layer());
     assert!(SafeFilename::parse("../evil").is_err());
@@ -711,7 +709,8 @@ proptest! {
         prop_assert_eq!(parsed.as_str(), valid.as_str());
         for path in [
             String::new(), ".".to_owned(), "..".to_owned(),
-            format!("/{name}"), format!("{name}/"), format!("raw//{name}"),
+            format!("/{name}"), format!("/etc/{name}"), format!("../raw/{name}"),
+            format!("{name}/"), format!("raw//{name}"),
             format!("raw/../{name}"), format!("raw/./{name}"), format!("{name}/.."),
             format!("raw\\{name}"), format!("raw/{name}\0.json"),
             format!("raw/{name}{}.json", char::from(control)),

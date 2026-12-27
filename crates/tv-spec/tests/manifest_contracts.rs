@@ -1,4 +1,4 @@
-use tv_spec::{CaseCard, CaseManifest, CaseManifestInit, SafeRelPath, SpecError};
+use tv_spec::{CaseCard, CaseManifest, CaseManifestInit, SafeRelPath};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -88,12 +88,13 @@ fn manifest_rejects_case_aliases_in_either_digest_map() -> TestResult {
         let mut input: serde_json::Value = serde_json::from_str(LEGACY_MANIFEST)?;
         input[field] =
             serde_json::json!({"raw/a.json": "a".repeat(64), "raw/A.json": "b".repeat(64)});
-        let init: CaseManifestInit = serde_json::from_value(input.clone())?;
+        let error = serde_json::from_value::<CaseManifest>(input)
+            .err()
+            .ok_or("case alias accepted")?;
         assert!(
-            matches!(CaseManifest::new(init), Err(SpecError::InvalidManifest(_))),
-            "{field}"
+            error.to_string().contains("paths collide"),
+            "{field}: {error}"
         );
-        assert!(serde_json::from_value::<CaseManifest>(input).is_err());
     }
     Ok(())
 }

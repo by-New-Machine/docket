@@ -32,3 +32,6 @@ zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix.workspace = true
