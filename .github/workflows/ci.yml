@@ -121,7 +121,7 @@ jobs:
         shell: pwsh
         env:
           INSTA_UPDATE: "no"
-          PARTITION: ${{ matrix.suite == 'windows-clippy' && 'hash:2/2' || 'hash:1/2' }}
+          PARTITION: ${{ matrix.suite == 'windows-clippy' && 'hash:1/2' || 'hash:2/2' }}
         run: |
           $ErrorActionPreference = 'Stop'
           Remove-Item Env:HOME -ErrorAction SilentlyContinue
