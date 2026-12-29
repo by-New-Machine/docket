@@ -1,4 +1,5 @@
 mod analysis;
+mod documentation;
 mod evidence;
 mod explorer;
 mod pipeline;

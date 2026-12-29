@@ -8,6 +8,17 @@ use tv_spec::{
 };
 
 pub(super) fn consistent(c: &CheckSummary) -> bool {
+    checked_recent_links(c).is_some()
+}
+
+pub(crate) struct RecentLinks {
+    pub(crate) retries: u64,
+    pub(crate) recoveries: u64,
+}
+
+/// Only links with both endpoints in the retained history are observable.
+/// Aggregate bounds can reject contradictions but cannot prove hidden links.
+pub(crate) fn checked_recent_links(c: &CheckSummary) -> Option<RecentLinks> {
     if c.attempts > tv_vault::DEFAULT_MAX_DECOMPRESSED_BYTES
         || c.passed
             .checked_add(c.failed)
@@ -20,11 +31,12 @@ pub(super) fn consistent(c: &CheckSummary) -> bool {
         || c.recoveries > c.retries.min(c.passed).min(c.failed)
         || c.recent.windows(2).any(|p| p[0].call_seq >= p[1].call_seq)
     {
-        return false;
+        return None;
     }
     let missing = c.attempts - c.recent.len() as u64;
     let (mut passed, mut failed, mut unknown) = (0, 0, 0);
-    let (mut retries, mut recovered, mut uncertain) = (0, 0, 0);
+    let (mut retries, mut recovered) = (0, 0);
+    let (mut earlier_links, mut passed_after_earlier, mut last_link) = (0, 0_u64, 0);
     // Every result and prior attempt can be consumed at most once in this suffix.
     let mut results = BTreeSet::new();
     let mut prior_calls = BTreeSet::new();
@@ -36,7 +48,7 @@ pub(super) fn consistent(c: &CheckSummary) -> bool {
                 && (a.result_seq.is_none()
                     || !matches!(a.basis, CheckBasis::ExitCode | CheckBasis::PluginExitCode)))
         {
-            return false;
+            return None;
         }
         match a.result {
             CheckResult::Passed => passed += 1,
@@ -45,39 +57,63 @@ pub(super) fn consistent(c: &CheckSummary) -> bool {
         }
         if let Some(seq) = a.retry_of {
             if seq >= a.call_seq || !prior_calls.insert(seq) {
-                return false;
+                return None;
             }
             retries += 1;
             if let Some(prev) = c.recent.iter().find(|p| p.call_seq == seq) {
                 if prev.result_seq.is_none_or(|end| end >= a.call_seq) {
-                    return false;
+                    return None;
                 }
                 recovered += u64::from(
                     prev.result == CheckResult::Failed && a.result == CheckResult::Passed,
                 );
             } else if missing != 0 && c.recent.first().is_some_and(|p| seq < p.call_seq) {
-                uncertain += u64::from(a.result == CheckResult::Passed);
+                earlier_links += 1;
+                last_link = last_link.max(seq.get());
+                passed_after_earlier += u64::from(a.result == CheckResult::Passed);
             } else {
-                return false;
+                return None;
             }
         }
     }
-    passed <= c.passed
-        && failed <= c.failed
-        && unknown <= c.unknown
-        && (retries..=retries + missing).contains(&c.retries)
-        && (recovered..=recovered + missing + uncertain).contains(&c.recoveries)
-}
-
-fn inline(event: &EventSpan) -> bool {
-    event.source == "t3"
-        && event.tool_name.as_deref() == Some("command_execution")
-        && event.actor == Actor::Tool
-        && matches!(event.event_type, EventType::ToolResult | EventType::Error)
+    let earlier_retries = c.retries.checked_sub(retries)?;
+    // Each earlier call can have one successor. The last earlier call has
+    // sequence >= missing and can only be retried in the visible window.
+    let unused_last = u64::from(last_link < missing);
+    if passed > c.passed
+        || failed > c.failed
+        || unknown > c.unknown
+        || c.recent
+            .first()
+            .is_some_and(|a| a.call_seq.get() <= missing)
+        || earlier_retries + earlier_links + unused_last > missing
+    {
+        return None;
+    }
+    let earlier_failures = c.failed - failed;
+    let earlier_passes = c.passed - passed;
+    // Each additional recovery needs an earlier failure and a passing retry.
+    // A passing link into a prefix of only failures must be a recovery.
+    let mut min = passed_after_earlier.saturating_sub(missing - earlier_failures);
+    // If every chain ends in a visible pass and no unknown separates it
+    // from an earlier failure, at least one failure-to-pass edge exists.
+    if earlier_failures > 0
+        && c.unknown == unknown
+        && earlier_retries + passed_after_earlier == missing
+    {
+        min = min.max(1);
+    }
+    let max = earlier_failures.min(earlier_retries.min(earlier_passes) + passed_after_earlier);
+    (recovered + min..=recovered + max)
+        .contains(&c.recoveries)
+        .then_some(RecentLinks {
+            retries: retries - earlier_links,
+            recoveries: recovered,
+        })
 }
 
 fn call(event: &EventSpan) -> bool {
-    inline(event)
+    event.is_inline_t3_command()
         || (event.event_type == EventType::ToolCall
             && event.actor == Actor::Assistant
             && event
@@ -145,7 +181,7 @@ impl References {
         {
             return false;
         }
-        if inline(request) {
+        if request.is_inline_t3_command() {
             if seq != a.call_seq {
                 return false;
             }
@@ -159,5 +195,118 @@ impl References {
             }
             CheckResult::Failed => result.exit_code.is_some_and(|code| code != 0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CheckAttempt, CheckBasis, CheckResult, CheckSummary, NonZeroU64, RECENT_CHECK_LIMIT,
+        consistent,
+    };
+
+    fn recent_passes_after_failures(earlier: u64) -> CheckSummary {
+        let passed = RECENT_CHECK_LIMIT as u64;
+        let recent = (earlier..earlier + passed)
+            .map(|index| {
+                let seq = NonZeroU64::MIN.saturating_add(index);
+                CheckAttempt {
+                    call_seq: seq,
+                    result_seq: Some(seq),
+                    basis: CheckBasis::ExitCode,
+                    result: CheckResult::Passed,
+                    retry_of: None,
+                }
+            })
+            .collect();
+        CheckSummary {
+            attempts: earlier + passed,
+            passed,
+            failed: earlier,
+            recent,
+            last_result: Some(CheckResult::Passed),
+            ..CheckSummary::default()
+        }
+    }
+
+    #[test]
+    fn a_single_earlier_attempt_cannot_be_a_retry_of_itself() {
+        let mut c = recent_passes_after_failures(1);
+        assert!(consistent(&c));
+        c.retries = 1;
+        c.recoveries = 1;
+        assert!(!consistent(&c));
+        // A visible pass retrying that earlier failure is a real recovery.
+        c.recent[0].retry_of = NonZeroU64::new(1);
+        assert!(consistent(&c));
+        c.recoveries = 0;
+        assert!(!consistent(&c));
+    }
+
+    #[test]
+    fn older_retries_and_crossing_links_cannot_consume_the_same_attempt_twice() {
+        let mut c = recent_passes_after_failures(2);
+        c.retries = 1;
+        assert!(consistent(&c));
+        c.recoveries = 1;
+        assert!(!consistent(&c), "neither earlier attempt passed");
+        c.recent[0].retry_of = NonZeroU64::new(1);
+        c.recent[1].retry_of = NonZeroU64::new(2);
+        c.retries = 2;
+        c.recoveries = 2;
+        assert!(consistent(&c));
+        c.retries = 3;
+        assert!(
+            !consistent(&c),
+            "both earlier attempts already have a retry"
+        );
+    }
+
+    #[test]
+    fn earlier_references_must_fit_the_available_sequence_numbers() {
+        let mut c = recent_passes_after_failures(2);
+        c.recent[0].call_seq = NonZeroU64::MIN.saturating_add(1);
+        assert!(
+            !consistent(&c),
+            "only sequence 1 precedes the visible calls"
+        );
+        let mut c = recent_passes_after_failures(2);
+        c.retries = 2;
+        c.recoveries = 1;
+        c.recent[0].retry_of = NonZeroU64::new(1);
+        assert!(!consistent(&c), "the only predecessor for call 2 is taken");
+        c.recent[0].retry_of = NonZeroU64::new(2);
+        assert!(consistent(&c));
+    }
+
+    #[test]
+    fn a_hidden_failure_followed_by_a_pass_can_also_recover_entirely_out_of_view() {
+        let mut c = recent_passes_after_failures(2);
+        c.failed -= 1;
+        c.passed += 1;
+        c.retries = 1;
+        c.recoveries = 1;
+        assert!(consistent(&c));
+        c.recent[0].retry_of = NonZeroU64::new(2);
+        c.retries += 1;
+        assert!(consistent(&c));
+        c.recoveries = 0;
+        assert!(
+            !consistent(&c),
+            "a chain ending in a pass has to recover from its failure"
+        );
+    }
+
+    #[test]
+    fn a_long_chain_can_recover_before_the_recent_window() {
+        let mut c = recent_passes_after_failures(19);
+        c.failed = 1;
+        c.passed = c.attempts - 1;
+        c.retries = c.attempts - 1;
+        c.recoveries = 1;
+        for check in &mut c.recent {
+            check.retry_of = NonZeroU64::new(check.call_seq.get() - 1);
+        }
+        assert!(consistent(&c));
     }
 }

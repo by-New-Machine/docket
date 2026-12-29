@@ -11,58 +11,67 @@ A plugin can report success when a task has no test results. A successful archiv
 
 ## Try a synthetic case
 
-Run this block from the repository root in Bash or Zsh with the current `tracevault` and `jq` on your path. It uses a fresh temporary vault and leaves the example files there. Run the entire block together. The subshell keeps the temporary vault selection local to the example.
+[Build the CLI](../README.md#try-a-synthetic-session) first. Run this block from the repository root in Bash or Zsh with `jq` on your path. The whole example runs in a subshell with a fresh temporary home. It leaves the example files there. The tagged v0.2.3 executable predates these assessment checks.
 
 ```sh
 (
   set -euo pipefail
   umask 077
   demo=$(mktemp -d "${TMPDIR:-/tmp}/tracevault-evidence.XXXXXXXX")
-  export TRACEVAULT_HOME="${demo:?}/home"
+  export HOME="${demo:?}" TRACEVAULT_HOME="$demo/archive"
+  tv="$PWD/target/debug/tracevault"
   case_id=2026-12-03_t3_c7407531
-  tracevault init
-  tracevault collect --t3-thread t3:fixture-0001 \
+  "$tv" init
+  "$tv" collect --t3-thread t3:fixture-0001 \
     --t3-db fixtures/t3-codex-basic/inputs/t3/statev2.sqlite \
     --codex-dir fixtures/t3-codex-basic/inputs/codex --data-rights own-open
-  tracevault upload-and-verify "$case_id"
-  tracevault --json evidence migrate
-  tracevault --json evidence migrate --apply
-  tracevault --json evidence summary
-  tracevault --json evidence show "$case_id" --revision 1 \
+  "$tv" upload-and-verify "$case_id" --purge-staging
+  "$tv" --json evidence migrate
+  "$tv" --json evidence migrate --apply
+  "$tv" --json evidence summary
+  "$tv" --json evidence show "$case_id" --revision 1 \
     | jq -ce '.assessment' > "$demo/unknown.jsonl"
-  tracevault --json export --format rlvr --allow-rights own-open --allow-export \
+  "$tv" --json export --format rlvr --allow-rights own-open --allow-export \
     --case-id "$case_id" --output "$demo/unassessed.jsonl"
+  test -f "$demo/unassessed.jsonl"
   test ! -s "$demo/unassessed.jsonl"
 
   # Simulate an independent failure and a human acceptance for this fixture only.
   jq -c '.verification = "failed" | .acceptance = "accepted"' \
     "$demo/unknown.jsonl" > "$demo/assessments.jsonl"
-  tracevault --json evidence summary --assessments "$demo/assessments.jsonl"
-  tracevault --json export --format rlvr --allow-rights own-open --allow-export \
+  "$tv" --json evidence summary --assessments "$demo/assessments.jsonl"
+  "$tv" --json export --format rlvr --allow-rights own-open --allow-export \
     --case-id "$case_id" --assessments "$demo/assessments.jsonl" \
     --output "$demo/assessed.jsonl"
+  printf 'Demo directory: %s\n' "$demo"
   jq -es 'length == 1 and .[0].reward == 0' "$demo/assessed.jsonl"
 )
 ```
 
-The dry run finds one eligible revision. The first export reports `skipped_unassessed: 1` and writes an empty file. The second summary counts one independent failure and one acceptance. The last check prints `true`. The output is plaintext. Keep real exports private and use a new destination for each RLVR export.
+The dry run finds one eligible revision. The migration stores observations, so it cannot make a case eligible for a reward. The first export reports `skipped_unassessed: 1` and writes an empty file. The second summary counts one independent failure and one acceptance. The last check prints `true`. The output is plaintext. Keep real exports private and use a new destination for each RLVR export.
 
 ## Migrate a local archive
 
 1. Run `tracevault --json evidence migrate`. It counts revisions, including historical versions, and tests encryption and decryption in memory. Inspect `eligible`, `skipped`, `legacy` and `would_change`. The command does not publish a file.
 2. Run `tracevault --json evidence migrate --apply` to publish the checked dataset next to the index. A successful change reports `changed: true`. Repeating it on the same inputs leaves the ciphertext unchanged.
 3. Run `tracevault --json evidence summary` for current coverage of the saved dataset. Rebuild after collecting new revisions or revoking access. Missing, stale or disallowed records do not contribute to the summary.
-4. Use `tracevault --json evidence show CASE_ID --revision N` to inspect one allowed version, including its assessment key. Omit the revision to select the latest eligible verified version. If the record is missing or stale, the command derives it in memory.
+4. Use `tracevault --json evidence show CASE_ID --revision N` to inspect one allowed version, including its assessment key. Without `--revision`, `evidence show` selects the newest verified revision returned by the index and then checks repository access. If that check fails, the command stops without trying an older version. An explicitly requested version must pass its own checks. If its saved observation is missing or stale, the command derives it in memory.
 
-These commands require a local vault, its sanitized key, a private vault home and a complete v2 or v3 index. They use the current and original restrictions across the history and check the current repository policy for both the latest summary and the historical card. For each permitted index entry they verify the encrypted manifest reference with the sanitized key before using the sanitized card and event stream. A digest or identity mismatch aborts the operation. They never run commands found in a session. No raw key, offloaded blob, remote backend or new search index is needed.
+These commands require a local vault, its sanitized key, a private vault home and a complete v2 or v3 index. They use the current and original restrictions across the history and check the current repository policy for both the latest summary and the historical card. For each permitted index entry they verify the encrypted manifest reference with the sanitized key before using the sanitized card and event stream. A digest or identity mismatch aborts the operation. They never run commands found in a session. They use neither the raw key nor offloaded blobs. This migration supports only a local primary and does not create or populate a search index.
 
 The separate `evidence-v1.age` holds case and revision keys, manifest and object digests, the origin of the outcome and bounded check observations. It uses the sanitized key. It contains no command strings, tool output, dialogue or imported assessments. The existing archive, index schema, settings and exports stay in place. The maximum batch is 100,000 revisions and 64 MiB of uncompressed evidence. An invalid existing file, damaged eligible object or detected source change aborts publication. Retry after resolving the error. An interrupted run can be repeated. Publication uses a short lock shared with local index writers. If another publication or update is active, rerun the command after it finishes. The archive is the source for rebuilding the file. Earlier clients can continue reading the original archive.
 
 ## Interpreting observations
 
+In `tracevault tui`, the card shows the label and its source when recorded. **No recognized checks** means the observer found no matching attempts. **Not recorded in this card** means the card lacks that evidence. Use `tracevault evidence show CASE_ID --revision N` to inspect a specific archived version.
+
+Tool activity and check results answer different questions. New cards count each explicit tool invocation once, even if the reply is missing. A native T3 command combines the invocation and its result in one record. A custom redaction marker in the name of this T3 record preserves the activity count without identifying a check. A separate reply adds no call. Older cards can include replies in their stored count. The outline and events views count invocations on the displayed page. ATIF v2 exports count them across the entire event stream, including for older archives. Neither operation rewrites the card.
+
 The [card schema](../spec/schemas/case-card.schema.json) keeps `evidence` optional. For new cards the observer recognizes simple test, build and lint commands. It links matching calls and replies within their source session. A structured exit code can describe a pass or failure. A plugin's code remains a plugin observation. Missing or conflicting results, inferred tool status and text printed by a command cannot establish a pass. Unrecognized or compound commands can be absent from the counts. New observations use sanitized input before large payloads are moved to blobs.
 
-A repeat of the same command after a result is a retry. A failure followed by a successful retry is a recovery. Counts cover the full revision. The most recent 16 attempts carry event sequence numbers for the call, result and previous attempt where available. A native T3 command can put its input and result in the same event. The full sanitized history remains in the archive.
+A linked repeat of the same recognized command after a result is a retry. A failure followed by a successful retry is a recovery. Stored counts cover the full revision. The most recent 16 attempts carry event sequence numbers for the call, result and previous attempt where available. A native T3 command can put its input and result in the same event. The full sanitized history remains in the archive.
+
+For longer histories, the explorer shows total attempts, passes, failures and unknown results for the whole revision. **Last 16** counts retries and recoveries only when both attempts are among the 16 retained checks. For example, if attempt 1 failed and attempt 2 passed on retry, that recovery drops out of the row at attempt 17. The saved observation stays unchanged.
 
 Repeated JSON keys can hide a different command or result. A conflicting T3 or OpenCode command gets no result or retry link. A repeated Codex record type, payload or identifier could also change the meaning of an earlier or later reply. In that case all observed results in that source session stay unknown. Other linked sessions retain their own observations.
 

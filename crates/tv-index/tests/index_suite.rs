@@ -107,6 +107,30 @@ fn sample_write(
 }
 
 #[test]
+fn change_tokens_are_stable_across_reads_and_scoped_to_one_connection() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    let writer = SqliteIndex::open(&path)?;
+    let reader = SqliteIndex::open_readonly(&path)?;
+    let before = reader.change_token()?;
+    assert_ne!(before, SqliteIndex::open_readonly(&path)?.change_token()?);
+    let local = writer.change_token()?;
+    let _ = reader.search_fts(&SearchQuery::default())?;
+    assert_eq!(before, reader.change_token()?);
+    writer.record_distilled_revision(&sample_write(
+        "first",
+        1,
+        DataRights::OwnOpen,
+        Sensitivity::Normal,
+        "Test",
+        &[],
+    )?)?;
+    assert_ne!(before, reader.change_token()?);
+    assert_ne!(local, writer.change_token()?);
+    Ok(())
+}
+
+#[test]
 fn searchable_card_lookup_excludes_restricted_or_missing_evidence() -> TestResult {
     let dir = TempDir::new()?;
     let path = dir.path().join("index.sqlite");

@@ -1,3 +1,6 @@
+mod access;
+mod browsing;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use tv_cli::tui::{DetailTab, Refresh, TuiApp, render_app};
@@ -47,6 +50,8 @@ async fn cursor_refresh_avoids_search_and_escape_restores_the_original_query_and
     let hits = reader.search_cases(&SearchQuery::default())?;
     assert_eq!(hits.len(), 2);
     let mut app = TuiApp::new(reader.index().stats()?, hits);
+    // Establish the authorized page before testing cursor moves with a sentinel query.
+    app.refresh_from_gateway(&reader).await;
     app.query = "unmatched".into();
     for (key, index) in [('j', 1), ('k', 0), ('j', 1)] {
         let action = press(&mut app, key);

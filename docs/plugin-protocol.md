@@ -3,7 +3,7 @@
 Write a standalone executable plugin to ingest coding-agent sessions from any custom tool into TraceVault. Read this guide when implementing a plugin adapter or wiring one into `tracevault discover`, `tracevault sync`, or `tracevault collect`.
 
 > [!IMPORTANT]
-> TraceVault requires OS isolation for every plugin launch. A plugin that looked for sessions under the user's home directory now needs explicit input files. Windows can list plugin names, but cannot run them. There is no flag to bypass isolation.
+> TraceVault requires OS isolation for every plugin launch. A plugin that looked for sessions under the user's home directory now needs explicit input files. Windows can list plugin names with `tracevault doctor` but refuses execution. If a plugin is on `PATH`, even an unfiltered `discover` or `sync` can fail there. Select one built-in source, for example `tracevault discover --source codex`. There is no flag to bypass isolation.
 
 The [adapter](../crates/tv-adapters/src/plugin.rs) starts a separate process for each operation. The [sample plugin](../examples/plugins/tracevault-adapter-sample) emits synthetic data and needs no input files. Use TraceVault for both operations so that the isolation policy applies.
 
@@ -20,15 +20,27 @@ Name the executable `tracevault-adapter-<name>`. Names match `^[a-z0-9_-]{1,48}$
 
 - [Automatic discovery](../crates/tv-adapters/src/plugin.rs) searches absolute local `PATH` entries in order and keeps the first executable per name. It sorts results by name. Windows recognizes `.exe`, `.cmd` and `.bat` in that priority order within each directory.
 - [Doctor](../crates/tv-cli/src/doctor.rs) reports non-reserved plugin names. It checks files and execute access without invoking any plugin.
-- [Discover](../crates/tv-cli/src/commands/discover_cmd.rs) and [sync](../crates/tv-cli/src/commands/sync_cmd.rs) scan `PATH` unless a specific source or plugin was selected. Use `--source plugin` for all plugins. Automatically selected plugins receive **zero input files**. Sync calls `load` only for eligible new or changed sessions.
+- [Discover](../crates/tv-cli/src/commands/discover_cmd.rs) and [sync](../crates/tv-cli/src/commands/sync_cmd.rs) scan `PATH` unless a specific source or plugin was selected. Use `--source plugin` for all plugins. Automatically selected plugins receive **zero input files**. For eligible sessions, [sync](../crates/tv-cli/src/commands/sync_cmd.rs) can skip `load` when the artifact ID and nonempty `updated_at` match a known record. Change `updated_at` whenever the payload changes. If you omit the timestamp and no time filter excludes the session, sync loads the payload and compares artifact IDs and raw digests.
 - To select exactly one executable, pass `--plugin-bin` and `--plugin-name` together. An explicit name can differ from the filename. A bare program name resolves on `PATH` only without file grants. Do not mix a plugin selection with a built-in source.
 - [Collect](../crates/tv-cli/src/commands/collect_cmd.rs) also requires `--plugin-session`. It calls `load` directly.
 
+[Build the CLI](../README.md#try-a-synthetic-session) first. Run the entire sample from the repository root in Bash or Zsh on a supported host with the required [runtime and isolation](#execution-requirements). This uses a fresh temporary archive.
+
 ```sh
-tracevault discover --plugin-bin examples/plugins/tracevault-adapter-sample --plugin-name sample
-tracevault collect --plugin-bin examples/plugins/tracevault-adapter-sample \
-  --plugin-name sample --plugin-session sample-001
+(
+  set -eu
+  umask 077
+  demo=$(mktemp -d "${TMPDIR:-/tmp}/tracevault-plugin.XXXXXXXX")
+  export HOME="${demo:?}" TRACEVAULT_HOME="$demo/archive"
+  tv="$PWD/target/debug/tracevault"
+  "$tv" discover --plugin-bin examples/plugins/tracevault-adapter-sample --plugin-name sample
+  "$tv" collect --plugin-bin examples/plugins/tracevault-adapter-sample \
+    --plugin-name sample --plugin-session sample-001
+  printf 'Demo directory: %s\n' "$demo"
+)
 ```
+
+The sample advertises `sample-001`. The second command stages that session and prints its case ID. The example leaves the staged data in the printed directory.
 
 ## Explicit inputs
 

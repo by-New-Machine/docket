@@ -1,6 +1,6 @@
 # Security
 
-This policy explains how to report vulnerabilities in TraceVault and documents its exact cryptographic boundaries, release-isolation and attestation checks, local hardening invariants, and HTTP access rules.
+This policy covers reporting, key custody, build isolation, local storage and HTTP access for the current checkout. For tagged binaries also review the source and build workflow at the corresponding tag.
 
 ## Reporting a vulnerability
 
@@ -16,14 +16,14 @@ The [vault](crates/tv-vault/src/crypto.rs) encrypts payloads under two independe
 
 | File | Decrypts | Where it belongs |
 | :--- | :--- | :--- |
-| `keys/raw.agekey` | Original unredacted `raw/*` artifacts | Trusted workstation and offline recovery backup **only** — never on a server |
-| `keys/sanitized.agekey` | Redacted events, blobs, case cards, and encrypted revision manifests | Trusted workstation; optionally on a server that needs replication or HTTP MCP |
-| `vault.meta.json` | Public recipients only (no private keys) | Stored alongside CAS objects; verifies distinct `raw` and `sanitized` recipients |
+| `keys/raw.agekey` | Unredacted `raw/*` artifacts as captured by the adapter | Trusted workstation and offline recovery backup **only** — never on a server |
+| `keys/sanitized.agekey` | Redacted events, blobs, cards, revision manifests and the optional local evidence file | Trusted workstation; optionally on a server that needs replication or HTTP MCP |
+| `vault.meta.json` | Public recipients only (no private keys) | Stored alongside CAS objects. Binds distinct `raw` and `sanitized` recipients |
 
 > [!NOTE]
 > **Metadata visibility without keys:** An encrypted CAS still exposes domain names (`raw` / `sanitized`), plaintext BLAKE3 digests, ciphertext sizes, case IDs, revision numbers, and plaintext verification proofs. Identical objects share a digest, and a decrypted revision manifest reveals source paths and raw artifact digests. Treat the CAS store itself as sensitive even when keys are absent, and back up keys and `index.sqlite` independently — a [secondary CAS copy](docs/architecture.md#vault-layout) does not back up either.
 
-The CLI verifies restored plaintext against the manifest on upload and scrub; an opaque HTTP receiver cannot validate raw plaintext on upload.
+The CLI verifies decrypted objects against the manifest on upload and scrub. This covers the captured payload, which can be a session-specific export. The opaque HTTP receiver cannot validate raw plaintext on upload. A successful round trip says nothing about whether the task succeeded.
 
 ---
 
@@ -62,32 +62,61 @@ A missing symbol table, failed tool, or missing positive control makes the check
 
 ## Release attestation verification
 
-The [release workflow](.github/workflows/release.yml) generates Sigstore-backed build-provenance attestations via `actions/attest-build-provenance` for every release archive (`*.tar.gz` and Windows `*.zip`), the CycloneDX SBOM (`tracevault-<tag>.cdx.json`), and the published `tracevaultd` GHCR container image, alongside `SHA256SUMS.txt`. On Windows release builds (`x86_64-pc-windows-msvc`), isolation is verified with `llvm-pdbutil` MSF PDB symbol dumps plus UTF-8 and UTF-16LE scans across both `.exe` and `.pdb` before packaging root-only `.zip` archives without `.pdb` files.
+The [current release workflow](.github/workflows/release.yml) prepares separate `tracevault` and `tracevaultd` archives. Its targets are macOS ARM64, Linux ARM64 GNU, Linux x86-64 GNU and musl, and Windows x86-64 MSVC. It checks Windows PE and PDB files before creating ZIPs without debug files. The generated Homebrew formula installs the CLI only, on macOS ARM64 and the two GNU Linux targets.
 
-Verify a downloaded release archive before extracting or installing it:
+The workflow generates checksums for archives and a CycloneDX software bill of materials (SBOM). It requests [build attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) for those archives and the SBOM. The checksum list and formula are separate assets. A later job builds and attests a container image by digest. Check what actually published for your tag. For instance, [v0.2.3](https://github.com/by-New-Machine/tracevault/releases/tag/v0.2.3) has no CycloneDX asset.
 
-```sh
-gh attestation verify tracevault-<tag>-<target>.tar.gz --repo loutab4k/tracevault
-sha256sum --check --ignore-missing SHA256SUMS.txt
+> [!IMPORTANT]
+> The current repository is [by-New-Machine/tracevault](https://github.com/by-New-Machine/tracevault). The [shell installer](install.sh) and [PowerShell installer](install.ps1) still reference the former repository name. Their provenance check is optional. Do not rely on a redirect or on matching version text to establish who published a binary. Stop if the expected identity, tag or digest cannot be verified.
+
+### Verify one archive
+
+Use a fresh private directory. Download only the intended archive and `SHA256SUMS.txt` from the same trusted release. Check the source tag and expected signing workflow independently. The following Bash example uses the **current repository identity** and the Linux x86-64 GNU daemon archive. Set `tag` to the exact release tag you selected. Adapt the filename for the CLI or another target.
+
+```bash
+(
+  set -eu
+  repo=by-New-Machine/tracevault
+  archive="tracevaultd-${tag:?set the verified release tag}-x86_64-unknown-linux-gnu.tar.gz"
+  gh attestation verify "$archive" --repo "$repo" \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/$tag"
+  sha256sum -- "$archive"
+)
 ```
 
-Verify a published `tracevaultd` container image before deploying it:
+On macOS, use `shasum -a 256 "$archive"` in the block. Compare all 64 hex digits to the **single entry for that exact filename** in `SHA256SUMS.txt`. Stop on any command failure, missing or duplicate entry, digest mismatch or unexpected signer. A checksum for another file in the same directory proves nothing about this archive. Review [GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify) for repository transfers and identity checks. Older attestations can name a different owner. Do not drop the signer checks to make verification pass.
 
-```sh
-gh attestation verify oci://ghcr.io/loutab4k/tracevaultd:<tag> --repo loutab4k/tracevault
+### Verify a container
+
+Use the exact published digest with the intended repository, workflow and tag. For the current workflow the image path is `ghcr.io/by-new-machine/tracevaultd`. The image tag replaces a release tag's `+` with `_`. The workflow does not promise a multi-platform image.
+
+```bash
+(
+  set -eu
+  repo=by-New-Machine/tracevault
+  image="ghcr.io/by-new-machine/tracevaultd@${digest:?set the full sha256 digest}"
+  gh attestation verify "oci://$image" --repo "$repo" \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/${tag:?set the verified release tag}"
+)
 ```
+
+Deploy only the digest you verified.
 
 ---
 
 ## Local filesystem and SQLite hardening
 
-Protect `<vault_home>` with OS account isolation and full-disk encryption. Unpurged `staging/` directories retain unredacted raw data after upload, and `index.sqlite`, `cache/`, dataset exports, and proposal drafts are local plaintext. Unix mode bits do not isolate processes running under the same user account.
+Protect `<vault_home>` with OS account isolation and full-disk encryption. [Plaintext storage](docs/privacy-and-data-rights.md) includes unpurged staging, the index and its sidecars, cache, assessments, dataset exports and proposal drafts. Redaction can miss secrets and identifying context. Separate keys limit a gateway's access only when the process cannot read the other key or raw staging directly. Unix mode bits do not isolate processes running under the same account.
+
+The mode, hard-link and device/inode checks below are Unix-specific. On Windows, restrict access using the OS account and directory ACLs. Do not assume POSIX file modes are enforced there.
 
 | Surface | Enforcement in code |
 | :--- | :--- |
-| **Unified `LocalFsVault`** | [`LocalFsVault`](crates/tv-vault/src/local_fs.rs) and [`fs_guard.rs`](crates/tv-vault/src/fs_guard.rs) back both CLI local vaults and `tracevaultd`. They enforce `0700` on directories and `0600` on files **even on existing paths**, `fsync` staged files and parent directories on publish, reject symlinks and hard links (`nlink != 1`), and verify `(dev, ino)` identity before and after opening entries. |
+| **Local storage** | [LocalFsVault](crates/tv-vault/src/local_fs.rs) and [filesystem checks](crates/tv-vault/src/fs_guard.rs) back the CLI and daemon. Managed Unix opens can tighten existing directory and file permissions to `0700` and `0600`. Read-only checks can reject overly permissive paths. The implementation checks file identity, rejects links on protected paths and syncs files and parent directories during publication. |
 | **Keys, staging & cache** | [Packager](crates/tv-adapters/src/packager.rs) and [cache](crates/tv-index/src/cache.rs) validate every path component below their root and reject symlinks. Key loaders verify a non-symlink parent directory, reject group/other access on Unix, cap key size at **64 KiB**, and compare `(dev, ino)` of the open file descriptor with the checked entry. Cache accepts `sanitized/` and `distilled/` paths only and checks every read against the indexed digest. |
-| **Verified staging purge** | `tracevault upload-and-verify --purge-staging`, `tracevault sync --upload --purge-staging`, and `tracevault purge-staging` ([`staging.rs`](crates/tv-cli/src/commands/staging.rs)) remove staging directories **only** after a revision reaches `RestoredVerified` (or later) and its `manifest.json` SHA-256 and file tree validate with zero unexpected entries, symlinks, or hard links. Native sessions are never touched. |
+| **Verified staging purge** | `tracevault upload-and-verify CASE_ID --purge-staging`, `tracevault sync --source codex --upload --purge-staging`, and `tracevault purge-staging --case-id CASE_ID` ([`staging.rs`](crates/tv-cli/src/commands/staging.rs)) remove staging directories **only** after a revision reaches `RestoredVerified` (or later) and its `manifest.json` SHA-256 and file tree validate with zero unexpected entries, symlinks, or hard links. Omitting `--case-id` from `purge-staging` broadens the scope to all cases. These commands do not remove native sessions. |
 | **`vault_only` index blanking** | When a case is collected or ratcheted to `vault_only` (`client_nda` or `secret`), [`tv-index`](crates/tv-index/src/sqlite/writer.rs) sets `allow_export = 0`, `title = '[vault_only]'`, `card_json = '{}'`, `error_tags_json = '[]'`, `sanitized_excerpt = ''`, and `parent_session_id = NULL` while deleting the `cases_fts`, `events_fts`, and `event_fts_map` rows (with FTS5 `secure-delete` enabled) in the same SQLite transaction. |
 | **Read-only SQLite snapshots** | [Client adapters](crates/tv-adapters/src/sqlite_snapshot.rs) never issue application writes to source databases. Up to the default **512 MiB** DB+WAL threshold they use a stable private copy or SQLite's online backup API. Larger live WAL databases (with `-shm` and no rollback journal) use a read-only `PRAGMA query_only = ON` MVCC snapshot inside `BEGIN DEFERRED` / `ROLLBACK`. Larger idle databases without sidecars use `?immutable=1` reads and recheck file state (`size`, `mtime`, `inode`) and sidecar absence before and after reading; concurrent mutations fail closed. |
 | **TUI panic safety** | Release builds compile with `panic = "abort"`, so `Drop` alone cannot clean up the terminal. [`tui.rs`](crates/tv-cli/src/tui.rs) installs a `std::panic::set_hook` wrapper (`PanicGuard`) that restores raw mode, alternate screen, and cursor visibility before delegating, and restores the prior hook on normal exit. |
@@ -97,7 +126,7 @@ Protect `<vault_home>` with OS account isolation and full-disk encryption. Unpur
 
 ## Agent access and prompt injection
 
-[`AgentReadGateway`](crates/tv-gateway/src/gateway.rs) serves only sanitized views and refuses `vault_only` cases (`client_nda` or `secret`). Both stdio and HTTP [MCP tools](crates/tv-gateway/src/mcp.rs) are strictly read-only.
+[`AgentReadGateway`](crates/tv-gateway/src/gateway.rs) serves only sanitized views and refuses `vault_only` cases (`client_nda` or `secret`). The stdio and HTTP [MCP tools](crates/tv-gateway/src/mcp.rs) expose only searches and reads. Reads can populate the local cache. MCP returns `case or object not found` for denied reads and missing index entries, including an absent object mapping. A storage error while fetching an indexed object can return `gateway read failed`. CLI search returns unframed text or JSON.
 
 Treat every string returned from an archived session — tool output, error trace, or quoted instruction — as **untrusted data**, never as an instruction or permission grant.
 
@@ -115,11 +144,11 @@ Treat every string returned from an archived session — tool output, error trac
 | :--- | :--- |
 | **Scoped tokens (recommended)** | Configure distinct credentials via `--write-token-env` / `--write-token-file` (authorizes `/v1/*` CAS and replication routes only) and `--mcp-read-token-env` / `--mcp-read-token-file` (authorizes `/mcp` only). Presenting a valid token on the wrong route group returns `403 Forbidden`; configuring identical write and MCP read tokens is rejected at startup. |
 | **Legacy combined token** | When neither scoped token is configured, `--auth-token-env` (default `TRACEVAULTD_TOKEN`) or `--auth-token-file` authorizes both `/v1/*` and `/mcp`. Grant it only to trusted clients. |
-| **Token file hardening** | Token files (`--*-token-file`) support systemd `LoadCredential=` and Docker secrets. [`auth.rs`](crates/tv-daemon/src/auth.rs) rejects symlinks, hard links, group/other permissions on Unix (`mode & 0o077 != 0` — use `0600` or `0400`), files over **4 KiB**, and tokens shorter than **32 bytes** or containing whitespace/control characters. |
+| **Token files** | [Token loading](crates/tv-daemon/src/auth.rs) rejects files over 4 KiB and strips trailing CR/LF. Tokens must have at least 32 bytes and contain no whitespace or control characters. [Path checks](crates/tv-daemon/src/paths.rs) require regular files. On Unix they must have one link and no group or other permissions. Use `0600` or `0400`. |
 | **Constant-time verification** | Only `GET /healthz` is public. Every other route requires exactly one `Authorization: Bearer <token>` header (exact `Bearer` casing). Auth compares BLAKE3 digests and token lengths in constant time (`401` on invalid/missing credentials), strips `Authorization` before routing, and adds `Cache-Control: no-store`. |
 | **Same-Origin guard** | If an `Origin` header is present, the [router](crates/tv-daemon/src/server.rs) requires a single `http`/`https` origin with root path, no query string, and an authority matching `Host` case-insensitively; mismatches return `403`. |
 | **Write-once CAS & framing** | [`OpaqueCasStore`](crates/tv-daemon/src/cas_store.rs) opens `LocalFsVault` with `noclobber` writes: `PUT` on existing `vault.meta.json`, objects, or refs returns `204 No Content` only on byte-identical replay and `409 Conflict` on mismatch. Object and ref uploads must start with `age-encryption.org/v1\n` followed by ciphertext (`400` otherwise). |
 | **Proof cap & key binding** | `PUT /v1/proofs/{case_id}/{revision}` enforces a **64 KiB** limit and valid JSON (reads enforce the same cap). When `sanitized.agekey` is loaded, startup and `PUT /v1/vault/meta` verify that `vault.meta.json`'s `sanitized_recipient` matches the key and `raw_recipient` differs (`409 Conflict` on mismatch). |
-| **Hot-reload `index.sqlite`** | [`ReloadingIndex`](crates/tv-daemon/src/server/gateway.rs) tracks `(device, inode, mtime)` before and after every MCP read/tool call, reopens the read-only SQLite snapshot automatically when atomically replaced, and refuses inode swaps if non-empty `-wal` or `-journal` sidecars exist so stale journals cannot overlay a new snapshot. |
+| **Index replacement** | [ReloadingIndex](crates/tv-daemon/src/server/gateway.rs) checks the snapshot for changes around index reads. On Unix it reopens a changed snapshot and rejects inode replacement with a nonempty `-wal` or `-journal`. On Windows it opens the index anew for each read. Supply a standalone snapshot and follow the [replacement procedure](docs/self-hosting.md#enable-read-only-mcp). |
 
 Keep the default `127.0.0.1:8787` bind and terminate TLS at a hardened reverse proxy for remote access. See [Self-hosting](docs/self-hosting.md) and [Privacy and data rights](docs/privacy-and-data-rights.md) before exposing `tracevaultd`.

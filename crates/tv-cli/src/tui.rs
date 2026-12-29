@@ -15,7 +15,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::text::{Line, Span};
 use tv_gateway::{AgentReadGateway, Gateway};
-use tv_index::{IndexStats, ReadOnlySqliteIndex, SearchHit, SearchQuery};
+use tv_index::{IndexChangeToken, IndexStats, ReadOnlySqliteIndex, SearchHit, SearchQuery};
 use tv_spec::UntrustedFramePage;
 use tv_vault::{AgeSanitizedKeyRing, SanitizedVaultReader};
 
@@ -26,6 +26,8 @@ use crate::terminal_field as clean;
 use render::ALERT;
 
 type Reader<V> = AgentReadGateway<ReadOnlySqliteIndex, V, AgeSanitizedKeyRing>;
+// One extra hit detects a following page without a separate count query.
+const CASE_PAGE_SIZE: u32 = 50;
 const ONBOARDING: &str =
     "No cases indexed yet. Run tracevault collect or tracevault sync to add a case.";
 
@@ -36,7 +38,9 @@ pub enum UiMode {
     Searching {
         previous_query: String,
         previous_selected: usize,
+        previous_result_offset: u32,
         previous_tab: DetailTab,
+        edited: bool,
     },
     Help,
     Quitting,
@@ -77,7 +81,6 @@ enum DetailState {
     Onboarding,
     EmptySearch,
     Error(String),
-    StagedOnly(String),
     GcPreview(Vec<Line<'static>>),
     Card {
         caption: String,
@@ -102,7 +105,6 @@ impl DetailState {
             Self::Onboarding => Cow::Owned(vec![Line::from(ONBOARDING)]),
             Self::EmptySearch => Cow::Owned(vec![Line::from("No matching searchable cases.")]),
             Self::Error(msg) => Cow::Owned(vec![Line::from(Span::styled(clean(msg), ALERT))]),
-            Self::StagedOnly(msg) => Cow::Owned(vec![Line::from(msg.clone())]),
             Self::GcPreview(lines)
             | Self::Card { lines, .. }
             | Self::Paged { lines, .. }
@@ -117,7 +119,7 @@ impl DetailState {
             Self::Card { caption, .. }
             | Self::Paged { caption, .. }
             | Self::Blob { caption, .. } => caption,
-            Self::Onboarding | Self::EmptySearch | Self::StagedOnly(_) => "",
+            Self::Onboarding | Self::EmptySearch => "",
         }
     }
 
@@ -127,7 +129,6 @@ impl DetailState {
             Self::Onboarding
             | Self::EmptySearch
             | Self::Error(_)
-            | Self::StagedOnly(_)
             | Self::GcPreview(_)
             | Self::Card { .. } => None,
         }
@@ -139,7 +140,6 @@ impl DetailState {
             Self::Onboarding
             | Self::EmptySearch
             | Self::Error(_)
-            | Self::StagedOnly(_)
             | Self::GcPreview(_)
             | Self::Card { .. }
             | Self::Paged { .. } => 0,
@@ -160,6 +160,10 @@ pub struct TuiApp {
     pub selected: usize,
     pub hits: Vec<SearchHit>,
     pub stats: IndexStats,
+    index_token: Option<IndexChangeToken>,
+    repo: Option<String>,
+    result_offset: u32,
+    more_results: bool,
     detail: DetailState,
     scroll: Cell<usize>,
     max_scroll: Cell<usize>,
@@ -169,23 +173,37 @@ pub struct TuiApp {
 }
 
 impl TuiApp {
-    /// Start with the visible search results. The first detail read is explicit.
+    /// Seed the renderer. The first gateway refresh replaces unversioned results
+    /// with a fresh authorized page before loading the selection.
     #[must_use]
     pub fn new(stats: IndexStats, hits: Vec<SearchHit>) -> Self {
-        Self {
+        let mut app = Self {
             query: String::new(),
             mode: UiMode::Normal,
             tab: DetailTab::Card,
             selected: 0,
-            hits,
+            hits: Vec::new(),
             stats,
+            index_token: None,
+            repo: None,
+            result_offset: 0,
+            more_results: false,
             detail: DetailState::Onboarding,
             scroll: Cell::new(0),
             max_scroll: Cell::new(0),
             viewport: Cell::new(1),
             offset: 0,
             blob: 0,
-        }
+        };
+        app.set_hits(hits);
+        app
+    }
+
+    fn set_hits(&mut self, mut hits: Vec<SearchHit>) {
+        self.more_results = hits.len() > CASE_PAGE_SIZE as usize;
+        hits.truncate(CASE_PAGE_SIZE as usize);
+        self.hits = hits;
+        self.selected = self.selected.min(self.hits.len().saturating_sub(1));
     }
 
     /// True while typing into the search bar.
@@ -218,56 +236,121 @@ impl TuiApp {
         self.scroll.get()
     }
 
-    /// Apply exactly the work requested by a key event.
+    fn search_error(&mut self, message: &str) {
+        self.index_token = None;
+        self.hits.clear();
+        self.more_results = false;
+        self.result_offset = 0;
+        self.selected = 0;
+        self.offset = 0;
+        self.blob = 0;
+        self.scroll.set(0);
+        self.max_scroll.set(0);
+        if let UiMode::Searching { edited, .. } = &mut self.mode {
+            *edited = true;
+        }
+        self.detail = DetailState::Error(message.into());
+    }
+
+    /// Check cached rows on every interaction, including a redraw without a key.
     pub async fn refresh<V: SanitizedVaultReader + 'static>(
         &mut self,
         reader: &Reader<V>,
         action: Refresh,
     ) {
-        match action {
-            Refresh::None => {}
-            Refresh::Detail => self.refresh_detail(reader).await,
-            Refresh::Search => self.refresh_from_gateway(reader).await,
-            Refresh::Reload => {
-                let Ok(stats) = reader.index().stats() else {
-                    self.hits.clear();
-                    self.detail = DetailState::Error("Unable to reload archive statistics.".into());
-                    return;
-                };
-                self.stats = stats;
-                self.refresh_from_gateway(reader).await;
+        const UNREADABLE: &str = "Cannot verify the index. Quit and reopen the explorer.";
+        let changed = if self.is_searching() {
+            "Index changed. Edit the search or press Esc to go back."
+        } else {
+            "Index changed. Press r to reload."
+        };
+        if self.should_quit() {
+            return;
+        }
+        let Ok(before) = reader.index().change_token() else {
+            self.search_error(UNREADABLE);
+            return;
+        };
+        let search = matches!(action, Refresh::Search | Refresh::Reload);
+        if !search && self.index_token.is_some_and(|token| token != before) {
+            // A different case may now occupy the selected row. Never open it on stale Enter.
+            self.search_error(changed);
+            return;
+        }
+        if action == Refresh::None && (self.index_token.is_some() || self.hits.is_empty()) {
+            return;
+        }
+        if self.index_token != Some(before) || action == Refresh::Reload {
+            let Ok(stats) = reader.index().stats() else {
+                self.search_error("Unable to reload archive statistics.");
+                return;
+            };
+            self.stats = stats;
+        }
+        if search || self.index_token.is_none() {
+            let seed = self
+                .selected_hit()
+                .filter(|_| !search)
+                .map(|h| (h.case_id.clone(), h.revision));
+            if let Err(message) = self.fetch_page(reader) {
+                self.search_error(message);
+                return;
+            }
+            if let Some((id, revision)) = seed
+                && !self
+                    .selected_hit()
+                    .is_some_and(|h| h.case_id == id && h.revision == revision)
+            {
+                self.search_error(changed);
+                return;
             }
         }
-    }
-
-    /// Run one full-text search and refresh the selected detail.
-    pub async fn refresh_from_gateway<V: SanitizedVaultReader + 'static>(
-        &mut self,
-        reader: &Reader<V>,
-    ) {
-        let query = SearchQuery {
-            query: self.query.clone(),
-            limit: 100,
-            ..SearchQuery::default()
-        };
-        if let Ok(hits) = reader.search_cases(&query) {
-            self.hits = hits;
-            self.selected = self.selected.min(self.hits.len().saturating_sub(1));
-            self.refresh_detail(reader).await;
-        } else {
-            self.hits.clear();
-            self.detail =
-                DetailState::Error("Search failed. Edit the query or press Esc to cancel.".into());
-        }
-    }
-
-    /// Read the current view without rerunning the search.
-    pub async fn refresh_detail<V: SanitizedVaultReader + 'static>(&mut self, reader: &Reader<V>) {
         self.scroll.set(0);
         self.max_scroll.set(0);
         self.detail = detail::load(self, reader)
             .await
             .unwrap_or_else(DetailState::Error);
+        match reader.index().change_token() {
+            Ok(after) if after == before => self.index_token = Some(after),
+            Ok(_) => self.search_error(changed),
+            Err(_) => self.search_error(UNREADABLE),
+        }
+    }
+
+    /// Fetch one window of matches. A changed index can invalidate the saved page.
+    fn fetch_page<V: SanitizedVaultReader + 'static>(
+        &mut self,
+        reader: &Reader<V>,
+    ) -> Result<(), &'static str> {
+        let mut query = SearchQuery {
+            query: self.query.clone(),
+            repo_id: self.repo.clone(),
+            offset: self.result_offset,
+            limit: CASE_PAGE_SIZE + 1,
+            ..SearchQuery::default()
+        };
+        let mut result = reader.search_cases(&query);
+        if self.result_offset != 0 && result.as_ref().is_ok_and(Vec::is_empty) {
+            self.result_offset = 0;
+            self.selected = 0;
+            query.offset = 0;
+            result = reader.search_cases(&query);
+        }
+        self.set_hits(result.map_err(|_| "Search failed. Edit the query or reload the index.")?);
+        Ok(())
+    }
+
+    /// Search the current index and load the selected detail.
+    pub async fn refresh_from_gateway<V: SanitizedVaultReader + 'static>(
+        &mut self,
+        reader: &Reader<V>,
+    ) {
+        self.refresh(reader, Refresh::Search).await;
+    }
+
+    /// Reuse the current page if it belongs to this reader and has not changed.
+    pub async fn refresh_detail<V: SanitizedVaultReader + 'static>(&mut self, reader: &Reader<V>) {
+        self.refresh(reader, Refresh::Detail).await;
     }
 }
 
@@ -315,9 +398,10 @@ impl Drop for TerminalGuard {
 pub async fn run_interactive_tui<V: SanitizedVaultReader + 'static>(
     reader: Reader<V>,
 ) -> Result<(), String> {
+    let token = reader.index().change_token().map_err(|e| e.to_string())?;
     let stats = reader.index().stats().map_err(|e| e.to_string())?;
     let mut app = TuiApp::new(stats, Vec::new());
-    app.refresh_from_gateway(&reader).await;
+    app.index_token = Some(token);
 
     let _panic = PanicGuard::install();
     enable_raw_mode().map_err(|e| format!("enable raw mode: {e}"))?;
@@ -326,14 +410,16 @@ pub async fn run_interactive_tui<V: SanitizedVaultReader + 'static>(
     execute!(stdout, EnterAlternateScreen).map_err(|e| format!("enter alternate screen: {e}"))?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(stdout)).map_err(|e| format!("init terminal: {e}"))?;
+    app.refresh_from_gateway(&reader).await;
     while !app.should_quit() {
         terminal
             .draw(|frame| render_app(frame, &app))
             .map_err(|e| format!("draw terminal: {e}"))?;
-        if let Event::Key(key) = event::read().map_err(|e| format!("read event: {e}"))? {
-            let action = app.handle_key(key);
-            app.refresh(&reader, action).await;
-        }
+        let action = match event::read().map_err(|e| format!("read event: {e}"))? {
+            Event::Key(key) => app.handle_key(key),
+            _ => Refresh::None,
+        };
+        app.refresh(&reader, action).await;
     }
     Ok(())
 }

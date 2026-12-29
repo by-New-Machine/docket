@@ -18,7 +18,7 @@ use tv_spec::{
 pub use cache::{DEFAULT_CACHE_MAX_BYTES, SecureCache};
 pub use publication::PublicationLock;
 pub use sqlite::{
-    EvidenceRevision, IndexStats, IndexedArtifactRecord, IndexedRevisionSummary,
+    EvidenceRevision, IndexChangeToken, IndexStats, IndexedArtifactRecord, IndexedRevisionSummary,
     LatestArtifactWatermark, MigrationState, ReadOnlySqliteIndex, SqliteIndex,
 };
 

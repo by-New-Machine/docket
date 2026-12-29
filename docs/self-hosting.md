@@ -1,9 +1,11 @@
 # Self-hosting `tracevaultd`
 
-Deploy `tracevaultd` on a Linux server or NAS as a write-once encrypted ciphertext receiver on loopback, then optionally add secondary replication or read-only HTTP MCP. Read this guide when setting up a persistent host, terminating TLS, pushing directly from the `tracevault` CLI, or rotating daemon credentials. Run the Linux examples from a clean checkout in Bash with shell tracing off.
+Use `tracevaultd` to store encrypted objects away from your workstation. The workstation still collects, redacts, indexes and verifies the data. A receiver does not discover sessions or maintain a search index for you.
+
+These Linux instructions assume Bash with tracing disabled, a trusted checkout matching the daemon, a new dedicated data directory and administrator access. The service and storage commands change the host. For a local-only archive, use the [CLI guide](working-with-data.md) instead.
 
 > [!WARNING]
-> **Keep raw keys and workstation state off the server, and scope your bearer tokens:**
+> **Keep raw keys and workstation state off the server. Use scoped bearer tokens.**
 >
 > - **Never copy or mount `raw.agekey` on the server.** Keep it on the ingest workstation and in offline recovery storage. Never share the workstation's home directory, `keys/` directory, or plaintext staging area with a server, container, or build context—use a dedicated server data directory and a trusted local builder.
 > - **Treat the server store as sensitive.** The receiver stores both `raw` and `sanitized` ciphertext; a sanitized key unlocks manifests and sanitized content, so protect the index, cache, and backups accordingly.
@@ -16,14 +18,14 @@ Start with a keyless receiver on loopback. Add `sanitized.agekey` only when you 
 | Mode | Required files on server | Active routes | `/healthz` flags |
 | --- | --- | --- | --- |
 | **Keyless CAS receiver** (default) | Primary CAS store (`vault/`) and write token file (`write_token`) or legacy env file | `GET /healthz`; write-authenticated `/v1/vault/meta`, `/v1/objects/{domain}/{digest}`, `/v1/refs`, `/v1/refs/{case_id}/{revision}`, `/v1/proofs/{case_id}/{revision}` | `"ok": true`, `"raw_custody": false`, `"secondary_configured": false`, `"mcp_enabled": false` |
-| **+ Replication** ([setup](#replicate-a-revision)) | Above + `keys/sanitized.agekey` (`0600`) + distinct secondary directory (`0700`); no index needed | Above + write-authenticated `POST /v1/replicate/{case_id}/{revision}` | `"secondary_configured": true` |
-| **+ Read-only HTTP MCP** ([setup](#enable-read-only-mcp)) | Above + `keys/sanitized.agekey` (`0600`) + `index.sqlite` snapshot (`0600`) + MCP read token (`mcp_read_token`) or legacy token | Above + MCP-authenticated Streamable HTTP at `/mcp` | `"mcp_enabled": true` |
+| **Receiver with replication** ([setup](#replicate-a-revision)) | Above + `keys/sanitized.agekey` (`0600`) + distinct secondary directory (`0700`); no index needed | Above + write-authenticated `POST /v1/replicate/{case_id}/{revision}` | `"secondary_configured": true` |
+| **Receiver with HTTP MCP** ([setup](#enable-read-only-mcp)) | Keyless receiver setup plus `keys/sanitized.agekey` (`0600`) + `index.sqlite` snapshot (`0600`) + MCP read token (`mcp_read_token`) or legacy token | Receiver routes plus MCP-authenticated Streamable HTTP at `/mcp` | `"mcp_enabled": true` |
 
 ## Create scoped tokens
 
-Generate distinct 32-byte (64-hex) tokens on the server. `tracevaultd` requires every token to be at least **32 bytes**, rejects whitespace and control characters, enforces that `--write-token-*` and `--mcp-read-token-*` are distinct, and refuses any token file larger than `4096` bytes or accessible to group/other (`mode & 0o077 != 0`). Keep token files outside the checkout; `set -C` refuses to overwrite existing files.
+On the server, generate a different 32-byte random value per scope and encode it as 64 hex characters. The [token reader](../crates/tv-daemon/src/auth.rs) strips trailing line endings from files, requires at least 32 bytes per token, rejects whitespace and control characters and caps a file at 4,096 bytes. On Unix use a regular file with one link and no group or other permissions. Keep credentials outside the checkout. The commands below refuse to overwrite existing files.
 
-**Recommended — file-based scoped tokens:**
+The examples below use two scoped token files. For a receiver without MCP credentials, create only `write_token` and omit the read token wherever specified below.
 
 ```bash
 sudo install -d -o root -g root -m 0700 /etc/tracevault
@@ -31,21 +33,33 @@ sudo sh -ec '
   umask 077
   set -C
   openssl rand -hex 32 > /etc/tracevault/write_token
-  openssl rand -hex 32 > /etc/tracevault/mcp_read_token
-  chmod 0400 /etc/tracevault/write_token /etc/tracevault/mcp_read_token
+  chmod 0400 /etc/tracevault/write_token
 '
 ```
 
-- For **Docker Compose**, change ownership to UID/GID `10001` (`sudo chown 10001:10001 /etc/tracevault/write_token /etc/tracevault/mcp_read_token`) because Compose bind-mounts `secrets:` files directly into the container at `/run/secrets/`.
-- For **systemd**, keep the files root-owned (`0400`) and deliver them via `LoadCredential=` so systemd passes them to the unprivileged `tracevault` user under `%d/`.
-- **Legacy single-token mode:** `--auth-token-env TRACEVAULTD_TOKEN` (used by the default unit and Compose file) and `--auth-token-file <path>` remain supported for single-client setups where one token covers both `/v1/*` and `/mcp`:
+When configuring the MCP read scope, also create its independent credential.
+
+```bash
+sudo sh -ec '
+  umask 077
+  set -C
+  openssl rand -hex 32 > /etc/tracevault/mcp_read_token
+  chmod 0400 /etc/tracevault/mcp_read_token
+'
+```
+
+- For **Docker Compose** on a rootful Linux engine without user namespace remapping, set the owner of the selected files to UID and GID `10001`. For just the write token run `sudo chown 10001:10001 /etc/tracevault/write_token`. For both tokens run `sudo chown 10001:10001 /etc/tracevault/write_token /etc/tracevault/mcp_read_token`. Compose mounts the file-backed [secrets](https://docs.docker.com/compose/how-tos/use-secrets/) in `/run/secrets/`. Check the effective UID mapping on other setups.
+- For **systemd**, keep the files root-owned (`0400`) and deliver them via [`LoadCredential=`](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html) so systemd passes them to the unprivileged `tracevault` user under `%d/`.
+
+**Legacy single-token mode** grants both scopes to one client. Use the following alternative only with the unmodified service unit or Compose environment. The daemon also supports `--auth-token-file PATH`. Do not mix scoped and legacy options.
 
 ```bash
 sudo install -d -o root -g root -m 0700 /etc/tracevault
 sudo sh -ec '
   umask 077
   set -C
-  printf "TRACEVAULTD_TOKEN=%s\n" "$(openssl rand -hex 32)" > /etc/tracevault/tracevaultd.env
+  token=$(openssl rand -hex 32)
+  printf "TRACEVAULTD_TOKEN=%s\n" "$token" > /etc/tracevault/tracevaultd.env
 '
 ```
 
@@ -60,11 +74,7 @@ Choose either a verified GitHub release binary or a source build.
 **Prebuilt release (Linux x86-64):**
 
 1. Download `tracevaultd-<tag>-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS.txt` from the trusted GitHub release into an empty directory.
-2. Verify both the GitHub build-provenance attestation and the SHA-256 checksum (requiring `OK` for that exact archive) before extracting:
-   ```bash
-   gh attestation verify tracevaultd-<tag>-x86_64-unknown-linux-gnu.tar.gz --repo loutab4k/tracevault
-   sha256sum --check --ignore-missing SHA256SUMS.txt
-   ```
+2. Follow [Verify one archive](../SECURITY.md#verify-one-archive). Stop unless the exact binary archive's digest, signing workflow, repository and source tag check out.
 3. Extract and install the binary from that directory, then use the matching tag's [systemd unit](../deploy/tracevaultd.service):
    ```bash
    sudo install -o root -g root -m 0755 tracevaultd /usr/local/bin/tracevaultd
@@ -72,28 +82,10 @@ Choose either a verified GitHub release binary or a source build.
 
 **Build from source (Linux):**
 
-Requires Rust 1.95 or newer, a C toolchain (`build-essential`, `pkg-config`), and `binutils` (**no CMake required** for `tracevaultd`).
-
-> [!IMPORTANT]
-> Build the daemon alone, and run `nm -C` **before** `strip`. Building the CLI in the same Cargo invocation can enable `tv-vault/raw-custody` through [feature unification](https://doc.rust-lang.org/cargo/reference/resolver.html#features), and stripping removes the symbol table needed to prove `RawKeyRing` was never linked.
+Use Rust 1.95 or newer, a native C toolchain, `pkg-config` and `binutils`. Run the [dependency checks](../CONTRIBUTING.md#verify-release-isolation) and [separate builds and binary checks](../SECURITY.md#release-isolation) on the trusted build machine. Keep the unstripped CLI as a positive control there. Copy only the checked daemon to the server and install it from your protected transfer directory.
 
 ```bash
-(
-  set -eo pipefail
-  cargo tree -p tv-daemon -e features --locked -f '{p} {f}' |
-    awk '/raw-custody|russh|ssh-key|services-sftp|services-s3|aws-lc/ { exit 1 } END { if (!NR) exit 1 }'
-  cargo build --release --locked -p tv-daemon --bin tracevaultd
-  export LC_ALL=C
-  nm -C target/release/tracevaultd | awk '
-    /tv_daemon|tracevaultd/ { found = 1 }
-    /RawKeyRing|raw\.agekey/ { bad = 1 }
-    END { exit bad || !found }
-  '
-  strings target/release/tracevaultd |
-    awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
-  strip target/release/tracevaultd
-  sudo install -o root -g root -m 0755 target/release/tracevaultd /usr/local/bin/tracevaultd
-)
+sudo install -o root -g root -m 0755 tracevaultd /usr/local/bin/tracevaultd
 ```
 
 ### 2. Create the service account
@@ -124,7 +116,14 @@ mountpoint /var/lib/tracevault/vault
 
 Return to the checkout. The shipped [systemd unit](../deploy/tracevaultd.service) passes `--vault-home /var/lib/tracevault`, placing the CAS under `vault/`. Pass `--vault-dir` if you want to override only the CAS path, and give any external store its own `ReadWritePaths=` entry and mount dependency.
 
-Install the base unit, then add a drop-in (`sudo systemctl edit tracevaultd`) to switch from the legacy `EnvironmentFile=` default to scoped `LoadCredential=` files:
+On a fresh systemd host install the unit first. Keep any existing local customizations when upgrading.
+
+```bash
+sudo install -m 0644 deploy/tracevaultd.service /etc/systemd/system/tracevaultd.service
+sudo systemctl daemon-reload
+```
+
+For scoped tokens, run `sudo systemctl edit tracevaultd.service` and enter this drop-in. Legacy users with `tracevaultd.env` keep the base unit.
 
 ```ini
 [Service]
@@ -135,10 +134,9 @@ ExecStart=
 ExecStart=/usr/local/bin/tracevaultd --bind 127.0.0.1:8787 --vault-home /var/lib/tracevault --write-token-file %d/write_token --mcp-read-token-file %d/mcp_read_token
 ```
 
-(Omit the `mcp_read_token` lines if you want a write-only receiver with `/mcp` disabled.) Then verify and enable the service:
+For the write scope alone remove both `LoadCredential=mcp_read_token:…` and the **argument pair** `--mcp-read-token-file %d/mcp_read_token`. Keep `ExecStart=` and the write credential. Verify and start the service.
 
 ```bash
-sudo install -m 0644 deploy/tracevaultd.service /etc/systemd/system/tracevaultd.service
 sudo systemd-analyze verify /etc/systemd/system/tracevaultd.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now tracevaultd.service
@@ -153,7 +151,7 @@ Requires Docker Engine 28 or newer for [loopback port publishing](https://docs.d
 - The runtime image contains **no `curl`**—its `HEALTHCHECK` runs the built-in `/usr/local/bin/tracevaultd healthcheck` probe.
 - The container runs with a read-only root filesystem and listens on `0.0.0.0:8787` internally. Keep other containers off its network and preserve the `127.0.0.1:8787` loopback port mapping in [Compose](../deploy/docker-compose.yml).
 
-For **scoped Docker secrets**, edit `deploy/docker-compose.yml` directly to remove the base `environment:` block (which enforces `${TRACEVAULTD_TOKEN:?...}` before Compose merges overrides) and uncomment the `secrets:` and `command:` blocks:
+For **scoped Docker secrets**, use a deployment copy of [the Compose file](../deploy/docker-compose.yml) in `deploy/`. Remove the `environment:` block in that copy. The required legacy variable is expanded before overrides merge. Enable its `secrets:` and `command:` blocks as shown here, keeping the other settings. The commands assume the resulting file is named `deploy/docker-compose.yml`.
 
 ```yaml
 services:
@@ -176,25 +174,40 @@ secrets:
     file: /etc/tracevault/mcp_read_token
 ```
 
-Start the stack (using the legacy env file if you did not switch to `secrets:`):
+For the write scope alone remove `mcp_read_token` from the service secrets and top-level definitions, and remove both `--mcp-read-token-file` and its value from `command`.
+
+Choose the helper that matches your setup and keep the same shell. **Scoped secrets** use no legacy environment file.
+
+```bash
+vault_compose() {
+  sudo env -u TRACEVAULTD_TOKEN docker compose -p tracevault \
+    -f deploy/docker-compose.yml "$@"
+}
+```
+
+**Legacy only** uses the unmodified Compose file and the combined token.
 
 ```bash
 vault_compose() {
   sudo env -u TRACEVAULTD_TOKEN docker compose -p tracevault \
     --env-file /etc/tracevault/tracevaultd.env -f deploy/docker-compose.yml "$@"
 }
-vault_compose config --quiet
-vault_compose up --build --detach --wait
+```
+
+Check the selected configuration and start the stack only on success.
+
+```bash
+vault_compose config --quiet && vault_compose up --build --detach --wait
 ```
 
 > [!NOTE]
-> - Keep the same shell for subsequent `vault_compose` commands. Always run `config --quiet`—plain `config` prints resolved environment variables.
+> - Use `config --quiet`. Plain `config` can print credentials.
 > - Named volumes back `/var/lib/tracevault` and `/var/lib/tracevault-secondary`; the second volume stays idle until replication is configured.
 > - If you use host bind mounts instead of named volumes, create fresh dedicated directories owned by UID and GID `10001` with mode `0700`. Never mount an existing client archive.
 
 ## Check the receiver
 
-Use the built-in healthcheck (works with zero external HTTP tools) plus loopback authentication checks against the running daemon:
+Run the checks on the host. For Compose, replace the first command with `vault_compose exec -T tracevaultd /usr/local/bin/tracevaultd healthcheck`. The remaining probes use the host's `curl`. For a write scope alone, skip the read-token probe.
 
 ```bash
 # Built-in probe (exits 0 only on HTTP 200 JSON with "ok": true)
@@ -216,32 +229,33 @@ sudo awk '{print "Authorization: Bearer " $0}' /etc/tracevault/mcp_read_token |
     http://127.0.0.1:8787/v1/refs
 ```
 
-(If you run legacy single-token mode, replace `/etc/tracevault/write_token` with `sudo sed -n 's/^TRACEVAULTD_TOKEN=/Authorization: Bearer /p' /etc/tracevault/tracevaultd.env` and skip the `403` check.)
+For legacy mode, skip the read-token probe. Use this complete pipeline for the successful request.
+
+```bash
+sudo sed -n 's/^TRACEVAULTD_TOKEN=/Authorization: Bearer /p' /etc/tracevault/tracevaultd.env |
+  curl -q --noproxy '*' -fsS --max-time 5 -H @- -o /dev/null -w '%{http_code}\n' \
+    http://127.0.0.1:8787/v1/refs
+```
 
 Expected results on a fresh keyless receiver:
 
 1. `tracevaultd healthcheck` exits `0`, and `GET /healthz` returns JSON with `"ok": true`, `"raw_custody": false`, `"mcp_enabled": false`, and `"secondary_configured": false`.
 2. Unauthenticated `GET /v1/refs` returns `401`.
 3. Write-token `GET /v1/refs` returns `200`.
-4. Scoped MCP-read-token `GET /v1/refs` returns `403`.
+4. If configured, the scoped MCP read token gets `403` on `GET /v1/refs`.
 
 > [!NOTE]
 > `raw_custody` is a static constant in the [router](../crates/tv-daemon/src/server.rs); it does not scan the filesystem or binary at runtime.
 
-The authenticated [HTTP routes](architecture.md#server-interfaces) under `/v1/*` enforce write-once CAS semantics (`409 Conflict` if an existing object or ref is uploaded with differing bytes; `204` on identical replay), require `age-encryption.org/v1\n` framing on objects and refs, and cap active requests at `32`. The daemon neither ingests local sessions nor builds a search index from uploads.
-
-| Route group | Auth scope | Maximum request body | Notes |
-| --- | --- | --- | --- |
-| `/v1/objects/{domain}/{digest}`, `/v1/refs/{case_id}/{revision}` | Write (or legacy) | `256 MiB` | Requires `age-encryption.org/v1\n` framing; write-once (`409` on mismatch). |
-| `/v1/proofs/{case_id}/{revision}` | Write (or legacy) | **`64 KiB`** | Must be valid JSON. |
-| `/v1/vault/meta` | Write (or legacy) | `1 MiB` | Write-once recipient binding (`409` on mismatch). |
-| `/mcp` | MCP read (or legacy) | `4 MiB` | Streamable HTTP MCP (`503` when disabled). |
+See [HTTP routes and body limits](architecture.md#server-interfaces) for object framing, retry behavior and request sizes. The write scope also permits reading ciphertext. An accepted upload alone does not prove that the bytes decrypt. See the [security policy](../SECURITY.md#http-authentication-and-daemon-controls) for the combined token and scoped route groups.
 
 ### Populate a receiver
 
-**Recommended — push natively from the `tracevault` CLI:**
+**From the trusted workstation**
 
-Point `tracevault` at your TLS-terminated `tracevaultd` endpoint with `--vault-url` and `--vault-token-file` (or `--vault-token-env`), or persist the backend in `<vault_home>/config.toml`:
+For a new remote primary, configure [TLS](#terminate-tls-at-nginx) and deliver the write token to a private, single-link file on the workstation. Use a dedicated `--vault-home` for the new archive. Switching an existing primary URL does not transfer its objects. For a copy of an existing local vault, use `replicate` instead.
+
+Set the backend in that archive's `config.toml`. Replace the sample hostname with your receiver.
 
 ```toml
 # <vault_home>/config.toml
@@ -250,20 +264,9 @@ url = "https://vault.example.com"
 token_file = "keys/write_token" # relative to <vault_home>, or absolute path
 ```
 
-Then initialize, upload, verify, and (optionally) purge local staging directly from the workstation:
+With `TRACEVAULT_HOME` set to that private directory, use `tracevault init`, [collect a session](working-with-data.md#collect-and-verify) and run `tracevault upload-and-verify CASE_ID`. Check `tracevault scrub CASE_ID` before removing any verified staging files. For a one-command backend selection, supply both `--vault-url https://vault.example.com` and `--vault-token-file /private/path/write_token` on **each** operation using that backend. CLI URL overrides do not inherit credentials from the configured backend.
 
-```bash
-tracevault init \
-  --vault-url https://vault.example.com \
-  --vault-token-file ~/.config/tracevault/write_token
-
-tracevault upload-and-verify <case_id> \
-  --vault-url https://vault.example.com \
-  --vault-token-file ~/.config/tracevault/write_token \
-  --purge-staging
-```
-
-You can also use `tracevault replicate <case_id> --secondary-url https://backup.example.com --secondary-token-file ...` to push an opaque secondary copy to a remote `tracevaultd`.
+To copy a verified revision to a second receiver from the workstation, use `tracevault replicate CASE_ID --revision 1 --secondary-url https://backup.example.com --secondary-token-file /private/path/secondary_write_token`. Replace the example revision, destination and token path.
 
 **Manual HTTP transfer (custom clients or troubleshooting):**
 
@@ -278,7 +281,7 @@ If you upload without the CLI, use a trusted client over TLS or a private tunnel
 
 ### 1. Snapshot `index.sqlite` on the workstation
 
-A live SQLite database may still hold uncommitted changes in its write-ahead log. On the trusted workstation, set `TRACEVAULT_HOME` to the absolute vault home and create a standalone [SQLite backup](https://www.sqlite.org/cli.html#special_commands_to_sqlite3_dot_commands_) in an empty private staging directory outside it:
+A live SQLite database can have **committed** changes that exist only in the [write-ahead log](https://www.sqlite.org/wal.html). Copying the main database file alone can miss them. The snapshot can disclose source paths and restricted metadata. Share it only with a trusted host. On the trusted workstation, set `TRACEVAULT_HOME` to the absolute vault home and create a standalone [SQLite backup](https://www.sqlite.org/cli.html) in an empty private staging directory outside it:
 
 ```bash
 (
@@ -287,6 +290,7 @@ A live SQLite database may still hold uncommitted changes in its write-ahead log
   db="${TRACEVAULT_HOME:?set the workstation vault home}/index.sqlite"
   test -f "$db"
   test ! -e index.sqlite
+  test ! -L index.sqlite
   sqlite3 -batch -init /dev/null "$db" '.backup index.sqlite'
   sqlite3 -batch -init /dev/null index.sqlite 'PRAGMA journal_mode=DELETE; PRAGMA quick_check;'
 )
@@ -344,17 +348,17 @@ vault_compose -f /etc/tracevault/compose.yml up --detach --force-recreate --wait
 
 ### 3. Verify startup
 
-`tracevaultd` checks the MCP credential (`--mcp-read-token-*` or legacy token), sanitized key, and index at startup. Confirm `"mcp_enabled": true` on `GET /healthz`, then connect MCP clients using Streamable HTTP at `/mcp` with the **MCP read token**. Authenticated requests to `/mcp` return `503` when the gateway is disabled; a malformed key or unreadable index prevents startup.
+`tracevaultd` checks the MCP credential (`--mcp-read-token-*` or legacy token), sanitized key, and index at startup. Confirm `"mcp_enabled": true` on `GET /healthz`, then connect MCP clients using Streamable HTTP at `/mcp` with the **MCP read token**. Authenticated requests to `/mcp` return `503` when the gateway is disabled; a malformed key or invalid index selected for MCP can prevent startup. If credentials, the key or the index were missing at startup, install them and restart the daemon. A write-only token cannot authorize `/mcp`.
 
 ## Replicate a revision
 
 Replication copies and verifies a revision from the primary CAS to a distinct secondary directory, ideally on another device or NAS.
 
 - Use mode `0700` and the same owner as the primary store. Never nest either store inside the other or alias the same storage through two mounts.
-- Replication requires the matching `sanitized.agekey` on the server to decrypt the manifest (even when MCP is disabled). **No `index.sqlite` is needed.**
+- Server-side replication needs the matching [sanitized key](#enable-read-only-mcp) to decrypt the manifest. **No index or MCP credential is required.** The examples below use a write token only. To keep MCP active too, retain the read credential and its `--mcp-read-token-file` argument pair. A combined legacy token can enable MCP if the index and key are present.
 - `--secondary-backend-id` defaults to `secondary` and cannot be blank or `primary`.
 
-**systemd:** Create the secondary directory on the server first, extend your systemd drop-in (`sudo systemctl edit tracevaultd`) with `--secondary-dir` and `ReadWritePaths=`, and restart the service:
+**systemd.** Create the secondary directory on the server. Edit the scoped-token drop-in from option A, retaining its `EnvironmentFile=` reset and `LoadCredential=write_token:…` entry. Replace its `ExecStart` settings with the ones below. Reload systemd and restart the service.
 
 ```bash
 sudo install -d -o tracevault -g tracevault -m 0700 /var/lib/tracevault-secondary
@@ -367,7 +371,7 @@ RequiresMountsFor=/var/lib/tracevault-secondary
 [Service]
 ReadWritePaths=/var/lib/tracevault-secondary
 ExecStart=
-ExecStart=/usr/local/bin/tracevaultd --bind 127.0.0.1:8787 --vault-home /var/lib/tracevault --write-token-file %d/write_token --mcp-read-token-file %d/mcp_read_token --secondary-dir /var/lib/tracevault-secondary --secondary-backend-id secondary
+ExecStart=/usr/local/bin/tracevaultd --bind 127.0.0.1:8787 --vault-home /var/lib/tracevault --write-token-file %d/write_token --secondary-dir /var/lib/tracevault-secondary --secondary-backend-id secondary
 ```
 
 **Compose:** Add `--secondary-dir` and `--secondary-backend-id` to `command:` under `services.tracevaultd` in `/etc/tracevault/compose.yml` and recreate the container. Named volumes on the same disk share a failure domain—mount a separate device for an independent copy:
@@ -380,15 +384,13 @@ command:
   - /var/lib/tracevault
   - --write-token-file
   - /run/secrets/write_token
-  - --mcp-read-token-file
-  - /run/secrets/mcp_read_token
   - --secondary-dir
   - /var/lib/tracevault-secondary
   - --secondary-backend-id
   - secondary
 ```
 
-After restarting, confirm `"secondary_configured": true` on `GET /healthz`. Replication runs on demand via `POST /v1/replicate/{case_id}/{revision}` using the **write token** (replace the example with an existing encrypted revision from `GET /v1/refs`):
+After restarting, confirm `"secondary_configured": true` on `GET /healthz`. This confirms a secondary directory was configured. It does not check the key or copy any data. Replication runs on demand via `POST /v1/replicate/{case_id}/{revision}` using the **write token** (replace the example with an existing encrypted revision from `GET /v1/refs`):
 
 ```bash
 sudo awk '{print "Authorization: Bearer " $0}' /etc/tracevault/write_token |
@@ -428,7 +430,7 @@ server {
 }
 ```
 
-Validate the configuration with `sudo nginx -t` before reloading Nginx. The MCP transport accepts loopback hosts by default; rejecting requests carrying `Origin` preserves the daemon's same-origin check. Verify over HTTPS that `GET /v1/refs` returns `401` without credentials, `403` with the MCP read token, and `200` with the write token.
+Validate the configuration with `sudo nginx -t` before reloading Nginx. This example rejects all requests with a nonempty `Origin` header, including legitimate browser requests. See [Nginx proxy behavior](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) when adapting it. Verify over HTTPS that `GET /v1/refs` returns `401` without credentials, `403` with a configured MCP read token, and `200` with the write token.
 
 ## Rotate tokens
 

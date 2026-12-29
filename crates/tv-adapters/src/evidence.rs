@@ -297,9 +297,7 @@ impl CheckObserver {
                 return;
             }
             (shell_command(&event.content), None)
-        } else if event.source == "t3"
-            && tool == "command_execution"
-            && event.actor == Actor::Tool
+        } else if event.is_inline_t3_command()
             && matches!(
                 basis,
                 CheckBasis::ExitCode | CheckBasis::ToolStatus | CheckBasis::Ambiguous

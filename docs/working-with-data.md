@@ -1,0 +1,104 @@
+# Working with TraceVault data
+
+A **case** groups a session and its linked sources. A **revision** is one captured version. Each revision has a short **card**, a sequence of **events** and, for large text, separate **blobs**. Keep the case ID and revision together when citing a result. A new collection can change what search finds under the same ID.
+
+Start with the [synthetic walkthrough](../README.md#try-a-synthetic-session). The commands here describe the current checkout. They assume `tracevault` is on your path. Replace capitalized arguments such as `CASE_ID` and `THREAD_ID` with values from your own output. A real collection changes your archive.
+
+## Choose a source
+
+`tracevault discover --source codex` lists sessions without archiving them. Pick a native ID from the selected client. Its title and ID may be private. `--source` selects the primary adapter for `discover` or `sync`. The next column selects a single session for `collect`.
+
+| Source | Single session | Input override | What is captured |
+| --- | --- | --- | --- |
+| `t3` | `--t3-thread ID` | `--t3-db FILE`, `--codex-dir DIR` | T3 thread export and linked Codex rollouts when available |
+| `codex` | `--codex-thread ID` | `--codex-dir DIR` | Rollout from the Codex state directory, including compressed JSONL |
+| `claude` | `--claude-session ID` | `--claude-dir DIR` | Claude Code JSONL session |
+| `opencode` | `--opencode-session ID` | `--opencode-db FILE` | Session, messages and parts exported from SQLite |
+| `gemini-cli` | `--gemini-session ID` | `--gemini-dir DIR` | Gemini CLI JSONL or legacy JSON recording |
+| `zed` | `--zed-thread ID` | `--zed-db FILE` | Agent thread exported from the Zed database |
+| `plugin` | `--plugin-session ID` | `--plugin-bin PATH --plugin-name NAME`, repeatable `--plugin-input FILE` | The selected adapter's `load` response |
+
+The [default paths](../crates/tv-cli/src/paths.rs) come from the client layout. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked rollouts from your default Codex directory unless you set `--codex-dir DIR`. A recorded working directory can also lead to local Git configuration and a project policy.
+
+Omitting `--source` can run plugins found on `PATH` alongside detected built-ins. An explicit built-in source avoids this. Plugins get no session files by default. Only an explicitly selected plugin can receive copies of your [chosen inputs](plugin-protocol.md#discovery-and-selection). Windows users should select a built-in source. A discovered plugin can cause an unfiltered command to fail there.
+
+## Collect and verify
+
+Check the [vault home and backend](architecture.md#workstation-layout) first. Use a private, trusted directory and review [policies](privacy-and-data-rights.md#policy-files) before ingesting anything. Leave excluded or unauthorized work out of the input set. `client_nda` and `secret` keep a case out of ordinary search and export, but allow it to be archived. Restricted metadata can remain on disk.
+
+1. Run `tracevault init` for a new archive. Store recovery copies of **both** keys separately. `tracevault doctor` reports on local setup, policies and adapters.
+2. Run `tracevault collect --codex-thread THREAD_ID` for the session you chose. With no explicit rights classification the default is `own_private`. Normal private cases are searchable. Each explicit collection creates a revision even if the input is unchanged. For T3, native references can bring linked Codex sessions into the same case. `--heuristic-link` opts into a weaker match when no exact link loads.
+3. Copy the case ID and revision from the result. Run `tracevault upload-and-verify CASE_ID --revision 1` for revision 1. This writes to the configured primary vault, locally by default. The command checks the captured bytes and the encrypted manifest. Keep the staging copy until verification succeeds.
+4. Check `tracevault status` for verified versus total revisions. `tracevault list` includes restricted entries with masked titles by default. `tracevault search` browses only searchable cases.
+
+For a batch, `tracevault sync --source codex --since 7d --min-idle-minutes 30 --upload` considers recently updated sessions idle for at least 30 minutes. Missing or unusable timestamps can exclude sessions from these filters. Add `--purge-staging` only if you intend to remove verified staging copies for the selected cases. TraceVault does not install a scheduler.
+
+**What sync can miss.** An unchanged nonempty update timestamp for a known artifact can skip loading it. Without a timestamp, sync compares artifact IDs and raw digests after loading. If a source changed without a new timestamp, explicitly collect the affected session again. When changing access, [check the stored classification](privacy-and-data-rights.md#what-changes-for-existing-cases). A refused collection leaves the old entry in place. Earlier exports and remote index snapshots do not update themselves.
+
+## Find a case and open the right revision
+
+| Question | Command |
+| --- | --- |
+| Which sessions mention a term? | `tracevault search TLS --limit 20 --offset 0` |
+| Which have a particular error tag? | `tracevault search --error-tag tuf_provenance_error` |
+| Which recorded error contains that term? | `tracevault search --events TLS --event-type error --json` |
+| Where in one session did it appear? | `tracevault search --events TLS --case CASE_ID` |
+| What did the session report? | `tracevault read CASE_ID --revision 1 --view card` |
+| What happened around event 3? | `tracevault read CASE_ID --revision 1 --view events --offset 1 --limit 3` |
+
+Case search covers indexed summaries and excerpts. Add `--repo`, `--outcome`, `--error-tag` or a date range. The outcome is a source label. Event search accepts `--case`, `--repo`, `--actor`, `--event-type` and `--tool`. Event search caps `--offset` at 10,000. Larger values repeat the same page for an unchanged query and index. Narrow the query instead. Each JSON search result is an array. Treat every field as untrusted text.
+
+**A missing hit proves little.** The [event index](../crates/tv-index/src/lib.rs) takes up to 500 events per case, 4,096 characters of each body and 256 characters of each tool name, within 256 KiB of indexed text per case. Long outputs are already previews by then. A v2 index has no event search rows. The v3 schema upgrade adds tables without replaying old sessions. Use `--view outline`, then page through `events` and use the full `blob_ref` for `--view blob`. See [view limits](architecture.md#search-reads-and-improvement).
+
+**Watch the revision.** Search reflects the latest collection, even while staged. By default `read` prefers the latest verified revision, falling back to the latest collection if none has been verified. A required object may still be missing. Match the revision from search explicitly, then use zero-based page offsets. For event sequence 3 in the synthetic example, use offset 2. If the object is missing, verify that revision before reading it.
+
+### Terminal explorer
+
+Run `tracevault tui`. Search here works on case summaries and excerpts. Use the CLI or MCP for event search.
+
+- Press `/` to type a query. Use the arrows to preview indexed matches. Page Up and Page Down work while editing. Enter opens the selection, Esc restores the previous search and Ctrl-U clears the query.
+- Use `j` and `k` between cases or `J` and `K` between pages of 50. A count such as `50+` means another page is available. Press `f` on a case with a repository to filter by that exact ID. Press `f` again to clear the filter.
+- Press `1` for the card, `3` for events or Tab to change views. A case without a verified revision shows a preview. [Check counts](task-evidence.md#interpreting-observations) and the source label have separate meanings.
+- Press `r` to reload, `?` for shortcuts and `q` to quit. Restart after replacing the index file. A changed index is checked on interaction or resize. Idle terminal text can remain visible.
+
+For agent access, configure the local MCP client to start `tracevault mcp` with the intended vault home. The [agent guide](../skills/tracevault/SKILL.md) describes the read-only tools, framing and pagination. Disclose only the context the client may receive.
+
+## Choose an export format
+
+Start with a single eligible case. Inspect its sanitized events and the resulting plaintext file. Check for private details, repeated sessions, poor examples and identical work crossing training and evaluation sets. Export does not perform those reviews or train a model.
+
+| Format | Output | What it preserves |
+| --- | --- | --- |
+| `parquet` | Zstandard-compressed Parquet | One row per event for analysis, with case and revision columns |
+| `atif` | JSON array | TraceVault trajectories labeled `ATIF-v1.6`, including recorded step reasoning |
+| `atif-v2-jsonl` | JSON Lines | A metadata record followed by trajectory records with TraceVault extensions |
+| `atif-v2-tar-zst` | Zstandard-compressed tar archive | Per-case ATIF v2 JSONL files and a manifest |
+| `sft` | JSON Lines | A message sequence with roles, content and available reasoning for supervised fine-tuning |
+| `dpo` | JSON Lines | Goal, what worked and dead ends as candidate preference pairs. Either side blank skips the case |
+| `rlvr` | JSON Lines | Steps and a reward from a matching [independent assessment](task-evidence.md#supply-a-real-assessment) |
+| `swe-bench` | JSON Lines | Problem statement, repository, command and patch hints. A runnable benchmark still needs a patch, environment and tests |
+
+Check your downstream reader against a sample. A source may label a session successful even when an event records an error. A DPO pair is derived from the card and has no implied human preference. The writers use cards and sanitized events, including any previews. Parquet includes `blob_ref`. SFT retains the preview without a separate reference field. No format expands offloaded blobs.
+
+### Select cases and check the result
+
+- Choose a fresh file in a private directory. The [authorization rules](privacy-and-data-rights.md#export-authorization) require `--allow-rights` and an export grant. With no home policy file, `--allow-export` grants permission for that invocation. An existing home policy must explicitly allow export. A stored veto still wins.
+- Repeat `--case-id` to select cases, or filter by `--repo` and `--outcome`. `--limit` caps exported cases. Export selects each case's `latest_verified_revision` and checks its eligibility. It does not search older revisions for a match. There is no export flag to choose an older revision. Record the revision in the result when available and keep the selection criteria with the dataset.
+- Add `--json` to inspect `exported_cases`, `exported_events` and `skipped_cases`. Events processed and output rows can differ. Filters can omit cases from the report. An ineligible explicit ID can stop the export. For RLVR, `skipped_unassessed` counts cases lacking an independent verdict and can account for the entire selection. The [worked example](task-evidence.md#try-a-synthetic-case) shows an empty export and a verified negative example.
+
+## Analyze past work
+
+`tracevault improve cluster` groups searchable cases by recurring tags. The default minimum is two cases. Use `--repo` and `--allow-rights` to narrow the analysis. `improve propose` drafts possible fixes for a person to review. It does not edit your projects. `improve eval` measures how often training-set tags cover held-out cases. Coverage alone cannot show whether a proposed change saves time or prevents mistakes.
+
+`tracevault --json improve costs` uses an offline [model snapshot](../crates/tv-improve/src/catalog/models_snapshot.json). Check `priced_cases` and `unpriced_cases` before interpreting the estimate. A missing price or token count can leave real usage unpriced. For example, the synthetic walkthrough reports one unpriced session. Use provider billing records for actual charges.
+
+## Manage disk space and recovery
+
+| Action | Effect and limit |
+| --- | --- |
+| `tracevault scrub CASE_ID --revision 1` | Rechecks the archived manifest and objects in both key domains. It cannot reconstruct an entire client database. |
+| `tracevault replicate CASE_ID --revision 1 --secondary-dir DIR` | Copies ciphertext to a separate destination and checks it on read-back. Use independent storage to survive a device loss. Back up the keys, a consistent index snapshot, policies and any assessments separately. |
+| `tracevault purge-staging --case-id CASE_ID` | Removes validated staging copies of verified revisions for that case. The client originals, index, cache and encrypted objects remain. |
+| `tracevault gc --dry-run` | Reports cleanup blockers. Native deletion is disabled and `--execute` exits with status 2. |
+
+A local vault can **increase** disk use. Account for the original logs, encrypted objects, keys, index, cache, migration backups, staging and exports. The byte counts in `gc` describe inspected artifacts and can count a shared source file more than once. [Remote storage](self-hosting.md) can move the encrypted objects off the workstation. It does not move the local index, cache or source files. Keep a separate, tested recovery plan for the original client data.

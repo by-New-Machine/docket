@@ -326,11 +326,7 @@ impl CardDistiller for DeterministicCardDistiller {
         let tool_calls = input
             .events
             .iter()
-            .filter(|e| {
-                e.event_type == EventType::ToolCall
-                    || e.event_type == EventType::ToolResult
-                    || e.tool_name.is_some()
-            })
+            .filter(|event| event.is_tool_invocation())
             .count();
 
         CaseCard {

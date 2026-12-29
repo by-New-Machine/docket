@@ -23,16 +23,26 @@ fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
 }
 
 fn header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    let title = Line::from(vec![
-        Span::styled(" tracevault ", Style::new().fg(ACCENT).bold()),
-        Span::styled(
-            format!(
-                " {} searchable · {} verified ",
-                app.stats.searchable_cases, app.stats.verified_revisions
-            ),
+    let mut title = Line::from(Span::styled(" tracevault ", Style::new().fg(ACCENT).bold()));
+    if app.repo.is_some() && app.tab != DetailTab::GcDryRun {
+        let scope = app
+            .hits
+            .first()
+            .and_then(|hit| hit.repo_id.as_deref())
+            .unwrap_or("Repo");
+        let scope = fit(&clean(scope), usize::from(area.width).saturating_sub(26));
+        let hint = if app.is_searching() {
+            ""
+        } else {
+            " · f clear"
+        };
+        title.push_span(Span::styled(format!(" {scope}{hint} "), ACCENT));
+    } else if app.index_token.is_some() {
+        title.push_span(Span::styled(
+            format!(" {} searchable ", app.stats.searchable_cases),
             DIM,
-        ),
-    ]);
+        ));
+    }
     let mut bar = panel(title);
     if app.is_searching() {
         bar = bar.border_style(ACCENT);
@@ -40,7 +50,7 @@ fn header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let input = bar.inner(area);
     let prefix = Span::styled(" / ", ACCENT);
     let hint = if app.is_searching() {
-        "Type to search  ·  Enter to keep  ·  Esc to cancel"
+        "Search cases  ·  ↑/↓ preview  ·  Enter to open"
     } else {
         "Search sanitized cases"
     };
@@ -101,7 +111,7 @@ fn list(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let budget = usize::from(area.width).saturating_sub(4);
     let items = app.hits.iter().map(|hit| {
         let color = if hit.outcome == "success" {
-            GOOD
+            ACCENT
         } else {
             ALERT
         };
@@ -127,10 +137,16 @@ fn list(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         let secondary = Line::from(vec![status, Span::styled(location, DIM)]);
         ListItem::new(vec![primary, secondary])
     });
-    let count = app.hits.len();
-    let position = if count == 0 { 0 } else { app.selected + 1 };
+    let start = u64::from(app.result_offset);
+    let count = start + app.hits.len() as u64;
+    let position = if app.hits.is_empty() {
+        0
+    } else {
+        start + app.selected as u64 + 1
+    };
+    let more = if app.more_results { "+" } else { "" };
     let cases = List::new(items)
-        .block(panel(format!(" Cases  {position}/{count} ")))
+        .block(panel(format!(" Cases  {position}/{count}{more} ")))
         .highlight_symbol("▌ ")
         .highlight_style(Style::new().bg(SELECTED).fg(ACCENT));
     let mut state = ListState::default().with_selected(app.selected_hit().map(|_| app.selected));
@@ -247,46 +263,70 @@ fn detail(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 }
 
 fn footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    let text = if app.is_searching() {
-        " Enter keep   Esc cancel   Ctrl-U clear"
-    } else if area.width < 82 {
-        " j/k case   / search   Tab view   ? keys   q quit"
-    } else if app.tab == DetailTab::Blob {
+    let text = if app.is_searching() && area.width < 55 {
+        " ↑/↓ choose   Enter open   Esc"
+    } else if app.is_searching() {
+        " ↑/↓ preview   Enter open   Esc cancel   Ctrl-U clear"
+    } else if app.tab == DetailTab::GcDryRun {
+        " u/d scroll   Tab view   ?   q"
+    } else if area.width < 60 {
+        " / find   j/k move   ? keys   q"
+    } else if app.tab == DetailTab::Blob && area.width >= 82 {
         " n/p blob   ←/→ page   u/d scroll   g/G ends   Tab view   ? keys   q quit"
+    } else if app.repo.is_none() && app.selected_repo().is_none() {
+        " / search   j/k case   J/K page   Tab view   ? keys   q"
+    } else if area.width < 82 {
+        " / search   j/k case   J/K page   f repo   Tab view   ?   q"
     } else {
-        " j/k case   / search   Tab view   u/d scroll   g/G ends   r reload   ? keys   q quit"
+        " / search   j/k case   J/K page   f repo   Tab view   u/d scroll   ? keys   q quit"
     };
     frame.render_widget(Paragraph::new(text).style(DIM), area);
 }
 
 fn help(frame: &mut Frame<'_>, area: Rect) {
-    let width = area.width.min(63);
-    let height = area.height.min(14);
+    let shortcuts: &[(&str, &str)] = if area.height < 17 {
+        &[
+            ("j/k J/K", "Move / page"),
+            ("/ Ctrl-U", "Search / clear"),
+            ("↑↓ PgUp/Dn", "Browse in search"),
+            ("Enter Esc", "Open / cancel"),
+            ("f", "Toggle repo filter"),
+            ("1–5 Tab", "Change view"),
+            ("r / q", "Reload / quit"),
+            ("? / Esc", "Close help"),
+        ]
+    } else {
+        &[
+            ("j / k", "Next / previous case"),
+            ("J / K", "Next / previous page"),
+            ("f", "Toggle repo filter"),
+            ("1–5 Tab", "Change view"),
+            ("/", "Search local index"),
+            ("↑↓ PgUp/Dn", "Browse in search"),
+            ("Ctrl-U", "Clear search"),
+            ("Enter Esc", "Open / cancel search"),
+            ("u / d", "Scroll up / down"),
+            ("g / G", "First / last row"),
+            ("← / →", "Change content page"),
+            ("p / n", "Change blob"),
+            ("r", "Reload index"),
+            ("? / Esc", "Close help"),
+            ("q Ctrl-C", "Quit explorer"),
+        ]
+    };
+    let width = area.width.min(38);
+    let height = u16::try_from(shortcuts.len() + 2).unwrap_or(area.height);
     let popup = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
         width,
         height,
     );
-    let shortcuts = [
-        ("j / k", "Select a case"),
-        ("1–5 · Tab", "Card, outline, events, GC or blob"),
-        ("/", "Search as you type"),
-        ("Ctrl-U", "Clear the search"),
-        ("Enter / Esc", "Keep or cancel search"),
-        ("u / d", "Scroll by half a screen"),
-        ("g / G", "First or last visible row"),
-        ("← / →", "Previous or next content page"),
-        ("p / n", "Previous or next blob"),
-        ("r", "Reload the index"),
-        ("? / Esc", "Close help"),
-        ("q / Ctrl-C", "Quit the explorer"),
-    ];
     let lines = shortcuts
-        .into_iter()
-        .map(|(key, hint)| {
+        .iter()
+        .map(|&(key, hint)| {
             Line::from(vec![
-                Span::styled(format!("  {key:<15}"), ACCENT),
+                Span::styled(format!(" {key:<11}"), ACCENT),
                 Span::styled(hint, TEXT),
             ])
         })

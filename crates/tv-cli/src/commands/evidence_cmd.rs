@@ -2,6 +2,8 @@ mod source;
 mod store;
 mod validate;
 
+pub(crate) use validate::checked_recent_links;
+
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};

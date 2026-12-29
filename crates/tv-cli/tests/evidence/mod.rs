@@ -455,3 +455,39 @@ fn even_first_publication_contends_on_the_same_stable_directory() -> TestResult 
     );
     Ok(())
 }
+
+#[test]
+fn masking_the_tool_name_preserves_activity_without_restoring_the_name() -> TestResult {
+    let cli = CliFixture::new()?;
+    cli.run(&["init"], 0)?;
+    std::fs::write(
+        cli.path("home/policy.toml"),
+        "data_rights='own_open'\nallow_export=true\nredact_extra_patterns=['command_execution']\n",
+    )?;
+    cli.collect()?;
+    cli.json(&["upload-and-verify", super::CASE])?;
+    let events = cli.json(&["read", super::CASE, "--view", "events"])?;
+    let body = events["content"].as_str().ok_or("missing events")?;
+    assert!(body.contains("[REDACTED:CUSTOM_SECRET]") && !body.contains("command_execution"));
+    let stored = tv_index::SqliteIndex::open_readonly(&cli.path("home/index.sqlite"))?
+        .get_searchable_card_json(&tv_spec::CaseId::parse(super::CASE)?)?
+        .ok_or("card")?;
+    let card: tv_spec::CaseCard = serde_json::from_str(&stored)?;
+    assert_eq!(card.metrics.tool_calls, 2);
+    cli.json(&[
+        "export",
+        "--format",
+        "atif-v2-jsonl",
+        "--allow-rights",
+        "own-open",
+        "--allow-export",
+        "--output",
+        "calls.jsonl",
+    ])?;
+    let exported = std::fs::read_to_string(cli.path("calls.jsonl"))?;
+    assert!(!exported.contains("command_execution"));
+    let row: serde_json::Value =
+        serde_json::from_str(exported.lines().nth(1).ok_or("trajectory")?)?;
+    assert_eq!(row["trajectory"]["final_metrics"]["total_tool_calls"], 2);
+    Ok(())
+}

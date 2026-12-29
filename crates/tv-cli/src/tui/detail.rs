@@ -4,8 +4,10 @@ use std::fmt::Write;
 use std::sync::OnceLock;
 use tv_gateway::{ReadCaseRequest, ReadCaseResponse};
 use tv_improve::{ModelCatalog, format_usd_micros};
-use tv_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex};
-use tv_spec::{Actor, CaseCard, EventSpan, EventType, HexDigest64, ReadView, RevisionNumber};
+use tv_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex, SearchHit};
+use tv_spec::{
+    Actor, CaseCard, EventSpan, EventType, HexDigest64, OutcomeOrigin, ReadView, RevisionNumber,
+};
 use tv_vault::SanitizedVaultReader;
 
 use super::render::{ACCENT, ALERT, DIM, GOOD, TEXT};
@@ -55,24 +57,108 @@ fn embedded_catalog() -> Option<&'static ModelCatalog> {
         .as_ref()
 }
 
-fn card(body: &str, record: &IndexedRevisionRecord) -> Result<Vec<Line<'static>>, String> {
+fn preview(hit: &SearchHit, staged: bool) -> DetailState {
+    let mut lines = Vec::new();
+    // Search owns the scroll keys. Keep the match above a long title.
+    if !hit.snippet.trim().is_empty() {
+        lines.push(Line::from(clean(&hit.snippet)));
+        lines.push(Line::default());
+    }
+    lines.extend([
+        Line::from(tag(&hit.title, TEXT)),
+        row("Case", hit.case_id.as_str()),
+        row("Repository", hit.repo_id.as_deref().unwrap_or("—")),
+        row("Updated", &hit.updated_at),
+        Line::default(),
+    ]);
+    let label = if staged {
+        lines.push(Line::from(format!(
+            "Staged only. Run tracevault upload-and-verify {} to read this case.",
+            hit.case_id
+        )));
+        "Staged"
+    } else {
+        "Preview"
+    };
+    DetailState::Card {
+        caption: format!("{label} · r{}", hit.revision.get()),
+        lines,
+    }
+}
+
+fn observations(case: &CaseCard) -> Vec<Line<'static>> {
+    let Some(evidence) = &case.evidence else {
+        return vec![
+            row("Label", &case.outcome),
+            row("Checks", "Not recorded in this card"),
+        ];
+    };
+    let source = match evidence.outcome_origin {
+        OutcomeOrigin::SessionStatus => "Session status",
+        OutcomeOrigin::AdapterInferred => "Inferred by adapter",
+        OutcomeOrigin::PluginReported => "Plugin report",
+        OutcomeOrigin::PluginDefault => "Plugin default",
+        OutcomeOrigin::Unknown => "Source unknown",
+    };
+    let label = row("Label", &format!("{} · {source}", case.outcome));
+    let checks = &evidence.checks;
+    let Some(links) = crate::commands::checked_recent_links(checks)
+        .filter(|_| checks.attempts <= case.metrics.event_count)
+    else {
+        return vec![label, row("Checks", "Unavailable (inconsistent card)")];
+    };
+    if checks.attempts == 0 {
+        return vec![label, row("Checks", "No recognized checks")];
+    }
+
+    let results = format!(
+        "{} passed · {} failed · {} unknown",
+        checks.passed, checks.failed, checks.unknown
+    );
+    let unit = if links.retries == 1 {
+        "retry"
+    } else {
+        "retries"
+    };
+    let retries = format!("{} {unit} · {} recovered", links.retries, links.recoveries);
+    let retained = checks.recent.len();
+    if checks.attempts > retained as u64 {
+        return vec![
+            label,
+            row(
+                "Checks",
+                &format!("{} attempts · {results}", checks.attempts),
+            ),
+            row(&format!("Last {retained}"), &retries),
+        ];
+    }
+    let summary = if links.retries > 0 {
+        format!("{results} · {retries}")
+    } else {
+        results
+    };
+    vec![label, row("Checks", &summary)]
+}
+
+fn card(
+    body: &str,
+    record: &IndexedRevisionRecord,
+    matched: Option<&str>,
+) -> Result<Vec<Line<'static>>, String> {
     let case: CaseCard = serde_json::from_str(body).map_err(|_| "Invalid sanitized card.")?;
     let badge = classification_label(record.classification);
-    let status = if case.outcome == "success" {
-        GOOD
-    } else {
-        ALERT
-    };
     let mut lines = vec![
         Line::from(tag(&case.title, TEXT)),
         Line::from(vec![
             tag(&format!("[{badge}]"), ACCENT),
-            Span::raw("   "),
-            tag(&case.outcome, status),
+            Span::raw(format!("   {}", case.case_id)),
         ]),
-        Line::default(),
-        row("Repository", case.repo_id.as_deref().unwrap_or("—")),
     ];
+    if let Some(snippet) = matched.filter(|text| !text.trim().is_empty()) {
+        lines.push(row("Match", snippet));
+    }
+    lines.extend(observations(&case));
+    lines.push(row("Repository", case.repo_id.as_deref().unwrap_or("—")));
     if !case.stack.is_empty() {
         lines.push(row("Stack", &case.stack.join(" · ")));
     }
@@ -91,10 +177,7 @@ fn card(body: &str, record: &IndexedRevisionRecord) -> Result<Vec<Line<'static>>
     };
     lines.push(row(
         "Activity",
-        &format!(
-            "{} events · {} tool calls · {duration}",
-            metrics.event_count, metrics.tool_calls
-        ),
+        &format!("{} events · {duration}", metrics.event_count),
     ));
     let estimate = embedded_catalog().map(|catalog| catalog.estimate_card_cost(&case));
     let models_display = estimate
@@ -116,16 +199,14 @@ fn card(body: &str, record: &IndexedRevisionRecord) -> Result<Vec<Line<'static>>
         }
         lines.push(row("Est. cost", &summary));
     }
-    if !case.goal.is_empty() {
-        lines.push(Line::default());
-        lines.push(Line::from(tag("Goal", ACCENT)));
-        lines.push(Line::from(clean(&case.goal)));
+    if !case.goal.is_empty() && case.goal != case.title {
+        lines.push(row("Goal", &case.goal));
     }
-    section(&mut lines, "What worked", &case.what_worked, GOOD);
+    section(&mut lines, "Recorded answer", &case.what_worked, ACCENT);
     section(&mut lines, "Dead ends", &case.dead_ends, ALERT);
     section(
         &mut lines,
-        "Verification",
+        "Recorded commands",
         &case.verification_commands,
         ACCENT,
     );
@@ -175,11 +256,14 @@ fn heading(event: &EventSpan) -> Line<'static> {
     Line::from(parts)
 }
 
-fn timeline(body: &str, compact: bool) -> Result<Vec<Line<'static>>, String> {
+fn timeline(body: &str, compact: bool, caption: &mut String) -> Result<Vec<Line<'static>>, String> {
     let mut lines = Vec::new();
+    // Historical cards could include tool replies. Count only the visible page.
+    let mut calls = 0_usize;
     for line in body.lines() {
         let event: EventSpan =
             serde_json::from_str(line).map_err(|_| "Invalid sanitized event.")?;
+        calls += usize::from(event.is_tool_invocation());
         lines.push(heading(&event));
         if compact {
             let mut chars = event.content.chars();
@@ -191,6 +275,8 @@ fn timeline(body: &str, compact: bool) -> Result<Vec<Line<'static>>, String> {
             lines.push(Line::default());
         }
     }
+    let label = if calls == 1 { "call" } else { "calls" };
+    let _ = write!(caption, " · {calls} {label} on page");
     Ok(lines)
 }
 
@@ -230,17 +316,26 @@ fn blobs(record: &IndexedRevisionRecord) -> Vec<HexDigest64> {
 }
 
 fn page_detail(
-    tab: DetailTab,
+    app: &TuiApp,
     response: &ReadCaseResponse,
     record: &IndexedRevisionRecord,
     blob: usize,
     refs: &[HexDigest64],
+    hit: &SearchHit,
 ) -> Result<DetailState, String> {
-    let mut caption = format!("r{}", response.revision.get());
+    let tab = app.tab;
+    let mut caption = format!("Archived r{}", response.revision.get());
+    if response.revision != hit.revision {
+        let _ = write!(caption, " · indexed r{}", hit.revision.get());
+    }
     let lines = match tab {
-        DetailTab::Card => card(&response.content, record)?,
+        DetailTab::Card => {
+            let matched = (!app.query.trim().is_empty() && hit.revision == response.revision)
+                .then_some(hit.snippet.as_str());
+            card(&response.content, record, matched)?
+        }
         DetailTab::Events | DetailTab::Outline => {
-            timeline(&response.content, tab == DetailTab::Outline)?
+            timeline(&response.content, tab == DetailTab::Outline, &mut caption)?
         }
         DetailTab::Blob => {
             let _ = write!(
@@ -310,13 +405,13 @@ pub(super) async fn load<V: SanitizedVaultReader + 'static>(
         .index()
         .get_case(&hit.case_id)
         .map_err(|_| "Cannot read the case index.")?
-        .filter(|case| !case.classification.is_vault_only())
+        .filter(|case| case.latest_revision == hit.revision && !case.classification.is_vault_only())
         .ok_or("Case is no longer searchable. Press r to reload.")?;
+    if app.is_searching() {
+        return Ok(preview(hit, false));
+    }
     let Some(number) = case.latest_verified_revision else {
-        return Ok(DetailState::StagedOnly(format!(
-            "Staged only. Run tracevault upload-and-verify {} to read this case.",
-            hit.case_id
-        )));
+        return Ok(preview(hit, true));
     };
     let revision = RevisionNumber::new(number).map_err(|_| "Invalid revision number.")?;
     let record = reader
@@ -349,5 +444,133 @@ pub(super) async fn load<V: SanitizedVaultReader + 'static>(
         })
         .await
         .map_err(|_| "Unable to read verified content. Check the vault with tracevault doctor.")?;
-    page_detail(app.tab, &response, &record, blob, &refs)
+    page_detail(app, &response, &record, blob, &refs, hit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaseCard, observations};
+    use serde_json::json;
+
+    #[test]
+    fn inconsistent_check_counts_do_not_present_a_pass_or_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut card: CaseCard = serde_json::from_str(include_str!(
+            "../../../../fixtures/t3-codex-basic/expected/card.json"
+        ))?;
+        card.evidence = Some(serde_json::from_value(json!({
+            "outcome_origin": "plugin_reported",
+            "checks": {"attempts": 1, "passed": 1, "failed": 0, "unknown": 0,
+                "retries": 0, "recoveries": 0, "last_result": "passed", "tests_passed": true,
+                "recent": [{"call_seq": 1, "result_seq": 2, "basis": "plugin_exit_code",
+                            "result": "passed", "retry_of": null}]}
+        }))?);
+        let lines = observations(&card);
+        let (label, checks) = (&lines[0], &lines[1]);
+        assert!(label.to_string().contains("Plugin report"));
+        assert!(checks.to_string().contains("1 passed"));
+        for (passed, failed, events) in [(2, 0, 2), (0, 1, 2), (1, 0, 0)] {
+            let counts = &mut card.evidence.as_mut().ok_or("missing evidence")?.checks;
+            counts.passed = passed;
+            counts.failed = failed;
+            card.metrics.event_count = events;
+            let lines = observations(&card);
+            let (label, checks) = (&lines[0], &lines[1]);
+            assert!(label.to_string().contains("Plugin report"));
+            assert!(checks.to_string().contains("Unavailable"), "{checks}");
+        }
+        card.evidence = None;
+        assert!(observations(&card)[1].to_string().contains("Not recorded"));
+        Ok(())
+    }
+
+    fn chain(attempts: u64) -> Result<CaseCard, Box<dyn std::error::Error>> {
+        let mut card: CaseCard = serde_json::from_str(include_str!(
+            "../../../../fixtures/t3-codex-basic/expected/card.json"
+        ))?;
+        let start = attempts.saturating_sub(tv_spec::RECENT_CHECK_LIMIT as u64) + 1;
+        let recent = (start..=attempts)
+            .map(|seq| {
+                json!({"call_seq": seq, "result_seq": seq, "basis": "exit_code",
+                       "result": if seq == 1 { "failed" } else { "passed" },
+                       "retry_of": (seq > 1).then_some(seq - 1)})
+            })
+            .collect::<Vec<_>>();
+        card.metrics.event_count = attempts;
+        card.evidence = Some(serde_json::from_value(json!({
+            "outcome_origin": "session_status",
+            "checks": {"attempts": attempts, "passed": attempts - 1, "failed": 1, "unknown": 0,
+                "retries": attempts - 1, "recoveries": 1, "last_result": "passed",
+                "tests_passed": false, "recent": recent}
+        }))?);
+        Ok(card)
+    }
+
+    fn displayed(card: &CaseCard) -> String {
+        observations(card)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn only_links_with_both_attempts_in_the_last_sixteen_are_shown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let exact = displayed(&chain(16)?);
+        assert!(exact.contains("15 retries · 1 recovered"), "{exact}");
+        assert!(!exact.contains("Last 16"));
+        for attempts in [17, 35] {
+            let text = displayed(&chain(attempts)?);
+            assert!(
+                text.contains(&format!(
+                    "{attempts} attempts · {} passed · 1 failed · 0 unknown",
+                    attempts - 1
+                )),
+                "{text}"
+            );
+            assert!(text.contains("Last 16 15 retries · 0 recovered"), "{text}");
+            assert!(!text.contains("1 recovered"), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_about_hidden_recoveries_is_never_displayed_as_an_observed_link()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut card = chain(19)?;
+        let c = &mut card.evidence.as_mut().ok_or("missing evidence")?.checks;
+        c.passed = 16;
+        c.failed = 3;
+        c.retries = 3;
+        c.recoveries = 2;
+        for check in &mut c.recent {
+            check.retry_of = None;
+        }
+        // 4 retries 1 and fails, 5 retries 3 and passes. The only possible
+        // earlier retry is 2 -> 3. It cannot recover along with 3 -> 5.
+        c.recent[0].result = tv_spec::CheckResult::Failed;
+        c.recent[0].retry_of = std::num::NonZeroU64::new(1);
+        c.recent[1].retry_of = std::num::NonZeroU64::new(3);
+        let text = displayed(&card);
+        assert!(
+            text.contains("19 attempts · 16 passed · 3 failed · 0 unknown"),
+            "{text}"
+        );
+        assert!(text.contains("Last 16 0 retries · 0 recovered"), "{text}");
+        assert!(!text.contains("2 recovered"), "{text}");
+        // A visible failed predecessor changes the displayed count.
+        card.evidence
+            .as_mut()
+            .ok_or("missing evidence")?
+            .checks
+            .recent[1]
+            .retry_of = std::num::NonZeroU64::new(4);
+        let text = displayed(&card);
+        assert!(text.contains("Last 16 1 retry · 1 recovered"), "{text}");
+        Ok(())
+    }
 }
