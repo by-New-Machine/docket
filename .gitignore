@@ -4,6 +4,8 @@ node_modules/
 AGENT_LEARNINGS.md
 .DS_Store
 dist/
+mutants.out/
+mutants.out.old/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
