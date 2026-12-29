@@ -213,6 +213,24 @@ impl VaultOptions {
         Ok(matches!(self.resolve(paths)?, Config::Local {}))
     }
 
+    pub(crate) fn open_local(
+        &self,
+        paths: &VaultPaths,
+    ) -> CommandResult<Box<dyn tv_vault::SanitizedVaultReader>> {
+        let config = self.resolve(paths)?;
+        if !matches!(config, Config::Local {}) {
+            return Err(invalid_argument("task evidence requires a local vault"));
+        }
+        let root = tv_index::directory::checked_directory(
+            &paths.vault_dir,
+            tv_index::directory::MissingDirectory::Reject,
+        )
+        .map_err(failure)?;
+        let reader = LocalFsVault::open_readonly(root)
+            .map_err(|_| failure("cannot open a private read-only local vault"))?;
+        Ok(Box::new(reader))
+    }
+
     pub(super) fn connect(&self, paths: &VaultPaths, create: bool) -> CommandResult<Backend> {
         self.resolve(paths)?.connect(paths, create)
     }

@@ -153,7 +153,7 @@ fn write_row(
             "revision": data.revision,
             "prompt": card.goal,
             "verification_commands": card.verification_commands,
-            "reward": if card.outcome == "success" { 1.0 } else { 0.0 },
+            "reward": data.rlvr_reward.ok_or(ExportError::InvalidTrajectory("missing RLVR reward"))?,
             "error_tags": card.error_tags,
         }),
         JsonFormat::SweBench => json!({

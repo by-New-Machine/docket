@@ -84,6 +84,7 @@ fn base_claude_event(
     raw_content: String,
 ) -> RawAdapterEvent {
     RawAdapterEvent {
+        check_basis: tv_spec::CheckBasis::Unknown,
         span_id,
         parent_span_id: None,
         ts: ts.to_owned(),
@@ -163,10 +164,8 @@ fn push_claude_block(
                 .and_then(Value::as_str)
                 .unwrap_or(uuid);
             let is_error = obj.get("is_error").and_then(Value::as_bool);
-            let exit_code = obj
-                .get("exit_code")
-                .and_then(numeric_exit_code)
-                .or_else(|| is_error.map(i32::from));
+            let explicit = obj.get("exit_code").and_then(numeric_exit_code);
+            let exit_code = explicit.or_else(|| is_error.map(i32::from));
             let content = match obj.get("content") {
                 Some(Value::String(s)) => s.clone(),
                 Some(other) => serde_json::to_string(other).unwrap_or_default(),
@@ -186,6 +185,11 @@ fn push_claude_block(
             );
             ev.parent_span_id = Some(format!("claude:tool:{tool_use_id}"));
             ev.exit_code = exit_code;
+            ev.check_basis = if explicit.is_some() {
+                tv_spec::CheckBasis::ExitCode
+            } else {
+                tv_spec::CheckBasis::ToolStatus
+            };
             out.push(ev);
         }
         _ => {}
@@ -470,6 +474,7 @@ impl SourceAdapter for ClaudeAdapter {
             linked_native_ids: Vec::new(),
             parent_session_id,
             first_user_text,
+            outcome_origin: tv_spec::OutcomeOrigin::AdapterInferred,
             outcome: outcome_from_events(&events),
             raw_artifact: RawArtifactPayload {
                 artifact_id: format!("claude:{native_id}"),

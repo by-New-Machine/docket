@@ -143,6 +143,7 @@ impl Recording {
             linked_native_ids,
             parent_session_id,
             first_user_text,
+            outcome_origin: tv_spec::OutcomeOrigin::AdapterInferred,
             outcome,
             raw_artifact,
             events,

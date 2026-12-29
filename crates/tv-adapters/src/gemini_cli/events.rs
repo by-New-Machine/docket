@@ -48,6 +48,7 @@ fn event(
     raw_content: String,
 ) -> RawAdapterEvent {
     RawAdapterEvent {
+        check_basis: tv_spec::CheckBasis::Unknown,
         span_id,
         parent_span_id: None,
         ts: timestamp.to_owned(),
@@ -138,6 +139,7 @@ fn tool(call: &Value, timestamp: &str, events: &mut Vec<RawAdapterEvent>) {
     response.parent_span_id = Some(span);
     response.tool_name = Some(name.to_owned());
     response.exit_code = code;
+    response.check_basis = tv_spec::CheckBasis::ToolStatus;
     events.push(response);
 }
 

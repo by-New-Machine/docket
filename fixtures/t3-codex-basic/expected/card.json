@@ -28,5 +28,19 @@
     "models": [
       "gpt-example-codex"
     ]
+  },
+  "evidence": {
+    "outcome_origin": "session_status",
+    "checks": {
+      "attempts": 0,
+      "passed": 0,
+      "failed": 0,
+      "unknown": 0,
+      "retries": 0,
+      "recoveries": 0,
+      "last_result": null,
+      "tests_passed": false,
+      "recent": []
+    }
   }
 }

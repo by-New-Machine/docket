@@ -19,6 +19,7 @@ Commands:
   search             Search sanitized cases in the local full-text index
   read               Read a framed card, outline, event page or text blob
   export             Export verified, sanitized cases under an explicit rights policy
+  evidence           Migrate or inspect sanitized observations and explicit local assessments
   improve            Analyze failures, draft proposals or evaluate held-out cases
   gc                 Preview cleanup blockers without deleting native sessions
   tui                Explore searchable cases and verified details in the terminal

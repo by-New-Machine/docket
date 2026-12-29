@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 
+use super::support::sha256_hex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tv_export::{ATIF_V2_SCHEMA_VERSION, ExportError, ExportFilter, ExportFormat, ExportRequest};
 use tv_spec::{CaseId, DataRights};
@@ -15,14 +14,6 @@ fn enabled() -> ExportFilter {
         policy_allow_export: true,
         ..ExportFilter::default()
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
 }
 
 fn parse_ustar_archive(tar_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {

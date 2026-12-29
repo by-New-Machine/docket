@@ -127,6 +127,8 @@ pub struct CaseCard {
     pub error_tags: Vec<String>,
     pub verification_commands: Vec<String>,
     pub metrics: CaseMetrics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::CaseEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tempfile::NamedTempFile;
 use tv_index::directory::{MissingDirectory, checked_directory};
-use tv_index::{IndexReader, IndexedCaseSummary, IndexedRevisionRecord, ReadOnlySqliteIndex};
+use tv_index::{
+    EvidenceRevision, IndexReader, IndexedCaseSummary, IndexedRevisionRecord, ReadOnlySqliteIndex,
+};
 use tv_spec::{Blake3Digest, CaseCard, CaseId, DataRights, EventSpan, RevisionNumber, SafeRelPath};
 use tv_vault::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedKeyRing, SanitizedVaultReader, open_sanitized_object,
@@ -16,10 +18,12 @@ use tv_vault::{
 
 use crate::formats::Writer;
 use crate::{
-    BoxFuture, ExportError, ExportFilter, ExportReport, ExportRequest, TrajectoryExporter,
+    AssessmentSet, BoxFuture, ExportError, ExportFilter, ExportFormat, ExportReport, ExportRequest,
+    TrajectoryExporter,
 };
 
 type RepoVetoFn = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+type PublicationGuard = Box<dyn Fn() -> bool + Send + Sync>;
 
 pub struct VaultTrajectoryExporter<I, V, K> {
     index: I,
@@ -27,6 +31,8 @@ pub struct VaultTrajectoryExporter<I, V, K> {
     key_ring: K,
     filter: ExportFilter,
     repo_veto: Option<RepoVetoFn>,
+    assessments: AssessmentSet,
+    publication_guard: Option<PublicationGuard>,
 }
 
 impl<I, V, K> fmt::Debug for VaultTrajectoryExporter<I, V, K> {
@@ -40,6 +46,7 @@ pub(super) struct Trajectory {
     pub card: CaseCard,
     pub revision: RevisionNumber,
     pub rights: DataRights,
+    pub rlvr_reward: Option<f64>,
 }
 
 impl Trajectory {
@@ -87,27 +94,40 @@ impl SelectionMode {
 
 #[derive(Default)]
 struct SelectedCases {
-    cases: Vec<Selection>,
+    cases: Vec<(Selection, bool)>,
     skipped: usize,
+}
+
+#[derive(Default)]
+struct StagedCases {
+    checked: Vec<(Selection, Option<String>)>,
+    exported_cases: usize,
+    exported_events: usize,
+    skipped_cases: usize,
+    skipped_unassessed: usize,
 }
 
 #[derive(PartialEq, Eq)]
 struct Selection {
-    id: CaseId,
-    revision: RevisionNumber,
+    binding: EvidenceRevision,
     rights: DataRights,
-    card: Blake3Digest,
-    events: Blake3Digest,
 }
 
 impl Selection {
-    fn from_revision(rev: &IndexedRevisionRecord) -> Result<Self, ExportError> {
+    fn from_revision(
+        rev: &IndexedRevisionRecord,
+        repo_id: Option<String>,
+    ) -> Result<Self, ExportError> {
         Ok(Self {
-            id: rev.case_id.clone(),
-            revision: rev.revision,
+            binding: EvidenceRevision {
+                case_id: rev.case_id.clone(),
+                revision: rev.revision,
+                manifest_sha256: rev.manifest_sha256.clone(),
+                card: digest(rev, "distilled/card.json")?,
+                events: digest(rev, "sanitized/events.jsonl")?,
+                repo_id,
+            },
             rights: rev.classification.data_rights(),
-            card: digest(rev, "distilled/card.json")?,
-            events: digest(rev, "sanitized/events.jsonl")?,
         })
     }
 }
@@ -149,6 +169,37 @@ fn output_parent(path: &Path) -> Result<PathBuf, ExportError> {
     }
 }
 
+#[cfg(unix)]
+fn check_staging_identity(
+    directory: &fs::File,
+    parent: &Path,
+    staged: &mut NamedTempFile,
+) -> Result<(), ExportError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let original_dir = directory.metadata()?;
+    let same_dir = parent.symlink_metadata().is_ok_and(|current| {
+        current.is_dir()
+            && (current.dev(), current.ino()) == (original_dir.dev(), original_dir.ino())
+    });
+    let original_file = staged.as_file().metadata()?;
+    let same_file = staged.path().symlink_metadata().is_ok_and(|current| {
+        current.is_file()
+            && (current.dev(), current.ino()) == (original_file.dev(), original_file.ino())
+    });
+    if !same_dir || !same_file {
+        // The held handle still identifies our data, but the cleanup path may name someone else's.
+        staged.disable_cleanup(true);
+        staged.as_file().set_len(0)?;
+        return Err(ExportError::Io("output staging path changed".into()));
+    }
+    if original_file.nlink() != 1 || original_file.mode() & 0o077 != 0 {
+        staged.as_file().set_len(0)?;
+        return Err(ExportError::Io("output staging file is not private".into()));
+    }
+    Ok(())
+}
+
 fn validate(request: &ExportRequest, filter: &ExportFilter) -> Result<(), ExportError> {
     request.validate()?;
     if !filter.policy_allow_export {
@@ -168,6 +219,8 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             key_ring,
             filter: ExportFilter::default(),
             repo_veto: None,
+            assessments: AssessmentSet::default(),
+            publication_guard: None,
         }
     }
 
@@ -183,6 +236,22 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         veto: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.repo_veto = Some(Arc::new(veto));
+        self
+    }
+
+    #[must_use]
+    pub fn with_assessments(mut self, assessments: AssessmentSet) -> Self {
+        self.assessments = assessments;
+        self
+    }
+
+    /// Requires the live policy to still permit publication, including empty exports.
+    #[must_use]
+    pub fn with_publication_guard(
+        mut self,
+        guard: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.publication_guard = Some(Box::new(guard));
         self
     }
 
@@ -241,7 +310,12 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             .ratchet(rev.classification)
             .ratchet(rev.original_classification);
         request.allows_case(rev.classification, allowed && rev.allow_export)?;
-        if rev.verified_at.is_none() || !rev.state.is_verified() {
+        if rev
+            .verified_at
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty())
+            || !rev.state.is_verified()
+        {
             return Err(unverified());
         }
         Ok(rev)
@@ -265,13 +339,18 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             result => result?,
         };
         // The summary describes the newest revision, which may still be unverified.
-        if filter.limit == Some(0)
-            || (case.latest_revision == rev.revision
-                && !filter.matches(case.repo_id.as_deref(), &case.outcome))
+        let matches_summary = case.latest_revision != rev.revision
+            || filter.matches(case.repo_id.as_deref(), &case.outcome);
+        // Explicit RLVR selections must also authorize the historical card before any omission.
+        if !(mode == SelectionMode::ExplicitIds && request.format == ExportFormat::RlvrJsonl)
+            && (filter.limit == Some(0) || !matches_summary)
         {
             return Ok(());
         }
-        selected.cases.push(Selection::from_revision(&rev)?);
+        selected.cases.push((
+            Selection::from_revision(&rev, case.repo_id.clone())?,
+            matches_summary,
+        ));
         Ok(())
     }
 
@@ -317,16 +396,125 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
     }
 
     async fn load(&self, selection: &Selection) -> Result<Trajectory, ExportError> {
-        let card: CaseCard = serde_json::from_slice(&self.read(&selection.card).await?)
+        let card: CaseCard = serde_json::from_slice(&self.read(&selection.binding.card).await?)
             .map_err(|_| ExportError::InvalidTrajectory("card JSON"))?;
-        if card.case_id != selection.id {
+        if card.case_id != selection.binding.case_id {
             return Err(ExportError::InvalidTrajectory("card case ID"));
         }
         Ok(Trajectory {
             card,
-            revision: selection.revision,
+            revision: selection.binding.revision,
             rights: selection.rights,
+            rlvr_reward: None,
         })
+    }
+
+    fn recheck_selected(
+        &self,
+        request: &ExportRequest,
+        filter: &ExportFilter,
+        checked: &[(Selection, Option<String>)],
+    ) -> Result<(), ExportError> {
+        for (case, historical_repo) in checked {
+            let current = self.current_case(&case.binding.case_id)?;
+            let rev = self.verified_revision(request, filter, &current)?;
+            if Selection::from_revision(&rev, current.repo_id)? != *case
+                || (request.format == ExportFormat::RlvrJsonl
+                    && self.is_repo_vetoed(historical_repo.as_deref()))
+            {
+                return Err(ExportError::RightsViolation);
+            }
+        }
+        Ok(())
+    }
+
+    async fn stage_rows(
+        &self,
+        request: &ExportRequest,
+        filter: &ExportFilter,
+        selected: SelectedCases,
+        file: &mut fs::File,
+    ) -> Result<StagedCases, ExportError> {
+        let mode = SelectionMode::from_filter(filter);
+        let rlvr = request.format == ExportFormat::RlvrJsonl;
+        let mut staged = StagedCases {
+            skipped_cases: selected.skipped,
+            ..StagedCases::default()
+        };
+        let mut writer = Writer::new(request.format, file)?;
+        for (case, matches_summary) in selected.cases {
+            let at_limit = filter
+                .limit
+                .is_some_and(|max| staged.exported_cases >= max as usize);
+            if at_limit && !(rlvr && mode == SelectionMode::ExplicitIds) {
+                break;
+            }
+            let binding = &case.binding;
+            let manifest = if rlvr {
+                let manifest =
+                    crate::verified_evidence_manifest(&self.vault, &self.key_ring, binding).await?;
+                let classification =
+                    tv_spec::Classification::new(case.rights, tv_spec::Sensitivity::Normal)
+                        .ratchet(manifest.classification());
+                request.allows_case(classification, manifest.allow_export())?;
+                Some(manifest)
+            } else {
+                None
+            };
+            let mut data = self.load(&case).await?;
+            if manifest.as_ref().is_some_and(|m| {
+                m.project().repo_id != data.card.repo_id
+                    && self.is_repo_vetoed(m.project().repo_id.as_deref())
+            }) {
+                return Err(ExportError::RightsViolation);
+            }
+            if self.is_repo_vetoed(data.card.repo_id.as_deref()) {
+                match mode {
+                    SelectionMode::Bulk => {
+                        staged.skipped_cases += 1;
+                        continue;
+                    }
+                    SelectionMode::ExplicitIds => return Err(ExportError::RightsViolation),
+                }
+            }
+            let explicit_rlvr = rlvr && mode == SelectionMode::ExplicitIds;
+            // Match select(): filter-excluded cases are omitted, not counted as skipped.
+            if at_limit
+                || !matches_summary
+                || !filter.matches(data.card.repo_id.as_deref(), &data.card.outcome)
+            {
+                if explicit_rlvr {
+                    staged.checked.push((case, data.card.repo_id));
+                }
+                continue;
+            }
+            if rlvr {
+                // ADR-0001: only independent verification of this revision can assign a reward.
+                data.rlvr_reward = self
+                    .assessments
+                    .get(&binding.case_id, binding.revision, &binding.manifest_sha256)
+                    .and_then(|record| record.verification.reward());
+                if data.rlvr_reward.is_none() {
+                    if explicit_rlvr {
+                        staged.checked.push((case, data.card.repo_id));
+                    }
+                    staged.skipped_unassessed += 1;
+                    staged.skipped_cases += 1;
+                    continue;
+                }
+            }
+            if !writer.accepts(&data.card) {
+                staged.skipped_cases += 1;
+                continue;
+            }
+            let bytes = self.read(&case.binding.events).await?;
+            staged.exported_events += writer.write(&data, bytes.as_ref())?;
+            staged.exported_cases += 1;
+            staged.checked.push((case, data.card.repo_id));
+        }
+        writer.finish()?;
+        file.sync_all()?;
+        Ok(staged)
     }
 
     async fn write_cases(
@@ -335,63 +523,58 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         filter: &ExportFilter,
         selected: SelectedCases,
     ) -> Result<ExportReport, ExportError> {
-        let mode = SelectionMode::from_filter(filter);
-        let mut skipped_cases = selected.skipped;
+        let rlvr = request.format == ExportFormat::RlvrJsonl;
         let parent = output_parent(&request.output_path)?;
-        let mut temp = NamedTempFile::new_in(&parent)?;
-        let mut writer = Writer::new(request.format, temp.as_file_mut())?;
-        let mut exported_events = 0;
-        let mut written = Vec::new();
-        for case in selected.cases {
-            if filter
-                .limit
-                .is_some_and(|max| written.len() >= max as usize)
-            {
-                break;
-            }
-            let data = self.load(&case).await?;
-            if self.is_repo_vetoed(data.card.repo_id.as_deref()) {
-                match mode {
-                    SelectionMode::Bulk => {
-                        skipped_cases += 1;
-                        continue;
-                    }
-                    SelectionMode::ExplicitIds => return Err(ExportError::RightsViolation),
-                }
-            }
-            // Match select(): filter-excluded cases are omitted, not counted as skipped.
-            if !filter.matches(data.card.repo_id.as_deref(), &data.card.outcome) {
-                continue;
-            }
-            if !writer.accepts(&data.card) {
-                skipped_cases += 1;
-                continue;
-            }
-            let bytes = self.read(&case.events).await?;
-            exported_events += writer.write(&data, bytes.as_ref())?;
-            written.push(case);
-        }
-        writer.finish()?;
-        temp.as_file().sync_all()?;
-        for case in &written {
-            let current = self.current_case(&case.id)?;
-            let rev = self.verified_revision(request, filter, &current)?;
-            if Selection::from_revision(&rev)? != *case {
-                return Err(ExportError::RightsViolation);
-            }
-        }
-        if output_parent(&request.output_path)? != parent {
-            return Err(ExportError::Io("output directory changed".into()));
-        }
-        temp.persist(&request.output_path).map_err(|e| e.error)?;
         #[cfg(unix)]
-        fs::File::open(&parent)?.sync_all()?;
+        let directory = rlvr.then(|| fs::File::open(&parent)).transpose()?;
+        let mut temp = NamedTempFile::new_in(&parent)?;
+        let staged = self
+            .stage_rows(request, filter, selected, temp.as_file_mut())
+            .await
+            .and_then(|staged| {
+                if output_parent(&request.output_path)? != parent {
+                    return Err(ExportError::Io("output directory changed".into()));
+                }
+                let publication = if rlvr {
+                    self.index.lock_publication()?
+                } else {
+                    None
+                };
+                self.recheck_selected(request, filter, &staged.checked)?;
+                // Read the mutable owner files last, while the SQLite writer lock is held.
+                if self
+                    .publication_guard
+                    .as_ref()
+                    .is_some_and(|guard| !guard())
+                {
+                    return Err(ExportError::RightsViolation);
+                }
+                Ok((staged, publication))
+            });
+        // Even a rejected publication must not clean up someone else's replacement file.
+        #[cfg(unix)]
+        if let Some(dir) = &directory {
+            check_staging_identity(dir, &parent, &mut temp)?;
+        }
+        let (staged, _publication) = staged?;
+        if rlvr {
+            temp.persist_noclobber(&request.output_path)
+                .map_err(|e| e.error)?;
+        } else {
+            temp.persist(&request.output_path).map_err(|e| e.error)?;
+        }
+        #[cfg(unix)]
+        match directory {
+            Some(dir) => dir.sync_all()?,
+            None => fs::File::open(&parent)?.sync_all()?,
+        }
         Ok(ExportReport {
             format: request.format,
             output_path: request.output_path.clone(),
-            exported_cases: written.len(),
-            exported_events,
-            skipped_cases,
+            exported_cases: staged.exported_cases,
+            exported_events: staged.exported_events,
+            skipped_cases: staged.skipped_cases,
+            skipped_unassessed: rlvr.then_some(staged.skipped_unassessed),
         })
     }
 }
@@ -444,7 +627,9 @@ where
                 .checked_add(PAGE)
                 .ok_or(ExportError::InvalidTrajectory("case count"))?;
         }
-        selected.cases.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        selected
+            .cases
+            .sort_unstable_by(|(a, _), (b, _)| a.binding.case_id.cmp(&b.binding.case_id));
         Ok(selected)
     }
 }

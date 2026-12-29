@@ -1,4 +1,6 @@
+mod assessment;
 mod atif_v2;
+mod binding;
 mod exporter;
 mod formats;
 mod parquet_writer;
@@ -8,6 +10,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
+pub use assessment::{Acceptance, Assessment, AssessmentSet, Verification};
+pub use binding::verified_evidence_manifest;
 pub use exporter::VaultTrajectoryExporter;
 use serde::Serialize;
 use thiserror::Error;
@@ -39,6 +43,9 @@ pub enum ExportError {
 
     #[error("invalid or inconsistent trajectory: {0}")]
     InvalidTrajectory(&'static str),
+
+    #[error("invalid assessments JSONL: {0}")]
+    InvalidAssessments(&'static str),
 
     #[error(transparent)]
     Index(#[from] tv_index::IndexError),
@@ -95,6 +102,8 @@ pub struct ExportReport {
     pub exported_cases: usize,
     pub exported_events: usize,
     pub skipped_cases: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_unassessed: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

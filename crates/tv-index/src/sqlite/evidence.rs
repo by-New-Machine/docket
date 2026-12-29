@@ -1,0 +1,202 @@
+use rusqlite::{Connection, Row};
+use serde::Deserialize;
+use tv_spec::{Blake3Digest, CaseId, HexDigest64, RevisionNumber};
+
+use super::{MigrationState, ReadOnlySqliteIndex};
+use crate::IndexError;
+use crate::schema::EFFECTIVE_POLICY;
+
+const MAX_EVIDENCE_REVISIONS: u32 = 100_000;
+const MAX_OBJECT_MAP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Sanitized object bindings for a verified revision that passed the index read policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceRevision {
+    pub case_id: CaseId,
+    pub revision: RevisionNumber,
+    pub manifest_sha256: HexDigest64,
+    pub card: Blake3Digest,
+    pub events: Blake3Digest,
+    /// The current case summary's repository for additional policy checks by callers.
+    pub repo_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EvidenceObjects {
+    #[serde(rename = "distilled/card.json")]
+    card: Blake3Digest,
+    #[serde(rename = "sanitized/events.jsonl")]
+    events: Blake3Digest,
+}
+
+fn evidence_query() -> String {
+    format!(
+        "WITH policy AS MATERIALIZED (
+             SELECT c.case_id, {EFFECTIVE_POLICY}
+             FROM cases c
+             JOIN revisions latest ON latest.case_id = c.case_id AND latest.revision = c.latest_revision
+             JOIN revisions h ON h.case_id = c.case_id
+             GROUP BY c.case_id
+         )
+         SELECT r.case_id, r.revision, r.manifest_sha256, r.sanitized_objects_json, c.repo_id, r.verified_at
+         FROM policy p
+         JOIN cases c USING (case_id)
+         JOIN revisions r USING (case_id)
+         WHERE p.effective_rights IN ('own_open', 'own_private')
+             AND p.effective_sensitivity = 'normal'
+             AND typeof(r.verified_at) = 'text'
+             AND r.state IN ('restored_verified', 'replicated_secondary', 'cleanup_eligible',
+                             'quarantined', 'cleaned')"
+    )
+}
+
+fn evidence_row(row: &Row<'_>) -> Result<EvidenceRevision, IndexError> {
+    let invalid_objects = || IndexError::Storage("invalid evidence object map in index".into());
+    let json = row.get_ref(3)?.as_str().map_err(|_| invalid_objects())?;
+    if json.len() > MAX_OBJECT_MAP_BYTES || !json.trim_start().starts_with('{') {
+        return Err(invalid_objects());
+    }
+    let objects: EvidenceObjects = serde_json::from_str(json).map_err(|_| invalid_objects())?;
+    let invalid_identity =
+        |_| IndexError::Storage("invalid evidence revision identity in index".into());
+    Ok(EvidenceRevision {
+        case_id: CaseId::parse(row.get::<_, String>(0)?).map_err(invalid_identity)?,
+        revision: RevisionNumber::new(row.get(1)?).map_err(invalid_identity)?,
+        manifest_sha256: HexDigest64::parse("sha256", row.get::<_, String>(2)?)
+            .map_err(invalid_identity)?,
+        card: objects.card,
+        events: objects.events,
+        repo_id: row.get(4)?,
+    })
+}
+
+impl ReadOnlySqliteIndex {
+    /// Counts all revisions and returns readable verified revisions ordered by case and revision.
+    ///
+    /// The count, all-history policy and object bindings come from the same read snapshot.
+    /// Oversized indexes and missing or invalid required bindings return an error.
+    pub fn evidence_revisions(&self) -> Result<(usize, Vec<EvidenceRevision>), IndexError> {
+        let conn = self.lock_conn()?;
+        Self::evidence_snapshot(&conn)
+    }
+
+    /// Read a checked read-only snapshot, including an already active WAL transaction.
+    pub fn evidence_snapshot(
+        conn: &Connection,
+    ) -> Result<(usize, Vec<EvidenceRevision>), IndexError> {
+        if !conn.is_readonly("main")? {
+            return Err(IndexError::Storage(
+                "evidence requires a read-only index".into(),
+            ));
+        }
+        let tx = conn
+            .is_autocommit()
+            .then(|| conn.unchecked_transaction())
+            .transpose()?;
+        if !matches!(
+            MigrationState::detect(conn)?,
+            MigrationState::LegacyV2 | MigrationState::CurrentV3
+        ) {
+            return Err(IndexError::Storage(
+                "evidence requires a complete v2 or v3 index".into(),
+            ));
+        }
+        let total: u32 = conn.query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM revisions LIMIT ?1)",
+            [MAX_EVIDENCE_REVISIONS + 1],
+            |row| row.get(0),
+        )?;
+        if total > MAX_EVIDENCE_REVISIONS {
+            return Err(IndexError::Storage(format!(
+                "evidence revision count exceeds {MAX_EVIDENCE_REVISIONS}"
+            )));
+        }
+        let total = usize::try_from(total)
+            .map_err(|_| IndexError::Storage("evidence revision count is out of range".into()))?;
+        let mut revisions = Vec::new();
+        {
+            let mut query = conn.prepare(&evidence_query())?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                if !row.get::<_, String>(5)?.trim().is_empty() {
+                    revisions.push(evidence_row(row)?);
+                }
+            }
+        }
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        // Sort the extracted bindings without buffering full object maps in SQLite.
+        revisions.sort_unstable_by(|a, b| {
+            (&a.case_id, a.revision.get()).cmp(&(&b.case_id, b.revision.get()))
+        });
+        Ok((total, revisions))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, StatementStatus};
+
+    use super::evidence_query;
+    use crate::schema::SCHEMA_SQL;
+
+    #[test]
+    fn evidence_plan_uses_revision_keys_and_work_scales_with_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA_SQL)?;
+        db.execute_batch(
+            "WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 501)
+             INSERT INTO cases (case_id, latest_revision, data_rights, sensitivity,
+                 link_confidence, outcome, title, created_at, updated_at, card_json,
+                 error_tags_json, sanitized_excerpt)
+             SELECT 'tv-' || n, 1, 'own_open', 'normal', 'exact', 'success', '', '1', '1',
+                 '{}', '[]', '' FROM numbers;",
+        )?;
+        let sql = evidence_query();
+        let plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for alias in ["h", "latest"] {
+            assert!(
+                plan.iter()
+                    .any(|line| line.starts_with(&format!("SEARCH {alias} "))
+                        && line.contains("(case_id=?")),
+                "{plan:?}"
+            );
+        }
+        assert!(
+            !plan.iter().any(|line| line.contains("CORRELATED")),
+            "{plan:?}"
+        );
+
+        let measure = |history| -> Result<i32, Box<dyn std::error::Error>> {
+            db.execute(
+                "WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ?1)
+                 INSERT OR IGNORE INTO revisions (case_id, revision, data_rights, sensitivity,
+                     link_confidence, state, manifest_sha256, created_at, verified_at)
+                 SELECT c.case_id, n, 'own_open', 'normal', 'exact', 'restored_verified', '', '1', '2'
+                 FROM cases c JOIN numbers ON n = 1 OR c.case_id = 'tv-1'",
+                [history],
+            )?;
+            let mut stmt = db.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            let mut found = 0;
+            while rows.next()?.is_some() {
+                found += 1;
+            }
+            assert_eq!(found, 500 + history);
+            drop(rows);
+            Ok(stmt.get_status(StatementStatus::VmStep))
+        };
+        let short = measure(1_000)?;
+        let long = measure(4_000)?;
+        assert!(
+            long > short && long < short * 4,
+            "{short} -> {long} steps; {plan:?}"
+        );
+        Ok(())
+    }
+}

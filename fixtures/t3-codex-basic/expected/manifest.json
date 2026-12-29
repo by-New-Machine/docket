@@ -25,7 +25,7 @@
   },
   "signals": {
     "outcome": "success",
-    "verification_ran": true,
+    "verification_ran": false,
     "tests_passed": false,
     "human_corrections": 0,
     "benchmark_candidate": false
@@ -49,7 +49,7 @@
     }
   ],
   "files_sha256": {
-    "distilled/card.json": "fc2a19c0b769fb2c47beef7b26f495d04ba3ce73a5a25b70118944e6724cf1fa",
+    "distilled/card.json": "7e16be57d207090de5194bdbb66b679df461119b0e9b21951120b79561956c31",
     "raw/codex_rollout-2026-12-03T08-54-52-00000000-0000-4000-8000-000000000001.jsonl.zst": "2c503a43eb1fae9bad16942821ff6d8a17f0d48d910bc8bacbf50d4d64ed815f",
     "raw/t3_t3_fixture-0001.json": "4a98410d10160566231f153ac052a37d31d46010b2b3a1f895f70ba3835b812f",
     "sanitized/blobs/ffbb66f3904fba22930b7d2d6439c131e35de658420b3d56bb994faf7336912f.txt": "ffbb66f3904fba22930b7d2d6439c131e35de658420b3d56bb994faf7336912f",

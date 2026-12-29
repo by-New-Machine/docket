@@ -111,6 +111,7 @@ fn atif_export_args(
     };
 
     ExportArgs {
+        assessments: None,
         format: CliExportFormat::Atif,
         output,
         allow_rights: vec![CliDataRights::OwnOpen],

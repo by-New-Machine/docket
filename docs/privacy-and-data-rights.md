@@ -126,5 +126,7 @@ The [export command](../crates/tv-cli/src/commands/export_cmd.rs) enforces **thr
   - **`dpo`**: Non-degenerate JSONL preference pairs — cases lacking non-blank `what_worked` (`chosen`) or `dead_ends` (`rejected`) are skipped and counted in `skipped_cases`.
   - **`sft`**, **`rlvr`**, **`swe-bench`**: JSON Lines tailored for supervised fine-tuning, verifiable-reward RL, and SWE-bench workflows.
 
+**Independent verification for RLVR.** An explicitly selected [assessment](task-evidence.md) must match the case, revision and manifest digest. A missing or unknown independent verdict skips the case. Human approval cannot grant permission or supply a reward. The local encrypted history of checks contains no imported decisions. Only the owner should control the private assessment file.
+
 > [!WARNING]
-> **Exports are plaintext.** Output files are written unencrypted and can overwrite an existing regular file. Choose a private destination and try the [synthetic example](../README.md) before working with real sessions.
+> **Exports are plaintext.** RLVR refuses an existing destination. Other formats can overwrite a regular file. Choose a private destination and try the [synthetic example](../README.md) before working with real sessions.

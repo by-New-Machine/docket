@@ -90,6 +90,14 @@ The CLI reserves all six source names when selecting [plugins](plugin-protocol.m
 - **Prompt-injection framing and pagination attributes.** Agent-facing reads (`Gateway::read_case` and `tracevault read`) wrap returned payloads in `<untrusted_case_data ...>` ([`trajectory.rs`](../crates/tv-spec/src/trajectory.rs)). Paged views (`outline`, `events`, and `blob`) include `offset`, `returned`, `total`, and `has_more` attributes directly on the opening tag so agents can advance to `offset + returned`. Framing neutralizes **both opening and closing** `<untrusted_case_data` / `</untrusted_case_data` tags (case- and whitespace-insensitive) to `&lt;`.
 - **Unframed human TUI.** `tracevault tui` calls [`AgentReadGateway::read_case_unframed`](../crates/tv-gateway/src/gateway.rs) so terminal rendering parses clean JSON and event lines directly while keeping every `vault_only`, cache-verification, and sanitized-layer guard intact.
 
+### Task evidence
+
+New [cards](../spec/schemas/case-card.schema.json) record the source of the outcome and a bounded history of checks. The packager correlates sanitized calls and results while the source session and the origin of each exit code are still available. Event sequence numbers point back into the stored stream. The observer never executes the command.
+
+The optional local migration reads a checked v2 or v3 index snapshot. It validates each permitted revision against its encrypted manifest reference and the two sanitized object digests. The CLI writes a separate `evidence-v1.age` in the vault home. Old references and proofs remain valid. Existing clients can ignore this file. Rebuilding recalculates the entire set, including historical revisions.
+
+The [assessment file](task-evidence.md) is supplied explicitly to a command. An RLVR writer uses only an independent verdict bound to the exact manifest. The local index coordinates the last rights check and publication with cooperating writers. The [decision](adr/0001-independent-task-assessments.md) also explains why the source label and human acceptance cannot supply a missing verdict.
+
 ### Improvement pipeline
 
 `tv-improve` works strictly from searchable cards through the [`SearchableCardSource`](../crates/tv-index/src/lib.rs) trait (no CAS access or keys). All three subcommands (`cluster`, `propose`, and `eval`) accept `--allow-rights` (`own-open`, `own-private`; `client-nda` is rejected) and `--repo` to scope analysis consistently across clustering, proposal evidence, and holdout evaluation:

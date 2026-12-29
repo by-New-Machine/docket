@@ -329,6 +329,7 @@ impl SourceAdapter for ZedAdapter {
                 .collect(),
             parent_session_id,
             first_user_text,
+            outcome_origin: tv_spec::OutcomeOrigin::AdapterInferred,
             outcome: outcome_from_events(&events),
             raw_artifact: self.export(&row, thread)?,
             events,

@@ -12,7 +12,10 @@ use crate::fs_guard::{private_file, sync_directory};
 use crate::store::{
     Entry, MAX_CIPHERTEXT_BYTES, MAX_META_BYTES, Store, VAULT_META_PATH, parse_meta,
 };
-use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path, proof_rel_path};
+use crate::{
+    BackendHealth, BoxFuture, RefKey, SanitizedVaultReader, VaultError, VaultMeta, object_rel_path,
+    proof_rel_path,
+};
 
 #[cfg(windows)]
 fn persist_file(
@@ -74,6 +77,14 @@ impl LocalFsVault {
         Self::open(root.as_ref(), true)
     }
 
+    /// Opens an existing filesystem vault for sanitized reads without changing its permissions
+    /// or creating any files. On Unix, the reader rejects vault paths with group or other access.
+    pub fn open_readonly(
+        root: impl AsRef<Path>,
+    ) -> Result<impl SanitizedVaultReader + 'static, VaultError> {
+        FsRoot::open_readonly(root.as_ref())
+    }
+
     fn open(root: &Path, create: bool) -> Result<Self, VaultError> {
         Ok(Self {
             root: FsRoot::open(root, create)?,
@@ -107,7 +118,7 @@ impl LocalFsVault {
         digest: &Blake3Digest,
     ) -> Result<(File, u64), VaultError> {
         let _lock = self.root.lock_shared()?;
-        let (file, meta) = self.open_entry(&object_rel_path(domain, digest))?;
+        let (file, meta) = self.root.open_entry(&object_rel_path(domain, digest))?;
         Ok((file, meta.len()))
     }
 
@@ -118,7 +129,7 @@ impl LocalFsVault {
         rev: RevisionNumber,
     ) -> Result<(File, u64), VaultError> {
         let _lock = self.root.lock_shared()?;
-        let (file, meta) = self.open_entry(&proof_rel_path(id, rev))?;
+        let (file, meta) = self.root.open_entry(&proof_rel_path(id, rev))?;
         Ok((file, meta.len()))
     }
 
@@ -177,18 +188,6 @@ impl LocalFsVault {
         }
     }
 
-    fn open_entry(&self, rel: &str) -> io::Result<(File, Metadata)> {
-        let path = self.root.entry(rel, false)?;
-        let meta = file_metadata(&path)?.ok_or(ErrorKind::NotFound)?;
-        let file = open_regular_readonly(&path)?;
-        check_identity(&meta, &file)?;
-        let current = file_metadata(&self.root.entry(rel, false)?)?.ok_or(ErrorKind::NotFound)?;
-        check_identity(&current, &file)?;
-        #[cfg(unix)]
-        private_file(&file)?;
-        Ok((file, current))
-    }
-
     fn sync_parent(&self, rel: &str) -> Result<(), VaultError> {
         let path = self.root.entry(rel, false)?;
         let parent = path
@@ -201,33 +200,9 @@ impl LocalFsVault {
         Ok(())
     }
 
-    fn read_entry(&self, entry: Entry<'_>) -> io::Result<Bytes> {
-        let _lock = self.root.lock_shared()?;
-        let (file, meta) = self.open_entry(&entry.path())?;
-        if meta.len() > entry.limit() {
-            return Err(io::Error::other("vault entry exceeds read cap"));
-        }
-        let len = usize::try_from(meta.len()).map_err(io::Error::other)?;
-        let mut bytes = Vec::with_capacity(len);
-        (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
-        check_identity(&meta, &file)?;
-        if bytes.len() != len {
-            return Err(io::Error::other("vault entry changed during read"));
-        }
-        Ok(bytes.into())
-    }
-
-    fn head_entry(&self, path: &str) -> Result<Option<u64>, VaultError> {
-        let _lock = self.root.lock_shared()?;
-        match self.root.entry(path, false) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            result => Ok(file_metadata(&result?)?.map(|meta| meta.len())),
-        }
-    }
-
     fn matches_bytes(&self, rel: &str, data: &[u8]) -> io::Result<bool> {
         let _lock = self.root.lock_shared()?;
-        let (mut file, meta) = self.open_entry(rel)?;
+        let (mut file, meta) = self.root.open_entry(rel)?;
         if meta.len() != data.len() as u64 {
             return Ok(false);
         }
@@ -246,7 +221,7 @@ impl LocalFsVault {
     fn check_existing(&self, entry: Entry<'_>, data: &[u8]) -> Result<(), VaultError> {
         let rel = entry.path();
         let same = if matches!(entry, Entry::Meta) {
-            parse_meta(&self.read_entry(entry)?)? == parse_meta(data)?
+            parse_meta(&self.root.read_entry(entry)?)? == parse_meta(data)?
         } else {
             self.matches_bytes(&rel, data)?
         };
@@ -302,14 +277,65 @@ impl LocalFsVault {
             Err(e) => Err(VaultError::from(e.error)),
         }
     }
+}
+
+impl FsRoot {
+    fn open_entry(&self, rel: &str) -> io::Result<(File, Metadata)> {
+        let path = self.entry(rel, false)?;
+        let meta = self.file_metadata(&path)?.ok_or(ErrorKind::NotFound)?;
+        let file = open_regular_readonly(&path)?;
+        check_identity(&meta, &file)?;
+        let current = self
+            .file_metadata(&self.entry(rel, false)?)?
+            .ok_or(ErrorKind::NotFound)?;
+        check_identity(&current, &file)?;
+        #[cfg(unix)]
+        self.secure_open_file(&file)?;
+        Ok((file, current))
+    }
+
+    fn read_entry(&self, entry: Entry<'_>) -> io::Result<Bytes> {
+        let _lock = self.lock_shared()?;
+        let rel = entry.path();
+        let (file, meta) = self.open_entry(&rel)?;
+        if meta.len() > entry.limit() {
+            return Err(io::Error::other("vault entry exceeds read cap"));
+        }
+        let len = usize::try_from(meta.len()).map_err(io::Error::other)?;
+        let mut bytes = Vec::with_capacity(len);
+        (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
+        check_identity(&meta, &file)?;
+        if bytes.len() != len {
+            return Err(io::Error::other("vault entry changed during read"));
+        }
+        if self.is_readonly() {
+            let path = self.entry(&rel, false)?;
+            let current = self.file_metadata(&path)?.ok_or(ErrorKind::NotFound)?;
+            check_identity(&current, &file)?;
+            if current.len() != meta.len() {
+                return Err(io::Error::other("vault entry changed during read"));
+            }
+            #[cfg(unix)]
+            self.secure_open_file(&file)?;
+        }
+        Ok(bytes.into())
+    }
+
+    fn head_entry(&self, path: &str) -> Result<Option<u64>, VaultError> {
+        let _lock = self.lock_shared()?;
+        match self.entry(path, false) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            result => Ok(self.file_metadata(&result?)?.map(|meta| meta.len())),
+        }
+    }
 
     fn list_case(&self, id: &CaseId, refs: &mut Vec<RefKey>) -> io::Result<()> {
-        let _lock = self.root.lock_shared()?;
+        let _lock = self.lock_shared()?;
         let case_dir = Path::new("refs").join(id.as_str());
-        let dir = self.root.directory(&case_dir, false)?;
+        let dir = self.directory(&case_dir, false)?;
         for entry in fs::read_dir(dir)? {
             let file = entry?;
-            if file_metadata(&file.path())?.is_none() {
+            if self.file_metadata(&file.path())?.is_none() {
                 continue;
             }
             let name = file.file_name();
@@ -334,11 +360,18 @@ impl LocalFsVault {
     }
 
     fn list(&self, case: Option<&CaseId>) -> io::Result<Vec<RefKey>> {
+        match self.collect_refs(case) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            result => result,
+        }
+    }
+
+    fn collect_refs(&self, case: Option<&CaseId>) -> io::Result<Vec<RefKey>> {
         let mut refs = Vec::new();
         if let Some(id) = case {
             self.list_case(id, &mut refs)?;
         } else {
-            let dir = self.root.directory(Path::new("refs"), false)?;
+            let dir = self.directory(Path::new("refs"), false)?;
             for entry in fs::read_dir(dir)? {
                 let file = entry?;
                 if !file.file_type()?.is_dir() {
@@ -356,15 +389,62 @@ impl LocalFsVault {
         Ok(refs)
     }
 
-    fn local_health(&self) -> Result<BackendHealth, VaultError> {
-        let _lock = self.root.lock_shared()?;
-        let path = self.root.entry(VAULT_META_PATH, false)?;
-        let present = file_metadata(&path)?.is_some();
+    fn local_health(&self, backend_id: &str) -> Result<BackendHealth, VaultError> {
+        let _lock = self.lock_shared()?;
+        let path = self.entry(VAULT_META_PATH, false)?;
+        let present = self.file_metadata(&path)?.is_some();
         Ok(if present {
-            BackendHealth::ready(self.backend_id.clone(), "fs", "vault.meta.json present")
+            BackendHealth::ready(backend_id, "fs", "vault.meta.json present")
         } else {
-            BackendHealth::uninitialized(self.backend_id.clone(), "fs", "reachable (uninitialized)")
+            BackendHealth::uninitialized(backend_id, "fs", "reachable (uninitialized)")
         })
+    }
+}
+
+impl SanitizedVaultReader for FsRoot {
+    fn backend_id(&self) -> &'static str {
+        "primary"
+    }
+
+    fn get_sanitized_object<'a>(
+        &'a self,
+        digest: &'a Blake3Digest,
+    ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
+        Box::pin(async move { Ok(self.read_entry(Entry::Object(KeyDomain::Sanitized, digest))?) })
+    }
+
+    fn head_sanitized_object<'a>(
+        &'a self,
+        digest: &'a Blake3Digest,
+    ) -> BoxFuture<'a, Result<Option<u64>, VaultError>> {
+        Box::pin(async move { self.head_entry(&object_rel_path(KeyDomain::Sanitized, digest)) })
+    }
+
+    fn get_ref<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
+        Box::pin(async move { Ok(self.read_entry(Entry::Ref(case_id, revision))?) })
+    }
+
+    fn list_refs<'a>(
+        &'a self,
+        case_id: Option<&'a CaseId>,
+    ) -> BoxFuture<'a, Result<Vec<RefKey>, VaultError>> {
+        Box::pin(async move {
+            let mut refs = self.list(case_id)?;
+            refs.sort_unstable();
+            Ok(refs)
+        })
+    }
+
+    fn get_vault_meta(&self) -> BoxFuture<'_, Result<VaultMeta, VaultError>> {
+        Box::pin(async move { parse_meta(&self.read_entry(Entry::Meta)?) })
+    }
+
+    fn health_check(&self) -> BoxFuture<'_, Result<BackendHealth, VaultError>> {
+        Box::pin(async move { self.local_health(self.backend_id()) })
     }
 }
 
@@ -378,7 +458,7 @@ impl Store for LocalFsVault {
     }
 
     fn read(&self, entry: Entry<'_>) -> impl Future<Output = Result<Bytes, VaultError>> + Send {
-        std::future::ready(self.read_entry(entry).map_err(VaultError::from))
+        std::future::ready(self.root.read_entry(entry).map_err(VaultError::from))
     }
 
     fn write(
@@ -394,20 +474,17 @@ impl Store for LocalFsVault {
         domain: KeyDomain,
         digest: &Blake3Digest,
     ) -> impl Future<Output = Result<Option<u64>, VaultError>> + Send {
-        std::future::ready(self.head_entry(&object_rel_path(domain, digest)))
+        std::future::ready(self.root.head_entry(&object_rel_path(domain, digest)))
     }
 
     fn refs(
         &self,
         case: Option<&CaseId>,
     ) -> impl Future<Output = Result<Vec<RefKey>, VaultError>> + Send {
-        std::future::ready(match self.list(case) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-            result => result.map_err(VaultError::from),
-        })
+        std::future::ready(self.root.list(case).map_err(VaultError::from))
     }
 
     fn health(&self) -> impl Future<Output = Result<BackendHealth, VaultError>> + Send {
-        std::future::ready(self.local_health())
+        std::future::ready(self.root.local_health(&self.backend_id))
     }
 }

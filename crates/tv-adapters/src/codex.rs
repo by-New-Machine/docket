@@ -480,6 +480,7 @@ impl SourceAdapter for CodexAdapter {
             linked_native_ids: vec![("codex".to_owned(), row.id.clone())],
             parent_session_id: None,
             first_user_text,
+            outcome_origin: tv_spec::OutcomeOrigin::AdapterInferred,
             outcome: outcome_from_events(&events),
             raw_artifact: RawArtifactPayload {
                 artifact_id: format!("codex:{}", row.id),

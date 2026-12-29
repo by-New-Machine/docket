@@ -4,11 +4,12 @@ mod queries;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use chrono::DateTime;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tv_spec::{Actor, EventType, SafeFilename};
+use tv_spec::{Actor, CheckBasis, EventType, SafeFilename};
 
-use crate::hash::{duration_ms_between, safe_id_part, sha256_digest, sort_json_keys};
+use crate::hash::{safe_id_part, sha256_digest, sort_json_keys};
 use crate::sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
 use crate::{
     AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
@@ -316,11 +317,35 @@ fn build_t3_events(items: &[T3TurnItemRow], messages: &[T3MessageRow]) -> Vec<Ra
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let dur = duration_ms_between(
-                    payload.get("startedAt").and_then(Value::as_str),
-                    payload.get("completedAt").and_then(Value::as_str),
-                );
+                let timestamp = |key| {
+                    payload
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                };
+                let started = timestamp("startedAt");
+                let completed = timestamp("completedAt")
+                    .filter(|end| started.is_none_or(|start| start <= *end));
+                let dur = started.zip(completed).and_then(|(start, end)| {
+                    u64::try_from(end.timestamp_millis() - start.timestamp_millis()).ok()
+                });
                 RawAdapterEvent {
+                    check_basis: if row.r#type == "command_execution"
+                        && payload
+                            .get("input")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty() && !s.contains(['\n', '\r']))
+                    {
+                        if !crate::unique_keys::unambiguous(row.payload_json.as_bytes()) {
+                            CheckBasis::Ambiguous
+                        } else if parts.exit_code.is_none() && completed.is_some() {
+                            CheckBasis::ToolStatus
+                        } else {
+                            CheckBasis::ExitCode
+                        }
+                    } else {
+                        CheckBasis::Unknown
+                    },
                     span_id: format!("t3:{}", row.turn_item_id),
                     parent_span_id: row.parent_item_id.as_ref().map(|p| format!("t3:{p}")),
                     ts,
@@ -348,6 +373,7 @@ fn build_t3_events(items: &[T3TurnItemRow], messages: &[T3MessageRow]) -> Vec<Ra
                 _ => Actor::System,
             };
             RawAdapterEvent {
+                check_basis: tv_spec::CheckBasis::Unknown,
                 span_id: format!("t3:{}", row.message_id),
                 parent_span_id: None,
                 ts: row.created_at.clone(),
@@ -458,6 +484,7 @@ impl SourceAdapter for T3Adapter {
             linked_native_ids,
             parent_session_id,
             first_user_text,
+            outcome_origin: tv_spec::OutcomeOrigin::SessionStatus,
             outcome,
             raw_artifact: RawArtifactPayload {
                 artifact_id: format!("t3:{}", loaded.thread.thread_id),
