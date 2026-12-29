@@ -171,7 +171,10 @@ fn subagent_maps_thoughts_tokens_and_patched_tool_results_once() -> TestResult {
     assert_eq!(events[9].event_type, EventType::ToolCall);
     assert_eq!(adapter.discover()?[0].native_id, "child");
     assert_eq!(session.raw_artifact.source_path, path);
-    assert_eq!(session.raw_artifact.raw_bytes.as_ref(), raw);
+    assert_eq!(
+        session.raw_artifact.raw_bytes().map(AsRef::as_ref),
+        Some(raw.as_slice())
+    );
     assert_eq!(session.raw_artifact.raw_sha256, sha256_digest(raw)?);
     Ok(())
 }
@@ -235,7 +238,10 @@ fn legacy_pretty_json_preserves_bytes_and_truncates_the_user_title_by_character(
         assert_eq!(artifact.raw_filename.as_str(), "gemini_cli_old_1.json");
         assert_eq!(artifact.source_path, path);
         assert_eq!(artifact.raw_sha256, sha256_digest(&data)?);
-        assert_eq!(artifact.raw_bytes.as_ref(), data);
+        assert_eq!(
+            artifact.raw_bytes().map(AsRef::as_ref),
+            Some(data.as_slice())
+        );
         assert!(source.native_delete_command("old:1").is_none());
     }
     assert_eq!(fs::read(path)?, data);
@@ -313,7 +319,10 @@ fn ignores_corrupt_lines_partial_rewrites_and_invalid_session_ids() -> TestResul
     assert_eq!(found[0].native_id, "ok");
     let session = adapter.load_session("ok")?;
     assert_eq!(content(&session), ["retained"]);
-    assert_eq!(session.raw_artifact.raw_bytes.as_ref(), bytes);
+    assert_eq!(
+        session.raw_artifact.raw_bytes().map(AsRef::as_ref),
+        Some(bytes.as_slice())
+    );
     for id in [
         "ignore",
         "../outside",
@@ -438,7 +447,7 @@ fn rejects_oversized_transcripts_without_hiding_other_sessions_or_leaking_input(
     assert_eq!(found[0].native_id, "small");
     assert_eq!(adapter.load_session("small")?.title, "small");
     assert!(matches!(adapter.load_session("too-big"),
-        Err(AdapterError::MalformedRecord(reason)) if reason.contains("128 MiB") && !reason.contains("private-marker")));
+        Err(AdapterError::OversizedRecord(reason)) if reason.contains("128 MiB") && !reason.contains("private-marker")));
 
     let mut legacy = File::create(chats.join("legacy-big.json"))?;
     legacy.write_all(
@@ -447,7 +456,7 @@ fn rejects_oversized_transcripts_without_hiding_other_sessions_or_leaking_input(
     legacy.set_len(DEFAULT_MAX_DECOMPRESSED_BYTES + 1)?;
     assert!(matches!(
         adapter.load_session("legacy-big"),
-        Err(AdapterError::MalformedRecord(reason)) if reason.contains("128 MiB")
+        Err(AdapterError::OversizedRecord(reason)) if reason.contains("128 MiB")
     ));
 
     assert!(matches!(
@@ -487,7 +496,10 @@ proptest! {
         let found = adapter.discover()?;
         prop_assert_eq!(found.len(), 1);
         let session = adapter.load_session("fuzz")?;
-        prop_assert_eq!(session.raw_artifact.raw_bytes.as_ref(), bytes.as_slice());
+        prop_assert_eq!(
+            session.raw_artifact.raw_bytes().map(AsRef::as_ref),
+            Some(bytes.as_slice())
+        );
         prop_assert!(session.events.iter().any(|e| e.actor == Actor::User && e.raw_content == "sentinel"));
     }
 }

@@ -507,7 +507,7 @@ impl SourceAdapter for OpenCodeAdapter {
                 storage_kind: "sqlite_export".to_owned(),
                 source_path: self.db_path.clone(),
                 raw_filename,
-                raw_bytes,
+                raw_data: crate::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
             events,

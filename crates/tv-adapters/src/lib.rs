@@ -14,15 +14,19 @@ pub mod sqlite_snapshot;
 pub mod t3;
 pub mod zed;
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use thiserror::Error;
-use tv_spec::{Actor, EventType, HexDigest64, SafeFilename, SpecError};
+use tv_spec::{Actor, EventType, HexDigest64, SafeFilename, SafeRelPath, SpecError};
 
 pub use blobs::{BLOB_THRESHOLD_BYTES, OffloadOutcome, PREVIEW_EDGE_CHARS, offload_event_content};
 pub use claude::ClaudeAdapter;
-pub use codex::{CodexAdapter, CodexThreadSummary, has_unsafe_repo_path, normalize_repo_id};
+pub use codex::{
+    CodexAdapter, CodexThreadSummary, RolloutLimits, has_unsafe_repo_path, normalize_repo_id,
+};
 pub use distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
 pub use gemini_cli::GeminiCliAdapter;
 pub use git_origin::{
@@ -38,7 +42,16 @@ pub use sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapsho
 pub use t3::T3Adapter;
 pub use zed::ZedAdapter;
 
+/// Maximum size of a single staged / CAS plaintext object (128 MiB, RFC-0002).
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// Chunk size used when splitting raw artifacts larger than [`DEFAULT_MAX_DECOMPRESSED_BYTES`].
+pub const RAW_ARTIFACT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total raw artifact size supported across chunked CAS parts (1 GiB).
+pub const DEFAULT_MAX_RAW_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum total decompressed byte stream parsed from a streaming JSONL rollout (1 GiB).
+pub const DEFAULT_MAX_ROLLOUT_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum cumulative extracted event memory (structs, metadata, content, reasoning, call spans) retained in memory per session (512 MiB).
+pub const DEFAULT_MAX_EXTRACTED_EVENTS_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -50,6 +63,9 @@ pub enum AdapterError {
 
     #[error("malformed source record: {0}")]
     MalformedRecord(String),
+
+    #[error("source record exceeds size limit: {0}")]
+    OversizedRecord(String),
 
     #[error("external adapter protocol error: {0}")]
     PluginProtocol(String),
@@ -75,14 +91,195 @@ pub struct DiscoveredSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawArtifactData {
+    Single(Bytes),
+    Chunked(Vec<Bytes>),
+}
+
+impl RawArtifactData {
+    #[must_use]
+    pub fn chunks(&self) -> &[Bytes] {
+        match self {
+            Self::Single(bytes) => std::slice::from_ref(bytes),
+            Self::Chunked(parts) => parts.as_slice(),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_single(&self) -> Option<&Bytes> {
+        match self {
+            Self::Single(bytes) => Some(bytes),
+            Self::Chunked(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_chunked(&self) -> bool {
+        matches!(self, Self::Chunked(_))
+    }
+
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.chunks().iter().fold(0u64, |acc, part| {
+            acc.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX))
+        })
+    }
+}
+
+impl From<Bytes> for RawArtifactData {
+    fn from(bytes: Bytes) -> Self {
+        Self::Single(bytes)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawArtifactPayload {
     pub artifact_id: String,
     pub source: String,
     pub storage_kind: String,
     pub source_path: PathBuf,
     pub raw_filename: SafeFilename,
-    pub raw_bytes: Bytes,
+    pub raw_data: RawArtifactData,
     pub raw_sha256: HexDigest64,
+}
+
+/// Opens a read-only local source file while rejecting symlinks, FIFOs, devices, and TOCTOU swaps.
+pub(crate) fn open_regular_source_file(path: &Path) -> io::Result<(File, u64)> {
+    let before = fs::symlink_metadata(path)?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err(io::Error::other(
+            "refusing symlink or non-regular source file",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
+            return Err(io::Error::other("source file changed while opening"));
+        }
+    }
+    if opened.file_type().is_symlink() || !opened.is_file() {
+        return Err(io::Error::other(
+            "refusing symlink or non-regular source file",
+        ));
+    }
+    Ok((file, before.len().max(opened.len())))
+}
+
+/// Returns true if a filename ends with the reserved chunk suffix `.part-<digits>` (ASCII case-insensitive).
+pub(crate) fn has_reserved_part_suffix(name: &str) -> bool {
+    let Some((_, suffix)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some(rest) = suffix.strip_prefix("part-").or_else(|| {
+        suffix
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("part-"))
+            .and_then(|_| suffix.get(5..))
+    }) else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns true if a zstd `io::Error` indicates the frame exceeded the configured memory window cap.
+pub(crate) fn is_zstd_window_too_large(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::FileTooLarge
+        || err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("too much memory")
+}
+
+impl RawArtifactPayload {
+    #[must_use]
+    pub const fn raw_bytes(&self) -> Option<&Bytes> {
+        self.raw_data.as_single()
+    }
+
+    #[must_use]
+    pub fn chunks(&self) -> &[Bytes] {
+        self.raw_data.chunks()
+    }
+
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.raw_data.total_bytes()
+    }
+
+    /// Validates per-object and total size bounds and expands the artifact into staged `raw/*` entries.
+    pub fn staged_entries(&self) -> Result<Vec<(SafeRelPath, Bytes)>, AdapterError> {
+        let raw_name = self.raw_filename.as_str();
+        if has_reserved_part_suffix(raw_name) {
+            return Err(AdapterError::MalformedRecord(
+                "raw artifact filename cannot end with reserved .part-<digits> suffix".to_owned(),
+            ));
+        }
+        let invalid_name =
+            |_| AdapterError::MalformedRecord("invalid raw artifact filename".to_owned());
+        match &self.raw_data {
+            RawArtifactData::Single(bytes) => {
+                if bytes.len() as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
+                    return Err(AdapterError::OversizedRecord(
+                        "raw artifact exceeded the 128 MiB per-file staging limit".to_owned(),
+                    ));
+                }
+                let rel = SafeRelPath::parse(format!("raw/{raw_name}")).map_err(invalid_name)?;
+                Ok(vec![(rel, bytes.clone())])
+            }
+            RawArtifactData::Chunked(parts) => {
+                if parts.is_empty() || parts.iter().any(Bytes::is_empty) {
+                    return Err(AdapterError::MalformedRecord(
+                        "chunked raw artifact must contain non-empty chunks".to_owned(),
+                    ));
+                }
+                if parts.len() > 9999 {
+                    return Err(AdapterError::OversizedRecord(
+                        "chunked raw artifact exceeded maximum 9999 chunk limit".to_owned(),
+                    ));
+                }
+                let mut total = 0u64;
+                let mut entries = Vec::with_capacity(parts.len());
+                for (index, part) in parts.iter().enumerate() {
+                    let part_len = u64::try_from(part.len()).map_err(|_| {
+                        AdapterError::OversizedRecord(
+                            "raw artifact chunk exceeded the 128 MiB per-file staging limit"
+                                .to_owned(),
+                        )
+                    })?;
+                    if part_len > DEFAULT_MAX_DECOMPRESSED_BYTES {
+                        return Err(AdapterError::OversizedRecord(
+                            "raw artifact chunk exceeded the 128 MiB per-file staging limit"
+                                .to_owned(),
+                        ));
+                    }
+                    total = total.checked_add(part_len).ok_or_else(|| {
+                        AdapterError::OversizedRecord(
+                            "raw artifact exceeded the 1 GiB total raw artifact limit".to_owned(),
+                        )
+                    })?;
+                    if total > DEFAULT_MAX_RAW_ARTIFACT_BYTES {
+                        return Err(AdapterError::OversizedRecord(
+                            "raw artifact exceeded the 1 GiB total raw artifact limit".to_owned(),
+                        ));
+                    }
+                    let rel = SafeRelPath::parse(format!("raw/{raw_name}.part-{:04}", index + 1))
+                        .map_err(invalid_name)?;
+                    entries.push((rel, part.clone()));
+                }
+                Ok(entries)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

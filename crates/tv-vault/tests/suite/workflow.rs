@@ -119,6 +119,34 @@ async fn oversized_last_file_stops_before_first_write() -> TestResult {
 }
 
 #[tokio::test]
+async fn chunked_raw_parts_upload_verify_and_scrub_under_raw_domain() -> TestResult {
+    let vault = Observed::new("primary")?;
+    let san = AgeSanitizedKeyRing::generate();
+    let raw = AgeRawKeyRing::generate();
+    let files = BTreeMap::from([
+        (
+            SafeRelPath::parse("raw/codex_large.jsonl.part-0001")?,
+            Bytes::from_static(b"part-one-raw-payload"),
+        ),
+        (
+            SafeRelPath::parse("raw/codex_large.jsonl.part-0002")?,
+            Bytes::from_static(b"part-two-raw-payload"),
+        ),
+        (
+            SafeRelPath::parse("distilled/card.json")?,
+            Bytes::from_static(b"{\"ok\":true}"),
+        ),
+    ]);
+    let manifest = split_key_manifest(&files)?;
+    let (report, proof) = upload_and_verify_revision(&vault, &san, &raw, &manifest, &files).await?;
+    assert_eq!(report.uploaded_objects, 3);
+    assert_eq!(report.sanitized_objects.len(), 1);
+    assert_eq!(proof.verified_files(), 3);
+    assert_eq!(scrub_revision(&vault, &san, &raw, &manifest).await?, 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn staged_bytes_define_the_ref_and_retries_accept_only_an_identical_manifest() -> TestResult {
     use tv_vault::{
         LocalFsVault, SanitizedKeyRing, upload_and_verify_revision_with_manifest_bytes,

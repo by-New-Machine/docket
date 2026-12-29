@@ -574,7 +574,7 @@ impl SourceAdapter for PluginAdapter {
                 storage_kind: "plugin_export".to_owned(),
                 source_path: payload.source_path.unwrap_or_else(|| self.binary.clone()),
                 raw_filename,
-                raw_bytes,
+                raw_data: crate::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
             events,

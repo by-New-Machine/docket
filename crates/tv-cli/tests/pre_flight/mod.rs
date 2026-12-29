@@ -545,6 +545,66 @@ fn sync_skips_malformed_and_excluded_sessions_while_explicit_collect_still_fails
 }
 
 #[test]
+fn sync_and_collect_report_oversized_records_distinct_from_malformed() -> TestResult {
+    let cli = CliFixture::new()?;
+    let work = cli.path("work");
+    fs::create_dir_all(&work)?;
+    write_claude_session(&cli, "c-ok", &work, "2026-12-01T10:00:00Z", "Normal")?;
+    let oversized_path = cli.path("claude/c-huge.jsonl");
+    let mut oversized = fs::File::create(&oversized_path)?;
+    std::io::Write::write_all(
+        &mut oversized,
+        br#"{"type":"user","cwd":"/work","message":{"content":"secret-oversized-marker"},"timestamp":"2026-12-01T10:00:00Z"}"#,
+    )?;
+    oversized.set_len(tv_adapters::DEFAULT_MAX_DECOMPRESSED_BYTES + 1)?;
+    drop(oversized);
+
+    let strict_err = cli.run(&["sync", "--source", "claude", "--claude-dir", "claude"], 1)?;
+    assert!(
+        strict_err.contains("source record exceeds size limit")
+            && !strict_err.contains("malformed source record")
+            && !strict_err.contains("secret-oversized-marker"),
+        "{strict_err}"
+    );
+
+    let skip_out = cli
+        .command()
+        .args([
+            "sync",
+            "--source",
+            "claude",
+            "--claude-dir",
+            "claude",
+            "--skip-errors",
+        ])
+        .output()?;
+    assert_eq!(skip_out.status.code(), Some(0));
+    let skip_stderr = String::from_utf8(skip_out.stderr)?;
+    assert!(
+        skip_stderr.contains("Skipped claude c-huge: source record exceeds size limit")
+            && !skip_stderr.contains("secret-oversized-marker"),
+        "{skip_stderr}"
+    );
+
+    let collect_err = cli.run(
+        &[
+            "collect",
+            "--claude-session",
+            "c-huge",
+            "--claude-dir",
+            "claude",
+        ],
+        2,
+    )?;
+    assert!(
+        collect_err.contains("source record exceeds size limit")
+            && !collect_err.contains("secret-oversized-marker"),
+        "{collect_err}"
+    );
+    Ok(())
+}
+
+#[test]
 fn sync_filters_exclude_paths_while_collect_refuses() -> TestResult {
     let cli = CliFixture::new()?;
     let excluded = cli.path("excluded-dir");

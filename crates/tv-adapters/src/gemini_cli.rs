@@ -122,7 +122,7 @@ impl Recording {
             ))?,
             source_path: path,
             raw_sha256: sha256_digest(&raw_bytes)?,
-            raw_bytes,
+            raw_data: crate::RawArtifactData::Single(raw_bytes),
         };
         let repo_id = summary
             .cwd
@@ -194,7 +194,7 @@ impl GeminiCliAdapter {
             }
         })?;
         if oversized && selected.is_empty() {
-            return Err(AdapterError::MalformedRecord(
+            return Err(AdapterError::OversizedRecord(
                 "Gemini CLI session exceeds 128 MiB".to_owned(),
             ));
         }

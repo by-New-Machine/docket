@@ -136,7 +136,10 @@ fn read(path: &Path, before: &Metadata, requested: Option<&str>) -> Option<Trans
         .read_to_end(&mut bytes)
         .ok()?;
     if bytes.len() as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
-        return None;
+        let id = requested?;
+        let cap = usize::try_from(HEADER_BYTES).unwrap_or(usize::MAX);
+        let header = &bytes[..bytes.len().min(cap)];
+        return prefix_matches_session_id(header, id).then_some(Transcript::Oversized);
     }
     Some(Transcript::Complete(Bytes::from(bytes)))
 }

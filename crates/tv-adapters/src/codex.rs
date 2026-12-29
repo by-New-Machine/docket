@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+pub use rollout::RolloutLimits;
 use rusqlite::OptionalExtension;
 use tv_spec::{Actor, SafeFilename};
 use url::Url;
 
-use crate::hash::{epoch_secs_to_iso, sha256_digest, truncate_chars};
+use crate::hash::{epoch_secs_to_iso, sha256_hex_string, truncate_chars};
 use crate::sqlite_snapshot::{
     DEFAULT_BACKUP_MAX_BYTES, TableColumns, with_readonly_sqlite_snapshot,
 };
@@ -22,6 +23,7 @@ use crate::{
 pub struct CodexAdapter {
     codex_dir: PathBuf,
     backup_max_bytes: u64,
+    rollout_limits: RolloutLimits,
 }
 
 impl CodexAdapter {
@@ -30,7 +32,14 @@ impl CodexAdapter {
         Self {
             codex_dir,
             backup_max_bytes: DEFAULT_BACKUP_MAX_BYTES,
+            rollout_limits: RolloutLimits::default(),
         }
+    }
+
+    #[must_use]
+    pub const fn with_rollout_limits(mut self, limits: RolloutLimits) -> Self {
+        self.rollout_limits = limits;
+        self
     }
 
     #[must_use]
@@ -321,6 +330,44 @@ fn resolve_rollout_path(rollout_path: &str, codex_dir: &Path) -> Result<PathBuf,
     )))
 }
 
+const MAX_CODEX_BASENAME_BYTES: usize = 220;
+
+fn codex_raw_filename(base_name: &str) -> Result<SafeFilename, AdapterError> {
+    if base_name.is_empty()
+        || base_name.chars().any(char::is_control)
+        || crate::has_reserved_part_suffix(base_name)
+    {
+        return Err(AdapterError::MalformedRecord(
+            "invalid rollout filename".to_owned(),
+        ));
+    }
+    let normalized = if base_name.len() <= MAX_CODEX_BASENAME_BYTES {
+        base_name.to_owned()
+    } else {
+        let lower = base_name.to_ascii_lowercase();
+        let ext = if lower.ends_with(".jsonl.zst") {
+            ".jsonl.zst"
+        } else if Path::new(base_name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+        {
+            ".jsonl"
+        } else {
+            ""
+        };
+        let digest = sha256_hex_string(base_name.as_bytes());
+        let suffix = format!("_{}{ext}", &digest[..8]);
+        let max_prefix = MAX_CODEX_BASENAME_BYTES.saturating_sub(suffix.len());
+        let mut end = max_prefix.min(base_name.len());
+        while end > 0 && !base_name.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{suffix}", &base_name[..end])
+    };
+    SafeFilename::parse(format!("codex_{normalized}"))
+        .map_err(|_| AdapterError::MalformedRecord("invalid rollout filename".to_owned()))
+}
+
 impl SourceAdapter for CodexAdapter {
     fn source_name(&self) -> &'static str {
         "codex"
@@ -381,10 +428,11 @@ impl SourceAdapter for CodexAdapter {
 
         let rp = resolve_rollout_path(&row.rollout_path, &self.codex_dir)?;
         let rollout::Rollout {
-            raw_bytes,
+            raw_data,
+            raw_sha256,
             events,
             cwd,
-        } = rollout::load(&rp)?;
+        } = rollout::load(&rp, self.rollout_limits)?;
 
         let models = row
             .model
@@ -406,8 +454,7 @@ impl SourceAdapter for CodexAdapter {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| AdapterError::MalformedRecord("non-utf8 rollout filename".to_owned()))?;
-        let raw_filename = SafeFilename::parse(format!("codex_{base_name}"))?;
-        let raw_sha256 = sha256_digest(&raw_bytes)?;
+        let raw_filename = codex_raw_filename(base_name)?;
 
         let resolved_cwd = (!row.cwd.is_empty())
             .then(|| PathBuf::from(row.cwd))
@@ -440,7 +487,7 @@ impl SourceAdapter for CodexAdapter {
                 storage_kind: "file".to_owned(),
                 source_path: rp,
                 raw_filename,
-                raw_bytes,
+                raw_data,
                 raw_sha256,
             },
             events,
