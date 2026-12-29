@@ -94,31 +94,20 @@ type Watermarks = BTreeMap<(String, String), CaseId>;
 
 fn watermarks(index: &SqliteIndex) -> CommandResult<Watermarks> {
     let mut result = Watermarks::new();
-    let mut offset = 0;
-    loop {
-        let cases = index.list_cases_paged(500, offset).map_err(failure)?;
-        let last = cases.len() < 500;
-        for case in cases {
-            for item in index
-                .list_artifacts(&case.case_id, case.latest_revision)
-                .map_err(failure)?
-            {
-                // A linked Codex artifact in a T3 case is not a standalone Codex watermark.
-                let digest = sha256_hex_string(item.artifact_id.as_bytes());
-                let suffix = format!("_{}_{}", item.source, &digest[..8]);
-                if case.case_id.as_str().ends_with(&suffix) {
-                    result.insert((item.artifact_id, case.updated_at), case.case_id);
-                    break;
-                }
-            }
+    let mut matched_cases = BTreeSet::new();
+    for item in index.list_latest_artifact_watermarks().map_err(failure)? {
+        if matched_cases.contains(&item.case_id) {
+            continue;
         }
-        if last {
-            return Ok(result);
+        // A linked Codex artifact in a T3 case is not a standalone Codex watermark.
+        let digest = sha256_hex_string(item.artifact_id.as_bytes());
+        let suffix = format!("_{}_{}", item.source, &digest[..8]);
+        if item.case_id.as_str().ends_with(&suffix) {
+            matched_cases.insert(item.case_id.clone());
+            result.insert((item.artifact_id, item.updated_at), item.case_id);
         }
-        offset = offset
-            .checked_add(500)
-            .ok_or_else(|| failure("index offset overflow"))?;
     }
+    Ok(result)
 }
 
 fn same_payload(index: &SqliteIndex, linked: &LinkedCase) -> CommandResult<bool> {
@@ -192,29 +181,46 @@ async fn backup(
     summary: &mut Summary,
     as_json: bool,
 ) -> CommandResult<()> {
+    let staged_cases = if args.purge_staging {
+        staging::staged_case_ids(paths)?
+    } else {
+        BTreeSet::new()
+    };
+    let replicate_enabled = args.secondary.selected();
     for row in index.list_all_revisions().map_err(failure)? {
         let id = &row.case_id;
         if !cases.contains(id) {
             continue;
         }
+        let needs_upload = !staging::verified(row.state);
+        let needs_replicate = replicate_enabled && (needs_upload || row.state.is_replicable());
+        let needs_purge = args.purge_staging
+            && (needs_upload || staged_cases.contains(&id.as_str().to_ascii_lowercase()));
+        if !needs_upload && !needs_replicate && !needs_purge {
+            continue;
+        }
         let revision = row.revision.get();
-        let mut record = indexed_revision(index, id, Some(revision))?;
-        if !staging::verified(record.state) {
-            upload(paths, index, &record, false).await?;
-            summary.uploaded += 1;
-            if !as_json {
-                let _ = writeln!(io::stderr().lock(), "Verified {id} rev-{revision}");
+        if needs_upload || needs_replicate {
+            let mut record = indexed_revision(index, id, Some(revision))?;
+            if needs_upload {
+                upload(paths, index, &record, false).await?;
+                summary.uploaded += 1;
+                if !as_json {
+                    let _ = writeln!(io::stderr().lock(), "Verified {id} rev-{revision}");
+                }
+                if replicate_enabled {
+                    record = indexed_revision(index, id, Some(revision))?;
+                }
             }
-            record = indexed_revision(index, id, Some(revision))?;
-        }
-        if args.secondary.selected() && record.state.is_replicable() {
-            replicate(paths, index, &record, &args.secondary).await?;
-            summary.replicated += 1;
-            if !as_json {
-                let _ = writeln!(io::stderr().lock(), "Replicated {id} rev-{revision}");
+            if replicate_enabled && record.state.is_replicable() {
+                replicate(paths, index, &record, &args.secondary).await?;
+                summary.replicated += 1;
+                if !as_json {
+                    let _ = writeln!(io::stderr().lock(), "Replicated {id} rev-{revision}");
+                }
             }
         }
-        if args.purge_staging && staging::purge_one(paths, index, id, row.revision)? {
+        if needs_purge && staging::purge_one(paths, index, id, row.revision)? {
             summary.purged += 1;
         }
     }
