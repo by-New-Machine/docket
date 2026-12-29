@@ -4,6 +4,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,6 +20,31 @@ pub(super) struct Response {
 }
 
 impl Response {
+    pub(super) fn parse(mut bytes: Vec<u8>) -> Result<Self> {
+        let split = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("missing HTTP response")?;
+        let headers = std::str::from_utf8(&bytes[..split])?.to_owned();
+        let status = headers
+            .split_whitespace()
+            .nth(1)
+            .ok_or("missing status")?
+            .parse()?;
+        let mut body = bytes.split_off(split + 4);
+        if headers
+            .to_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            body = decode_chunks(&body)?;
+        }
+        Ok(Self {
+            status,
+            headers,
+            body,
+        })
+    }
+
     pub(super) fn json(&self) -> Result<Value> {
         Ok(serde_json::from_slice(&self.body)?)
     }
@@ -54,7 +80,10 @@ impl Drop for Running {
 
 impl Server {
     pub(super) async fn start(cfg: &DaemonConfig) -> Result<Self> {
-        let app = build_router(Arc::new(DaemonState::from_config(cfg)?));
+        Self::start_router(router(cfg)?).await
+    }
+
+    pub(super) async fn start_router(app: Router) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -112,41 +141,13 @@ impl Server {
         let mut bytes = Vec::new();
         timeout(Duration::from_secs(8), async {
             let mut socket = TcpStream::connect(self.addr).await?;
-            let mut request = format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
-                 Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
-                 {headers}Content-Length: {}\r\n\r\n",
-                self.addr,
-                body.len()
-            )
-            .into_bytes();
-            request.extend_from_slice(body);
-            socket.write_all(&request).await?;
+            socket
+                .write_all(&request_bytes(self.addr, method, path, headers, body))
+                .await?;
             socket.take(2 * 1024 * 1024).read_to_end(&mut bytes).await
         })
         .await??;
-        let split = bytes
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or("missing HTTP response")?;
-        let headers = std::str::from_utf8(&bytes[..split])?.to_owned();
-        let status = headers
-            .split_whitespace()
-            .nth(1)
-            .ok_or("missing status")?
-            .parse()?;
-        let mut body = bytes.split_off(split + 4);
-        if headers
-            .to_lowercase()
-            .contains("transfer-encoding: chunked")
-        {
-            body = decode_chunks(&body)?;
-        }
-        Ok(Response {
-            status,
-            headers,
-            body,
-        })
+        Response::parse(bytes)
     }
 
     pub(super) async fn request(&self, method: &str, path: &str, body: &[u8]) -> Result<Response> {
@@ -158,6 +159,28 @@ impl Server {
         )
         .await
     }
+}
+
+pub(super) fn router(cfg: &DaemonConfig) -> Result<Router> {
+    Ok(build_router(Arc::new(DaemonState::from_config(cfg)?)))
+}
+
+pub(super) fn request_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         {headers}Content-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    request
 }
 
 fn decode_chunks(mut bytes: &[u8]) -> Result<Vec<u8>> {

@@ -1,12 +1,38 @@
 use std::fs;
+use std::num::NonZeroU64;
+use std::sync::Arc;
 
+use axum::{
+    extract::Request,
+    middleware::{Next, from_fn},
+};
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::sync::Barrier;
+use tv_index::{IndexWriter, IndexedEventInput, SqliteIndex};
+use tv_spec::{Actor, CaseId, Classification, DataRights, EventType, Sensitivity};
 
 use crate::{
     CASE, NDA, Result, config, seed,
-    support::{Server, initialize_request, mcp_session, rpc},
+    support::{Server, initialize_request, mcp_session, router, rpc},
 };
+
+fn seed_searchable_event(index: &SqliteIndex, case_id: &CaseId) -> Result {
+    assert_eq!(
+        index.replace_case_events(
+            case_id,
+            &[IndexedEventInput {
+                seq: NonZeroU64::new(3).ok_or("nonzero")?,
+                actor: Actor::Tool,
+                event_type: EventType::ToolResult,
+                tool_name: Some("cargo".into()),
+                content: "Fix provenance daemon_event_hit".into(),
+            }],
+        )?,
+        1
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn mcp_accepts_four_mib_and_rejects_one_byte_over() -> Result {
@@ -55,26 +81,16 @@ async fn authenticated_streamable_mcp_excludes_nda_and_wraps_open_case() -> Resu
     let cfg = config(&tmp)?;
     seed(&cfg)?;
     {
-        let idx = tv_index::SqliteIndex::open(&cfg.index_db)?;
-        let ok_id = tv_spec::CaseId::parse(CASE)?;
-        let nda_id = tv_spec::CaseId::parse(NDA)?;
-        idx.replace_case_events(
-            &ok_id,
-            &[tv_index::IndexedEventInput {
-                seq: std::num::NonZeroU64::new(3).ok_or("nonzero")?,
-                actor: tv_spec::Actor::Tool,
-                event_type: tv_spec::EventType::ToolResult,
-                tool_name: Some("cargo".into()),
-                content: "Fix provenance daemon_event_hit".into(),
-            }],
-        )?;
+        let idx = SqliteIndex::open(&cfg.index_db)?;
+        seed_searchable_event(&idx, &CaseId::parse(CASE)?)?;
+        let nda_id = CaseId::parse(NDA)?;
         assert_eq!(
             idx.replace_case_events(
                 &nda_id,
-                &[tv_index::IndexedEventInput {
-                    seq: std::num::NonZeroU64::new(1).ok_or("nonzero")?,
-                    actor: tv_spec::Actor::User,
-                    event_type: tv_spec::EventType::Message,
+                &[IndexedEventInput {
+                    seq: NonZeroU64::new(1).ok_or("nonzero")?,
+                    actor: Actor::User,
+                    event_type: EventType::Message,
                     tool_name: None,
                     content: "daemon_event_hit secret_nda_body".into(),
                 }],
@@ -127,6 +143,92 @@ async fn authenticated_streamable_mcp_excludes_nda_and_wraps_open_case() -> Resu
     .await?;
     assert_eq!(denied["error"]["message"], "case or object not found");
     assert!(denied.get("result").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_ratchet_revokes_all_tools_in_the_warmed_mcp_session() -> Result {
+    const AFTER_RATCHET: &str = "x-test-await-ratchet";
+    let tmp = TempDir::new()?;
+    let cfg = config(&tmp)?;
+    seed(&cfg)?;
+    let case = CaseId::parse(CASE)?;
+    let writer = SqliteIndex::open(&cfg.index_db)?;
+    seed_searchable_event(&writer, &case)?;
+
+    let arrived = Arc::new(Barrier::new(4));
+    let committed = Arc::new(Barrier::new(4));
+    let app = router(&cfg)?.layer(from_fn({
+        let arrived = Arc::clone(&arrived);
+        let committed = Arc::clone(&committed);
+        move |request: Request, next: Next| {
+            let arrived = Arc::clone(&arrived);
+            let committed = Arc::clone(&committed);
+            async move {
+                if request.headers().contains_key(AFTER_RATCHET) {
+                    arrived.wait().await;
+                    committed.wait().await;
+                }
+                next.run(request).await
+            }
+        }
+    }));
+    let server = Server::start_router(app).await?;
+    let headers = mcp_session(&server).await?;
+    let tools = [
+        json!({"name":"search_cases","arguments":{"query":"provenance"}}),
+        json!({"name":"search_events","arguments":{"query":"daemon_event_hit","case_id":CASE}}),
+        json!({"name":"read_case","arguments":{"case_id":CASE,"view":"card"}}),
+    ];
+    for (id, (call, marker)) in
+        (2..).zip(
+            tools
+                .iter()
+                .zip(["Fix provenance", "daemon_event_hit", "Check signature"]),
+        )
+    {
+        let response = rpc(&server, &headers, id, "tools/call", call.clone()).await?;
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing warm tool payload")?;
+        assert!(text.contains(CASE) && text.contains(marker), "tool {id}");
+    }
+
+    // Let all three HTTP calls reach the server before committing. Release
+    // them into the real MCP router only once the live index write returns.
+    let headers = format!("{headers}{AFTER_RATCHET}: 1\r\n");
+    let ratchet = async {
+        arrived.wait().await;
+        let writer = tokio::task::spawn_blocking(move || {
+            let classification = writer.ratchet_classification(
+                &case,
+                Classification::new(DataRights::ClientNda, Sensitivity::Secret),
+            )?;
+            assert!(classification.is_vault_only());
+            Ok::<_, tv_index::IndexError>(writer)
+        })
+        .await??;
+        committed.wait().await;
+        Ok::<_, Box<dyn std::error::Error>>(writer)
+    };
+    let (cases, events, card, _writer) = tokio::try_join!(
+        rpc(&server, &headers, 5, "tools/call", tools[0].clone()),
+        rpc(&server, &headers, 6, "tools/call", tools[1].clone()),
+        rpc(&server, &headers, 7, "tools/call", tools[2].clone()),
+        ratchet,
+    )?;
+    let empty = tv_spec::wrap_untrusted_search_results(&json!({"count":0,"hits":[]}))?;
+    let expected = json!({"content":[{"type":"text","text":empty}],"isError":false});
+    for response in [&cases, &events] {
+        assert!(response.get("error").is_none());
+        assert_eq!(response["result"], expected);
+    }
+    assert_eq!(
+        card["error"],
+        json!({"code":rmcp::model::ErrorCode::RESOURCE_NOT_FOUND,
+               "message":"case or object not found"})
+    );
+    assert!(card.get("result").is_none());
     Ok(())
 }
 

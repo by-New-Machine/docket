@@ -5,8 +5,8 @@ use clap::{Args, ValueEnum};
 use serde::Serialize;
 use tv_adapters::{
     AdapterError, ClaudeAdapter, CodexAdapter, CompiledPolicyRules, DiscoveredSession,
-    GeminiCliAdapter, OpenCodeAdapter, PolicySessionTarget, SourceAdapter, T3Adapter, ZedAdapter,
-    discover_plugin_adapters,
+    GeminiCliAdapter, OpenCodeAdapter, PluginAdapter, PluginSandboxConfig, PolicySessionTarget,
+    SourceAdapter, T3Adapter, ZedAdapter, discover_plugin_adapters,
 };
 use tv_redact::{RedactionEngine, Redactor};
 use tv_spec::{ArchivePolicy, Classification};
@@ -107,7 +107,11 @@ impl SourcePaths {
         self.zed_db.clone().unwrap_or_else(paths::default_zed_db)
     }
 
-    pub(crate) fn adapters(&self, source: Option<Source>) -> Vec<Box<dyn SourceAdapter>> {
+    pub(crate) fn adapters(
+        &self,
+        source: Option<Source>,
+        plugin_sandbox: &PluginSandboxConfig,
+    ) -> Vec<Box<dyn SourceAdapter>> {
         let mut adapters: Vec<Box<dyn SourceAdapter>> = Vec::new();
         let wanted = |kind| source.is_none_or(|selected| selected == kind);
         if wanted(Source::T3) && (self.t3_db.is_some() || self.t3_db().is_file()) {
@@ -132,11 +136,65 @@ impl SourcePaths {
         if wanted(Source::Plugin) {
             for plugin in discover_plugin_adapters() {
                 if !reserved(plugin.source_name()) {
-                    adapters.push(Box::new(plugin));
+                    adapters.push(Box::new(plugin.with_sandbox(plugin_sandbox.clone())));
                 }
             }
         }
         adapters
+    }
+}
+
+/// Bind grants to one explicit plugin, never to the list of PATH candidates.
+#[derive(Debug, Args)]
+pub struct PluginArgs {
+    /// Select one adapter executable instead of scanning PATH.
+    #[arg(long = "plugin-bin", value_name = "PATH")]
+    pub binary: Option<PathBuf>,
+    /// Identify the selected plugin in this archive.
+    #[arg(long = "plugin-name", value_name = "NAME")]
+    pub name: Option<String>,
+    /// Grant this plugin a read-only copy of one input file. Repeat for more files.
+    #[arg(long = "plugin-input", value_name = "FILE")]
+    pub input_files: Vec<PathBuf>,
+}
+
+impl PluginArgs {
+    pub(super) fn selected(&self) -> bool {
+        self.binary.is_some() || self.name.is_some() || !self.input_files.is_empty()
+    }
+
+    pub(super) fn adapter(
+        &self,
+        paths: &VaultPaths,
+        extra: Vec<PathBuf>,
+    ) -> CommandResult<PluginAdapter> {
+        let (Some(bin), Some(name)) = (&self.binary, &self.name) else {
+            return Err(invalid_argument(
+                "explicit plugin selection requires --plugin-bin and --plugin-name",
+            ));
+        };
+        if reserved(name) {
+            return Err(invalid_argument(
+                "plugin name is reserved for a built-in adapter",
+            ));
+        }
+        let mut sandbox = paths.plugin_sandbox().with_deny_read_paths(extra);
+        if !self.input_files.is_empty() {
+            if bin
+                .parent()
+                .is_none_or(|parent| parent.as_os_str().is_empty())
+            {
+                return Err(invalid_argument(
+                    "--plugin-input requires an explicit --plugin-bin path",
+                ));
+            }
+            sandbox = sandbox
+                .with_deny_read_paths(paths.options.plugin_exclusions(paths)?)
+                .with_input_files(self.input_files.clone());
+        }
+        Ok(PluginAdapter::new(name, bin.clone())
+            .map_err(|_| invalid_argument("invalid adapter plugin name"))?
+            .with_sandbox(sandbox))
     }
 }
 
@@ -147,7 +205,28 @@ pub struct DiscoverArgs {
     #[arg(long, value_enum)]
     pub source: Option<Source>,
     #[command(flatten)]
+    pub plugin: PluginArgs,
+    #[command(flatten)]
     pub inputs: SourcePaths,
+}
+
+impl DiscoverArgs {
+    pub(super) fn adapters(
+        &self,
+        paths: &VaultPaths,
+        extra: Vec<PathBuf>,
+    ) -> CommandResult<Vec<Box<dyn SourceAdapter>>> {
+        if self.plugin.selected() {
+            if self.source.is_some_and(|s| s != Source::Plugin) {
+                return Err(invalid_argument(
+                    "explicit plugin selection conflicts with --source",
+                ));
+            }
+            return Ok(vec![Box::new(self.plugin.adapter(paths, extra)?)]);
+        }
+        let sandbox = paths.plugin_sandbox().with_deny_read_paths(extra);
+        Ok(self.inputs.adapters(self.source, &sandbox))
+    }
 }
 
 pub(crate) fn adapter_error(error: AdapterError) -> String {
@@ -235,7 +314,7 @@ pub(super) fn run(paths: &VaultPaths, args: &DiscoverArgs, as_json: bool) -> Com
     let policy = paths.load_validated_policy().map_err(invalid_argument)?;
     let mut cache = BTreeMap::new();
     let mut rows = Vec::new();
-    for adapter in args.inputs.adapters(args.source) {
+    for adapter in args.adapters(paths, Vec::new())? {
         for item in discover(adapter.as_ref())? {
             let cwd = item.cwd.clone().filter(|p| !p.as_os_str().is_empty());
             let native_repo = item.repo_id.clone().filter(|s| !s.is_empty());

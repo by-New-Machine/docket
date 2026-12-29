@@ -1,3 +1,7 @@
+mod sandbox;
+#[cfg(all(test, unix))]
+mod tests;
+
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -11,6 +15,9 @@ use bytes::Bytes;
 use serde::Deserialize;
 use tv_spec::{Actor, EventType, SafeFilename, is_allowed_local_disk_path};
 
+pub use sandbox::PluginSandboxConfig;
+use sandbox::Sandbox;
+
 use crate::codex::normalize_repo_id;
 use crate::hash::{safe_id_part, sha256_digest};
 use crate::{
@@ -20,7 +27,6 @@ use crate::{
 
 const PLUGIN_PREFIX: &str = "tracevault-adapter-";
 const MAX_PLUGIN_STDOUT_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_PLUGIN_STDERR_BYTES: u64 = 64 * 1024;
 const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPE_JOIN_GRACE: Duration = Duration::from_millis(200);
 
@@ -98,25 +104,36 @@ fn is_valid_plugin_native_id(native_id: &str) -> bool {
         })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PluginAdapter {
     name: String,
     binary: PathBuf,
     timeout: Duration,
+    sandbox: Sandbox,
+}
+
+impl std::fmt::Debug for PluginAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginAdapter")
+            .field("name", &self.name)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PluginAdapter {
     pub fn new(name: impl Into<String>, binary: PathBuf) -> Result<Self, AdapterError> {
         let name = name.into();
         if !is_valid_plugin_name(&name) {
-            return Err(AdapterError::PluginProtocol(format!(
-                "invalid plugin adapter name: {name}"
-            )));
+            return Err(AdapterError::PluginProtocol(
+                "invalid plugin adapter name".into(),
+            ));
         }
         Ok(Self {
             name,
             binary,
             timeout: DEFAULT_PLUGIN_TIMEOUT,
+            sandbox: Sandbox::default(),
         })
     }
 
@@ -126,23 +143,33 @@ impl PluginAdapter {
         self
     }
 
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: PluginSandboxConfig) -> Self {
+        self.sandbox = Sandbox::new(sandbox);
+        self
+    }
+
     fn run_plugin(&self, args: &[&str]) -> Result<Vec<u8>, AdapterError> {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or_else(|| AdapterError::PluginProtocol("invalid plugin timeout".to_owned()))?;
-        let mut command = Command::new(&self.binary);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
+        let command = self.sandbox.command(&self.binary, args)?;
+        self.run_command(command, deadline)
+    }
+
+    fn run_command(
+        &self,
+        mut command: Command,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, AdapterError> {
+        if Instant::now() >= deadline {
+            return Err(self.timeout_error());
         }
         let mut child = command
-            .args(args)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| AdapterError::PluginProtocol(format!("spawn plugin failed: {e}")))?;
+            .map_err(|_| AdapterError::PluginSandboxUnavailable)?;
 
         let mut handles = PipeHandles {
             stdout: None,
@@ -154,14 +181,9 @@ impl PluginAdapter {
         };
         // Bounded join avoids deadlocking if an escaped setsid grandchild kept an inherited pipe open.
         handles.join_bounded(PIPE_JOIN_GRACE);
-        let (status, stdout, stderr) = result?;
+        let (status, stdout) = result?;
         if !status.success() {
-            return Err(AdapterError::PluginProtocol(format!(
-                "plugin {} exited with {}: {}",
-                self.name,
-                status,
-                String::from_utf8_lossy(&stderr).trim()
-            )));
+            return Err(AdapterError::PluginProtocol("plugin process failed".into()));
         }
         Ok(stdout)
     }
@@ -178,7 +200,7 @@ impl PluginAdapter {
         guard: &mut PluginProcessGuard<'_>,
         deadline: Instant,
         handles: &mut PipeHandles,
-    ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), AdapterError> {
+    ) -> Result<(ExitStatus, Vec<u8>), AdapterError> {
         let (stdout, stdout_task) = read_pipe(
             guard.child.stdout.take(),
             "stdout",
@@ -189,7 +211,7 @@ impl PluginAdapter {
         let (stderr, stderr_task) = read_pipe(
             guard.child.stderr.take(),
             "stderr",
-            MAX_PLUGIN_STDERR_BYTES,
+            0, // Drain stderr, never preserve plugin-controlled diagnostics.
             true,
         )?;
         handles.stderr = Some(stderr_task);
@@ -209,7 +231,7 @@ impl PluginAdapter {
                 "plugin stdout exceeded 32 MiB cap".to_owned(),
             ));
         }
-        let err = receive(stderr)?;
+        receive(stderr)?;
         loop {
             let status = guard
                 .child
@@ -217,7 +239,7 @@ impl PluginAdapter {
                 .map_err(|e| AdapterError::PluginProtocol(format!("wait plugin failed: {e}")))?;
             if let Some(status) = status {
                 guard.disarm();
-                return Ok((status, out, err));
+                return Ok((status, out));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -268,42 +290,21 @@ fn read_pipe(
 fn terminate_plugin(child: &mut Child) {
     #[cfg(unix)]
     if child.id() > 1 {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    if child.id() > 4 {
-        let taskkill = env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .filter(|root| is_allowed_local_disk_path(root))
-            .map_or_else(
-                || PathBuf::from(r"C:\Windows\System32\taskkill.exe"),
-                |root| root.join("System32").join("taskkill.exe"),
-            );
-        if let Ok(mut killer) = Command::new(taskkill)
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match killer.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = killer.kill();
-                        let _ = killer.wait();
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                }
-            }
+        let group = format!("-{}", child.id());
+        let signal = |name: &str| {
+            Command::new("/bin/kill")
+                .env_clear()
+                .args([name, "--", &group])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        };
+        // Do not reap the leader during grace. Its PID still pins this group.
+        if signal("-TERM").is_ok_and(|status| status.success()) {
+            std::thread::sleep(Duration::from_millis(100));
         }
+        let _ = signal("-KILL");
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -383,8 +384,17 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        // A mode bit for a different principal must not authorize creating an
+        // executable private copy. Ask the OS to check this caller, including ACLs.
+        Command::new("/bin/test")
+            .arg("-x")
+            .arg(path)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
     }
     #[cfg(windows)]
     {
@@ -473,11 +483,11 @@ impl SourceAdapter for PluginAdapter {
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
         let out = self.run_plugin(&["discover"])?;
         let text = String::from_utf8(out)
-            .map_err(|e| AdapterError::PluginProtocol(format!("non-utf8 stdout: {e}")))?;
+            .map_err(|_| AdapterError::PluginProtocol("non-utf8 stdout".into()))?;
         let mut sessions = Vec::new();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let item: PluginDiscoverItem = serde_json::from_str(line)
-                .map_err(|e| AdapterError::PluginProtocol(format!("bad discover line: {e}")))?;
+                .map_err(|_| AdapterError::PluginProtocol("bad discover line".into()))?;
             if !is_valid_plugin_native_id(&item.native_id) {
                 return Err(AdapterError::PluginProtocol(
                     "invalid plugin native_id in discover output".to_owned(),
@@ -497,19 +507,18 @@ impl SourceAdapter for PluginAdapter {
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
         if !is_valid_plugin_native_id(native_id) {
-            return Err(AdapterError::PluginProtocol(format!(
-                "invalid plugin native_id: {native_id}"
-            )));
+            return Err(AdapterError::PluginProtocol(
+                "invalid plugin native_id".into(),
+            ));
         }
         let out = self.run_plugin(&["load", native_id])?;
         let raw_bytes = Bytes::from(out);
         let payload: PluginSessionPayload = serde_json::from_slice(&raw_bytes)
-            .map_err(|e| AdapterError::PluginProtocol(format!("bad load json: {e}")))?;
+            .map_err(|_| AdapterError::PluginProtocol("bad load json".into()))?;
         if payload.native_id != native_id {
-            return Err(AdapterError::PluginProtocol(format!(
-                "plugin returned mismatched native_id: expected {native_id}, got {}",
-                payload.native_id
-            )));
+            return Err(AdapterError::PluginProtocol(
+                "plugin returned mismatched native_id".into(),
+            ));
         }
 
         let events: Vec<RawAdapterEvent> = payload

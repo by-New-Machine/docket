@@ -161,6 +161,19 @@ impl Config {
 }
 
 impl VaultOptions {
+    /// Protect both persistent and command-line credentials, including external files.
+    pub(crate) fn plugin_exclusions(&self, paths: &VaultPaths) -> CommandResult<Vec<PathBuf>> {
+        let mut files: Vec<_> = self.vault_token_file.iter().cloned().collect();
+        if let Config::Http {
+            token_file: Some(path),
+            ..
+        } = Config::load(paths)?
+        {
+            files.push(paths.root.join(path));
+        }
+        Ok(files)
+    }
+
     fn resolve(&self, paths: &VaultPaths) -> CommandResult<Config> {
         let mut config = if let Some(url) = &self.url {
             // Credentials for a configured origin must never follow a URL override.

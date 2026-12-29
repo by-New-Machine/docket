@@ -45,7 +45,7 @@ Goal: harden untrusted execution, add cloud-free privacy auditing, and lock down
 
 ### 2.1 OS-sandboxed `PluginAdapter` & isolated patch verification (`tv-adapters`, `tv-improve`)
 
-- **Pure-Rust plugin sandbox (`openai/codex` architecture):** Run `tracevault-adapter-*` processes inside OS-level sandboxing — Seatbelt on macOS, `bubblewrap` + `seccomp` + Landlock on Linux, and the Windows sandbox — enforcing network-denied-by-default, strict fail-closed refusal (no unsafe fallback when sandboxing is unavailable), path-substitution protection, and physical read denial for `raw.agekey` and the vault directory.
+- **Windows plugin isolation.** The [plugin launcher](plugin-protocol.md#execution-requirements) uses Seatbelt on macOS and bubblewrap, seccomp and Landlock on Linux. Windows execution stays disabled until a vetted implementation can restrict reads to the runtime and selected inputs, deny network and writes, control process lifetime from creation and pass native tests.
 - **Isolated `Fix Ladder` verification on macOS (`apple/container`):** Add an optional external patch-verification runner built on `apple/container` (`Containerization`) — one isolated Linux VM per run with a network allowlist and no Docker dependency.
 
 ### 2.2 Cloud-free NDA audit & native Claude provider (`tv-improve`, `tv-redact`)
@@ -65,7 +65,7 @@ Goal: harden untrusted execution, add cloud-free privacy auditing, and lock down
 
 Items kept intentionally out of the critical path until real usage demands them:
 
-- **Distributed fault-injection simulation (`turmoil` / `anomalyco/tear`):** Deterministically simulate network partitions, mid-upload crashes between `put_object` and `put_ref`, concurrent `collect` + `vault_only` ratchets, and secondary replication recovery across `tv-vault` and `tracevaultd`.
+- **Recovery testing.** The [vault simulations](../crates/tv-vault/tests/fault_simulation.rs) cover interrupted uploads, publication and secondary repair. [Daemon network tests](../crates/tv-daemon/tests/cases/network.rs) use `turmoil` to lose responses after commit and reconnect. [MCP tests](../crates/tv-daemon/tests/cases/mcp.rs) check live access revocation in a warm session. Process-level crash tests against independently running nodes remain future work.
 - **Gateway secret boundary & MCP evolution (`tracevaultd`, `tv-gateway`):** Follow the `OpenShell` (formerly NVIDIA, now CNCF Sandbox) principle of injecting credentials strictly at the gateway boundary so agent processes can never physically observe real secrets; track **Skills over MCP** and **MCP Tasks** in `rmcp`.
 - **Agent Client Protocol (ACP) interoperability:** Standardize session capture with ACP-speaking clients to reduce per-client storage adapters over time.
 - **Optional native / WASM visual explorer:** Keep CLI and `ratatui` TUI primary; explore [`zed-industries/gpui`](https://github.com/zed-industries/gpui) (Apache-2.0) or [`anomalyco/rune`](https://github.com/anomalyco/rune) (MIT) for graphical inspection of long trajectory trees and evaluation graphs.

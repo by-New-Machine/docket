@@ -36,7 +36,7 @@ pub use git_origin::{
 pub use linker::{LinkedCase, find_heuristic_codex_match, link_sessions, make_case_id};
 pub use opencode::OpenCodeAdapter;
 pub use packager::{StageOptions, StagedCase, stage_case, validate_exclude_patterns};
-pub use plugin::{PluginAdapter, discover_plugin_adapters};
+pub use plugin::{PluginAdapter, PluginSandboxConfig, discover_plugin_adapters};
 pub use policy_rules::{CompiledPolicyRules, PolicySessionTarget};
 pub use sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
 pub use t3::T3Adapter;
@@ -66,6 +66,16 @@ pub enum AdapterError {
 
     #[error("source record exceeds size limit: {0}")]
     OversizedRecord(String),
+
+    #[error(
+        "plugin sandbox unavailable: required operating system isolation could not be established"
+    )]
+    PluginSandboxUnavailable,
+
+    #[error(
+        "plugin executable or input refused: check the local file, permissions, size and protected paths"
+    )]
+    PluginInputRejected,
 
     #[error("external adapter protocol error: {0}")]
     PluginProtocol(String),

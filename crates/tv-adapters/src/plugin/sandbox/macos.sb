@@ -1,0 +1,32 @@
+(version 1)
+(deny default)
+
+; No network, child creation or writes to the filesystem. Only the staged
+; adapter and platform runtime may execute. User input is data only.
+(define runtime
+  (require-any
+    (subpath "/bin")
+    (subpath "/usr/bin")
+    (subpath "/usr/lib")
+    (subpath "/System/Library")
+    (literal "/Library/Developer/CommandLineTools/usr/bin/python3")
+    (subpath "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework")))
+(allow process-exec file-map-executable runtime (literal (param "ADAPTER")))
+(allow file-read* runtime (subpath (param "STAGE")))
+; libignition opens the filesystem root for openat during process startup.
+; A literal permits listing its names without granting access to the children.
+(allow file-read-data (literal "/"))
+(allow file-read* (literal "/dev/null")
+  (literal "/dev/urandom") (literal "/dev/random"))
+(allow file-write-data (literal "/dev/null"))
+(allow sysctl-read
+  (sysctl-name "hw.pagesize_compat") (sysctl-name "hw.pagesize")
+  (sysctl-name "hw.ncpu") (sysctl-name "kern.osrelease"))
+(allow file-read-metadata
+  (literal "/")
+  (literal "/Library") (literal "/Library/Developer")
+  (literal "/Library/Developer/CommandLineTools")
+  (literal "/Library/Developer/CommandLineTools/usr")
+  (literal "/Library/Developer/CommandLineTools/usr/bin")
+  (literal "/Library/Developer/CommandLineTools/Library")
+  (literal "/Library/Developer/CommandLineTools/Library/Frameworks"))

@@ -1,5 +1,22 @@
-use super::merge_repo_policies;
+use super::{LoadCaseError, SourcePaths, T3Adapter, load_linked_case, merge_repo_policies};
 use tv_spec::{ArchivePolicy, DataRights, Sensitivity};
+
+fn linked_fixture() -> Result<tv_adapters::LinkedCase, String> {
+    let inputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/t3-codex-basic/inputs");
+    let source = T3Adapter::new(inputs.join("t3/statev2.sqlite"));
+    load_linked_case(
+        &source,
+        "t3:fixture-0001",
+        &SourcePaths {
+            codex_dir: Some(inputs.join("codex")),
+            ..SourcePaths::default()
+        },
+        false,
+        false,
+    )
+    .map_err(LoadCaseError::into_message)
+}
 
 #[test]
 fn omissions_are_neutral_and_explicit_vetoes_win_in_either_order()
@@ -36,28 +53,13 @@ fn omissions_are_neutral_and_explicit_vetoes_win_in_either_order()
 #[tokio::test]
 async fn index_write_failure_leaves_the_same_revision_available_for_retry()
 -> Result<(), Box<dyn std::error::Error>> {
-    use super::{
-        CollectError, LoadCaseError, SourcePaths, T3Adapter, collect_linked, load_linked_case,
-    };
+    use super::{CollectError, collect_linked};
     use crate::paths::{VaultPaths, ensure_vault_initialized};
     use tv_index::SqliteIndex;
     let temp = tempfile::TempDir::new()?;
     let paths = VaultPaths::resolve(Some(temp.path()), None);
     ensure_vault_initialized(&paths).await?;
-    let inputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/t3-codex-basic/inputs");
-    let source = T3Adapter::new(inputs.join("t3/statev2.sqlite"));
-    let linked = load_linked_case(
-        &source,
-        "t3:fixture-0001",
-        &SourcePaths {
-            codex_dir: Some(inputs.join("codex")),
-            ..SourcePaths::default()
-        },
-        false,
-        false,
-    )
-    .map_err(LoadCaseError::into_message)?;
+    let linked = linked_fixture()?;
     let dir = paths
         .staging_dir
         .join("cases")
@@ -84,6 +86,142 @@ async fn index_write_failure_leaves_the_same_revision_available_for_retry()
     assert_eq!(staged.manifest.revision().get(), 1);
     super::staging::rollback(&paths, &writable, &staged).map_err(|(_, msg)| msg)?;
     assert!(dir.join("manifest.json").is_file());
+    Ok(())
+}
+
+// Read the tables directly because the public search APIs also filter at read time.
+fn indexed_rows(index: &std::path::Path, id: &str) -> rusqlite::Result<(u32, u32)> {
+    let db =
+        rusqlite::Connection::open_with_flags(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.query_row(
+        "SELECT (SELECT COUNT(*) FROM cases_fts WHERE case_id = ?1),
+                (SELECT COUNT(*) FROM events_fts WHERE case_id = ?1)",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+fn atif_export_args(
+    id: &str,
+    output: std::path::PathBuf,
+) -> crate::commands::export_cmd::ExportArgs {
+    use crate::commands::{
+        CliDataRights,
+        export_cmd::{CliExportFormat, ExportArgs},
+    };
+
+    ExportArgs {
+        format: CliExportFormat::Atif,
+        output,
+        allow_rights: vec![CliDataRights::OwnOpen],
+        case_id: vec![id.to_owned()],
+        repo: None,
+        outcome: None,
+        limit: None,
+        allow_export: true,
+    }
+}
+
+#[tokio::test]
+async fn ratchet_between_collection_staging_and_publication_preserves_vault_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::{record_staged, stage_case};
+    use crate::commands::{export_cmd, revision::cmd_upload_and_verify};
+    use crate::paths::{VaultPaths, ensure_vault_initialized};
+    use tv_adapters::StageOptions;
+    use tv_export::ExportError;
+    use tv_index::{EventSearchQuery, IndexReader, IndexWriter, SearchQuery, SqliteIndex};
+    use tv_spec::{Classification, RevisionNumber};
+
+    let temp = tempfile::TempDir::new()?;
+    let paths = VaultPaths::resolve(Some(temp.path()), Some(&temp.path().join("vault")));
+    ensure_vault_initialized(&paths).await?;
+    let linked = linked_fixture()?;
+    let id = &linked.case_id;
+    let collector = SqliteIndex::open(&paths.index_db)?;
+    let policy_writer = SqliteIndex::open(&paths.index_db)?;
+    let redactor = crate::commands::redactor(None, None).map_err(|(_, message)| message)?;
+    let open = Classification::new(DataRights::OwnOpen, Sensitivity::Normal);
+    let restricted = Classification::new(DataRights::OwnOpen, Sensitivity::Secret);
+    let first = StageOptions {
+        cli_data_rights: Some(DataRights::OwnOpen),
+        ..StageOptions::new(&paths.staging_dir, RevisionNumber::new(1)?)
+    };
+    let staged = stage_case(&linked, &redactor, None, &first)?;
+    assert_eq!(
+        record_staged(&collector, &linked, &staged).map_err(|e| e.1)?,
+        open
+    );
+
+    let case_query = SearchQuery {
+        query: "provenance".into(),
+        ..SearchQuery::default()
+    };
+    let event_query = EventSearchQuery {
+        query: case_query.query.clone(),
+        case_id: Some(id.clone()),
+        ..EventSearchQuery::default()
+    };
+    let hits = collector.search_fts(&case_query)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&hits[0].case_id, id);
+    let events = collector.search_events(&event_query)?;
+    assert!(events.iter().any(|event| &event.case_id == id));
+    assert!(matches!(
+        indexed_rows(&paths.index_db, id.as_str())?,
+        (1, 1..)
+    ));
+
+    let export_args = |name| atif_export_args(id.as_str(), temp.path().join(name));
+    cmd_upload_and_verify(&paths, id.as_str(), Some(1), false, false)
+        .await
+        .map_err(|e| e.1)?;
+    let baseline = export_args("open.json");
+    let baseline_path = baseline.output.clone();
+    export_cmd::run(&paths, baseline, false)
+        .await
+        .map_err(|e| e.1)?;
+    assert!(baseline_path.is_file());
+
+    let before = collector.get_case(id)?.ok_or("missing open case")?;
+    let next = StageOptions {
+        existing_classification: Some(before.classification),
+        existing_allow_export: Some(before.allow_export),
+        ..StageOptions::new(&paths.staging_dir, RevisionNumber::new(2)?)
+    };
+    let pending = stage_case(&linked, &redactor, None, &next)?;
+    assert_eq!(pending.manifest.classification(), open);
+    assert!(pending.manifest.allow_export());
+
+    // Commit the policy change while the collector still holds the permissive stage.
+    assert_eq!(
+        policy_writer.ratchet_classification(id, restricted)?,
+        restricted
+    );
+    let effective = record_staged(&collector, &linked, &pending).map_err(|e| e.1)?;
+    assert_eq!(effective, restricted);
+    drop((collector, policy_writer));
+
+    let reopened = SqliteIndex::open_readonly(&paths.index_db)?;
+    let case = reopened.get_case(id)?.ok_or("missing restricted case")?;
+    assert_eq!(case.latest_revision, pending.manifest.revision());
+    assert_eq!(case.classification, restricted);
+    assert!(!case.allow_export);
+    assert_eq!(reopened.search_fts(&case_query)?.len(), 0);
+    assert_eq!(reopened.search_events(&event_query)?.len(), 0);
+    assert_eq!(
+        indexed_rows(&paths.index_db, id.as_str())?,
+        (0, 0),
+        "vault-only publication restored FTS entries"
+    );
+
+    let denied = export_args("denied.json");
+    let denied_path = denied.output.clone();
+    assert_eq!(
+        export_cmd::run(&paths, denied, false).await,
+        Err((2, ExportError::RightsViolation.to_string()))
+    );
+    assert!(!denied_path.try_exists()?);
     Ok(())
 }
 

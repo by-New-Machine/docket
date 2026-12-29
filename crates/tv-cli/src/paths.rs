@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::backend::VaultOptions;
 pub use initialization::ensure_vault_initialized;
 pub(crate) use initialization::{ensure_private_dir, initialize};
-use tv_adapters::CompiledPolicyRules;
+use tv_adapters::{CompiledPolicyRules, PluginSandboxConfig};
 use tv_index::directory::{MissingDirectory, checked_directory};
 use tv_spec::{ArchivePolicy, is_allowed_local_disk_path, strip_verbatim_disk};
 
@@ -188,6 +188,20 @@ impl VaultPaths {
             return Err("vault home must be a dedicated directory".into());
         }
         Ok(root)
+    }
+
+    #[must_use]
+    pub(crate) fn plugin_sandbox(&self) -> PluginSandboxConfig {
+        PluginSandboxConfig::default().with_deny_read_paths([
+            self.root.clone(),
+            self.vault_dir.clone(),
+            self.keys_dir.clone(),
+            self.raw_key.clone(),
+            self.sanitized_key.clone(),
+            self.staging_dir.clone(),
+            self.cache_dir.clone(),
+            self.index_db.clone(),
+        ])
     }
 
     /// Read and validate an optional user policy, without echoing its contents.

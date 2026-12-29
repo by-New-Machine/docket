@@ -47,6 +47,7 @@ tv-vault.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+turmoil = "=0.7.2"
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/tracevaultd-v{ version }-{ target }{ archive-suffix }"

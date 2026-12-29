@@ -121,7 +121,8 @@ fn check_private_file_stat(name: &'static str, path: &Path, ok_suffix: &str) -> 
 fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
     let mut sources = Vec::new();
     let mut ok = true;
-    for adapter in inputs.adapters(None) {
+    let plugin_sandbox = tv_adapters::PluginSandboxConfig::default();
+    for adapter in inputs.adapters(None, &plugin_sandbox) {
         let name = adapter.source_name();
         let explicit = match name {
             "t3" => inputs.t3_db.is_some(),
