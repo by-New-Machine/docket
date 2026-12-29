@@ -1,4 +1,5 @@
 mod cards;
+mod catalog;
 mod checkpoint;
 mod cluster;
 mod driver;
@@ -17,6 +18,11 @@ use thiserror::Error;
 use tv_index::SearchableCardSource;
 use tv_spec::{CaseId, DataRights};
 
+pub use catalog::{
+    CanonicalModelRef, CardCostEstimate, CatalogRefreshOutcome, CatalogRefreshState,
+    CostEfficiencyReport, ModelCatalog, ModelCatalogFile, ModelCostSummary, ModelEntry,
+    ModelPricing, TokenUsage, format_usd_micros, summarize_cost_efficiency,
+};
 pub use cluster::cluster_failures;
 pub use driver::{
     DriverError, DriverIdentity, LlmDriver, LlmRequest, LlmResponse, LlmRole, SimulatedLlmDriver,

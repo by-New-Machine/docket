@@ -363,3 +363,44 @@ fn improve_cli_fails_closed_on_corrupt_card_json_under_repo_policy() -> TestResu
     assert!(err.contains("cannot list searchable cards"), "{err}");
     Ok(())
 }
+
+#[test]
+fn search_events_cli_finds_event_bodies_and_excludes_restricted_cases() -> TestResult {
+    let cli = CliFixture::new()?;
+    let open_id = collect_failure(&cli, "evt-open", "own-open", "normal")?;
+    let nda_id = collect_failure(&cli, "evt-nda", "client-nda", "secret")?;
+
+    let hits = cli.json(&["search", "--events", "TLS"])?;
+    let rows = hits.as_array().ok_or("expected JSON array")?;
+    assert_ne!(rows.len(), 0);
+    assert!(rows.iter().all(|row| row["case_id"] == open_id));
+    assert!(rows.iter().all(|row| row["case_id"] != nda_id));
+    assert!(rows.iter().any(|row| row["seq"].as_u64().is_some()));
+
+    let nda_hits = cli.json(&["search", "--events", "--case", &nda_id])?;
+    assert_eq!(nda_hits, serde_json::json!([]));
+
+    let text = cli.run(&["search", "--events", "TLS"], 0)?;
+    assert!(text.contains(&open_id));
+    assert!(!text.contains(&nda_id));
+
+    cli.run(&["search", "--tool", "shell"], 2)?;
+    cli.run(&["search", "--events", "--outcome", "failed"], 2)?;
+    Ok(())
+}
+
+#[test]
+fn improve_costs_cli_summarizes_searchable_cases_and_blocks_client_nda() -> TestResult {
+    let cli = CliFixture::new()?;
+    let _open_id = collect_failure(&cli, "cost-open", "own-open", "normal")?;
+    let _nda_id = collect_failure(&cli, "cost-nda", "client-nda", "secret")?;
+
+    let report = cli.json(&["improve", "costs"])?;
+    assert_eq!(report["total_cases"], 1);
+    let text = cli.run(&["improve", "costs"], 0)?;
+    assert!(text.contains("1 cases"));
+    assert!(text.contains("loop burn"));
+
+    cli.run(&["improve", "--allow-rights", "client-nda", "costs"], 2)?;
+    Ok(())
+}

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand};
 use tv_adapters::CompiledPolicyRules;
 use tv_improve::{
-    CardProposalEngine, HoldoutConfig, ImproveError, ImproveFilter, ProposalEngine,
-    write_proposal_atomic,
+    CardProposalEngine, HoldoutConfig, ImproveError, ImproveFilter, ModelCatalog, ProposalEngine,
+    format_usd_micros, summarize_cost_efficiency, write_proposal_atomic,
 };
 use tv_index::{
     IndexError, ReadOnlySqliteIndex, SearchableCardRecord, SearchableCardSource, SqliteIndex,
@@ -97,6 +97,8 @@ pub enum ImproveCommand {
         #[arg(long, default_value_t = HoldoutConfig::default().holdout_ratio_pct)]
         holdout_ratio: u8,
     },
+    /// Summarize offline model cost attribution and loop-burn efficiency.
+    Costs,
 }
 
 fn improve_error(error: ImproveError) -> (u8, String) {
@@ -139,6 +141,44 @@ fn propose(
         .join("\n"))
 }
 
+fn costs(
+    source: &(dyn SearchableCardSource + Sync),
+    filter: &ImproveFilter,
+    as_json: bool,
+) -> CommandResult {
+    let catalog = ModelCatalog::embedded().map_err(improve_error)?;
+    let report = summarize_cost_efficiency(source, filter, &catalog).map_err(improve_error)?;
+    if as_json {
+        return json_output(&report);
+    }
+    let mut lines = vec![format!(
+        "{} cases ({} priced, {} unpriced) · {} tokens · est. {} · loop burn {:.2}%",
+        report.total_cases,
+        report.priced_cases,
+        report.unpriced_cases,
+        report.total_tokens,
+        format_usd_micros(report.total_estimated_cost_micros),
+        f64::from(report.loop_burn_bps) / 100.0
+    )];
+    if let Some(per_success) = report.cost_per_success_micros {
+        lines.push(format!(
+            "cost per success: {}",
+            format_usd_micros(per_success)
+        ));
+    }
+    for row in &report.by_model {
+        lines.push(format!(
+            "  {}  {} cases ({} priced)  {} tokens  {}",
+            crate::terminal_field(&row.canonical_model_id),
+            row.total_cases,
+            row.priced_cases,
+            row.total_tokens,
+            format_usd_micros(row.estimated_cost_micros)
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
 pub(super) fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -> CommandResult {
     let mut config = HoldoutConfig {
         min_cases_per_cluster: args.min_cases,
@@ -176,9 +216,10 @@ pub(super) fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -> Comm
     } else {
         &index
     };
-    let engine = CardProposalEngine::new(source).with_filter(filter);
     match &args.command {
+        ImproveCommand::Costs => costs(source, &filter, as_json),
         ImproveCommand::Cluster => {
+            let engine = CardProposalEngine::new(source).with_filter(filter);
             let clusters = engine
                 .cluster_failures(args.min_cases)
                 .map_err(improve_error)?;
@@ -195,9 +236,11 @@ pub(super) fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -> Comm
                 .join("\n"))
         }
         ImproveCommand::Propose { output_dir } => {
+            let engine = CardProposalEngine::new(source).with_filter(filter);
             propose(&engine, args.min_cases, output_dir.as_deref(), as_json)
         }
         ImproveCommand::Eval { .. } => {
+            let engine = CardProposalEngine::new(source).with_filter(filter);
             let report = engine.evaluate_holdout(&config).map_err(improve_error)?;
             if as_json {
                 return json_output(&report);
