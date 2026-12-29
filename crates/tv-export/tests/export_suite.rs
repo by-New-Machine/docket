@@ -14,6 +14,7 @@ use tv_index::{IndexReader, SqliteIndex};
 use tv_spec::{CaseId, DataRights, KeyDomain, SafeRelPath};
 use tv_vault::{OpenDalVault, VaultBackend, seal_sanitized_object};
 
+mod atif_v2;
 mod support;
 use support::{
     EscalatingKeys, Fixture, NDA, OPEN, PRIVATE, Result, SECRET, Seed, SplitIndex, Veto,
@@ -720,7 +721,9 @@ fn check_json(path: &Path, format: ExportFormat) -> Result {
             assert_eq!(row["patch_hints"], json!(["use case-open"]));
             assert_eq!(row["error_tags"], json!(["timeout"]));
         }
-        ExportFormat::Parquet => return Err("unexpected Parquet".into()),
+        ExportFormat::Parquet | ExportFormat::AtifV2Jsonl | ExportFormat::AtifV2TarZst => {
+            return Err(format!("unexpected format {format:?}").into());
+        }
     }
     Ok(())
 }

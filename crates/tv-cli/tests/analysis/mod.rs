@@ -9,6 +9,8 @@ fn export_cli_writes_all_formats_with_explicit_rights_and_filters() -> TestResul
     for (format, reported, field) in [
         ("parquet", "parquet", ""),
         ("atif", "atif_json", "steps"),
+        ("atif-v2-jsonl", "atif_v2_jsonl", "steps"),
+        ("atif-v2-tar-zst", "atif_v2_tar_zst", ""),
         ("sft", "sft_jsonl", "messages"),
         ("dpo", "dpo_jsonl", "chosen"),
         ("rlvr", "rlvr_jsonl", "reward"),
@@ -44,6 +46,25 @@ fn export_cli_writes_all_formats_with_explicit_rights_and_filters() -> TestResul
         let bytes = fs::read(cli.path(format))?;
         if format == "parquet" {
             assert!(bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"));
+            continue;
+        }
+        if format == "atif-v2-tar-zst" {
+            // Standard zstd frame magic (0xFD2FB528 LE) wrapping POSIX ustar tar archive.
+            assert!(bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+            continue;
+        }
+        if format == "atif-v2-jsonl" {
+            let text = std::str::from_utf8(&bytes)?;
+            let lines: Vec<Value> = text
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0]["type"], "meta");
+            assert_eq!(lines[0]["meta"]["schema_version"], "ATIF-v2.0");
+            assert_eq!(lines[1]["type"], "trajectory");
+            assert_eq!(lines[1]["trajectory"]["session_id"], CASE);
+            assert!(!lines[1]["trajectory"][field].is_null());
             continue;
         }
         let doc: Value = serde_json::from_slice(&bytes)?;

@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tv_spec::{Actor, CaseCard, EventSpan, EventType, HexDigest64};
 
+use crate::atif_v2::{AtifV2JsonlWriter, AtifV2TarZstWriter};
 use crate::exporter::Trajectory;
 use crate::parquet_writer::ParquetWriter;
 use crate::{ATIF_SCHEMA_VERSION, ExportError, ExportFormat};
@@ -20,6 +21,8 @@ pub(super) enum JsonFormat {
 
 pub(super) enum Writer<'a> {
     Parquet(Box<ParquetWriter<'a>>),
+    AtifV2Jsonl(AtifV2JsonlWriter<'a>),
+    AtifV2TarZst(Box<AtifV2TarZstWriter<'a>>),
     Json {
         output: BufWriter<&'a mut File>,
         format: JsonFormat,
@@ -31,6 +34,12 @@ impl<'a> Writer<'a> {
     pub fn new(format: ExportFormat, file: &'a mut File) -> Result<Self, ExportError> {
         let format = match format {
             ExportFormat::Parquet => return Ok(Self::Parquet(Box::new(ParquetWriter::new(file)?))),
+            ExportFormat::AtifV2Jsonl => {
+                return Ok(Self::AtifV2Jsonl(AtifV2JsonlWriter::new(file)?));
+            }
+            ExportFormat::AtifV2TarZst => {
+                return Ok(Self::AtifV2TarZst(Box::new(AtifV2TarZstWriter::new(file)?)));
+            }
             ExportFormat::AtifJson => JsonFormat::AtifJson,
             ExportFormat::SftJsonl => JsonFormat::SftJsonl,
             ExportFormat::DpoJsonl => JsonFormat::DpoJsonl,
@@ -66,6 +75,8 @@ impl<'a> Writer<'a> {
     pub fn write(&mut self, data: &Trajectory, reader: impl BufRead) -> Result<usize, ExportError> {
         match self {
             Self::Parquet(writer) => writer.write(data, reader),
+            Self::AtifV2Jsonl(writer) => writer.write(data, reader),
+            Self::AtifV2TarZst(writer) => writer.write(data, reader),
             Self::Json {
                 output,
                 format,
@@ -85,6 +96,8 @@ impl<'a> Writer<'a> {
     pub fn finish(self) -> Result<(), ExportError> {
         match self {
             Self::Parquet(writer) => writer.finish()?,
+            Self::AtifV2Jsonl(writer) => writer.finish()?,
+            Self::AtifV2TarZst(writer) => writer.finish()?,
             Self::Json {
                 mut output, format, ..
             } => {

@@ -13,6 +13,8 @@ use crate::paths::VaultPaths;
 pub enum CliExportFormat {
     Parquet,
     Atif,
+    AtifV2Jsonl,
+    AtifV2TarZst,
     Sft,
     Dpo,
     Rlvr,
@@ -24,6 +26,8 @@ impl From<CliExportFormat> for ExportFormat {
         match format {
             CliExportFormat::Parquet => Self::Parquet,
             CliExportFormat::Atif => Self::AtifJson,
+            CliExportFormat::AtifV2Jsonl => Self::AtifV2Jsonl,
+            CliExportFormat::AtifV2TarZst => Self::AtifV2TarZst,
             CliExportFormat::Sft => Self::SftJsonl,
             CliExportFormat::Dpo => Self::DpoJsonl,
             CliExportFormat::Rlvr => Self::RlvrJsonl,
