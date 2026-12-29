@@ -19,7 +19,7 @@ fn check_target(path: &Path) -> io::Result<()> {
     }
 }
 
-fn write_atomic(dir: &Path, path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(dir: &Path, path: &Path, data: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let timestamp = chrono::Utc::now().timestamp_micros();

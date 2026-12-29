@@ -1,8 +1,14 @@
 mod cards;
+mod checkpoint;
 mod cluster;
+mod driver;
 mod eval;
+mod eval_loop;
 mod output;
 mod proposal;
+mod protected;
+mod skill_reach;
+mod trajectory;
 
 use std::fmt;
 
@@ -12,9 +18,22 @@ use tv_index::SearchableCardSource;
 use tv_spec::{CaseId, DataRights};
 
 pub use cluster::cluster_failures;
+pub use driver::{
+    DriverError, DriverIdentity, LlmDriver, LlmRequest, LlmResponse, LlmRole, SimulatedLlmDriver,
+};
 pub use eval::{HoldoutConfig, HoldoutReport, evaluate_holdout, evaluate_holdout_filtered};
+pub use eval_loop::{
+    EvalLoop, EvalLoopConfig, EvalLoopReport, LoopStage, ScenarioInput, ScenarioOutcome,
+    ScenarioRecord,
+};
 pub use output::write_proposal_atomic;
 pub use proposal::draft_proposal;
+pub use protected::{ProtectedBaseline, ProtectedPaths, TamperError};
+pub use skill_reach::{LabeledTrajectory, SkillReachReport, TriggerSpec, measure_skill_reach};
+pub use trajectory::{
+    ActualToolCall, ExpectedToolCall, MatchMode, TrajectoryScore, evaluate_trajectory,
+    extract_tool_calls,
+};
 
 #[derive(Debug, Error)]
 pub enum ImproveError {
