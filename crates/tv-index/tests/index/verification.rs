@@ -1,12 +1,18 @@
 use std::collections::BTreeMap;
+use std::fs;
+use std::num::NonZeroU64;
 
 use rusqlite::Connection;
 use tempfile::TempDir;
-use tv_index::{IndexError, IndexReader, IndexWriter, MigrationState, SqliteIndex};
+use tv_index::{
+    EventSearchQuery, IndexError, IndexReader, IndexWriter, IndexedEventInput,
+    MAX_INDEXED_EVENT_BYTES_PER_CASE, MAX_INDEXED_EVENT_CHARS, MAX_INDEXED_EVENTS_PER_CASE,
+    MigrationState, SqliteIndex,
+};
 use tv_spec::{
-    ArtifactState, Blake3Digest, CaseId, CaseManifest, CaseManifestInit, DataRights,
-    LinkConfidence, ManifestArtifactEntry, RestoreProof, RevisionNumber, SafeRelPath,
-    SecondaryReplicationProof, Sensitivity, SnapshotId, TransitionGuards,
+    Actor, ArtifactState, Blake3Digest, CaseId, CaseManifest, CaseManifestInit, Classification,
+    DataRights, EventType, LinkConfidence, ManifestArtifactEntry, RestoreProof, RevisionNumber,
+    SafeRelPath, SecondaryReplicationProof, Sensitivity, SnapshotId, TransitionGuards,
 };
 
 use super::{TestResult, sample_write};
@@ -212,7 +218,7 @@ fn migration_state_detects_all_schema_phases_and_rejects_corrupt_readonly() -> T
 
     let _index = SqliteIndex::open(&path)?;
     let raw = Connection::open(&path)?;
-    assert_eq!(MigrationState::detect(&raw)?, MigrationState::CurrentV2);
+    assert_eq!(MigrationState::detect(&raw)?, MigrationState::CurrentV3);
     raw.pragma_update(None, "user_version", 0)?;
     assert_eq!(
         MigrationState::detect(&raw)?,
@@ -220,20 +226,243 @@ fn migration_state_detects_all_schema_phases_and_rejects_corrupt_readonly() -> T
     );
     raw.pragma_update(None, "user_version", 1)?;
     assert_eq!(MigrationState::detect(&raw)?, MigrationState::LegacyV1);
+    raw.pragma_update(None, "user_version", 2)?;
+    assert_eq!(MigrationState::detect(&raw)?, MigrationState::LegacyV2);
     raw.pragma_update(None, "user_version", 99)?;
     assert_eq!(
         MigrationState::detect(&raw)?,
         MigrationState::Unsupported(99)
     );
-    raw.pragma_update(None, "user_version", 2)?;
+    raw.pragma_update(None, "user_version", 3)?;
     drop(raw);
 
     let corrupt_path = dir.path().join("corrupt.sqlite");
     let corrupt_db = Connection::open(&corrupt_path)?;
-    corrupt_db.pragma_update(None, "user_version", 2)?;
+    corrupt_db.pragma_update(None, "user_version", 3)?;
     corrupt_db.execute_batch("CREATE TABLE cases(case_id TEXT PRIMARY KEY);")?;
     drop(corrupt_db);
     assert!(SqliteIndex::open_readonly(&corrupt_path).is_err());
+    Ok(())
+}
+
+fn event_input(
+    seq: u64,
+    actor: Actor,
+    event_type: EventType,
+    tool_name: Option<&str>,
+    content: impl Into<String>,
+) -> IndexedEventInput {
+    IndexedEventInput {
+        seq: NonZeroU64::new(seq).unwrap_or(NonZeroU64::MIN),
+        actor,
+        event_type,
+        tool_name: tool_name.map(str::to_owned),
+        content: content.into(),
+    }
+}
+
+#[test]
+fn event_fts_filters_excludes_nda_and_securely_purges_on_ratchet() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    let index = SqliteIndex::open(&path)?;
+
+    let ok_id = CaseId::parse("case-events-open")?;
+    let nda_id = CaseId::parse("case-events-nda")?;
+    let ok_write = sample_write(
+        ok_id.as_str(),
+        1,
+        DataRights::OwnOpen,
+        Sensitivity::Normal,
+        "events open",
+        &[],
+    )?;
+    let nda_write = sample_write(
+        nda_id.as_str(),
+        1,
+        DataRights::ClientNda,
+        Sensitivity::Secret,
+        "events nda",
+        &[],
+    )?;
+
+    let canary = "EventCanaryTokenXYZ987";
+    let nda_canary = "NdaEventSecretToken555";
+    let events = vec![
+        event_input(1, Actor::User, EventType::Message, None, "first prompt"),
+        event_input(
+            2,
+            Actor::Tool,
+            EventType::ToolResult,
+            Some("cargo_test"),
+            format!("deep failure {canary} in module alpha"),
+        ),
+    ];
+    let nda_events = vec![event_input(
+        1,
+        Actor::Assistant,
+        EventType::Message,
+        None,
+        format!("classified {nda_canary}"),
+    )];
+
+    index.record_distilled_revision_with_events(&ok_write, &events)?;
+    index.record_distilled_revision_with_events(&nda_write, &nda_events)?;
+
+    let hits = index.search_events(&EventSearchQuery {
+        query: canary.into(),
+        tool_name: Some("cargo_test".into()),
+        actor: Some(Actor::Tool),
+        event_type: Some(EventType::ToolResult),
+        ..EventSearchQuery::default()
+    })?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].case_id, ok_id);
+    assert_eq!(hits[0].seq.get(), 2);
+    assert!(hits[0].snippet.contains(canary));
+
+    assert_eq!(
+        index
+            .search_events(&EventSearchQuery {
+                query: nda_canary.into(),
+                ..EventSearchQuery::default()
+            })?
+            .len(),
+        0
+    );
+    assert_eq!(index.replace_case_events(&nda_id, &nda_events)?, 0);
+
+    // Ratcheting ok_id to ClientNda/Secret must securely wipe canary bytes from SQLite and WAL.
+    index.ratchet_classification(
+        &ok_id,
+        Classification::new(DataRights::ClientNda, Sensitivity::Secret),
+    )?;
+    assert_eq!(
+        index
+            .search_events(&EventSearchQuery {
+                query: canary.into(),
+                ..EventSearchQuery::default()
+            })?
+            .len(),
+        0
+    );
+    drop(index);
+    for file in [&path, &path.with_extension("sqlite-wal")] {
+        if file.try_exists()? {
+            let raw_bytes = fs::read(file)?;
+            assert!(
+                !raw_bytes
+                    .windows(canary.len())
+                    .any(|w| w == canary.as_bytes()),
+                "canary survived in {file:?} after ratchet"
+            );
+            assert!(
+                !raw_bytes
+                    .windows(nda_canary.len())
+                    .any(|w| w == nda_canary.as_bytes()),
+                "nda canary persisted in {file:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn event_fts_enforces_per_case_bounds_and_watermarks_join_latest_artifacts() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    let index = SqliteIndex::open(&path)?;
+
+    let many_id = CaseId::parse("case-events-bounded")?;
+    insert(&index, &many_id, 1)?;
+    insert(&index, &many_id, 2)?;
+    let watermarks = index.list_latest_artifact_watermarks()?;
+    assert_eq!(watermarks.len(), 1);
+    assert_eq!(watermarks[0].case_id, many_id);
+    assert_eq!(watermarks[0].artifact_id, "artifact");
+
+    let oversized_body = "x".repeat(MAX_INDEXED_EVENT_CHARS + 500);
+    let many_events: Vec<IndexedEventInput> = (1..=(MAX_INDEXED_EVENTS_PER_CASE as u64 + 25))
+        .map(|seq| IndexedEventInput {
+            seq: NonZeroU64::new(seq).unwrap_or(NonZeroU64::MIN),
+            actor: Actor::Assistant,
+            event_type: EventType::Message,
+            tool_name: None,
+            content: oversized_body.clone(),
+        })
+        .collect();
+    let indexed_count = index.replace_case_events(&many_id, &many_events)?;
+    assert!(indexed_count <= MAX_INDEXED_EVENTS_PER_CASE);
+    assert!(
+        indexed_count <= MAX_INDEXED_EVENT_BYTES_PER_CASE / MAX_INDEXED_EVENT_CHARS + 1,
+        "byte cap must stop indexing before exhausting per-case budget: {indexed_count}"
+    );
+    Ok(())
+}
+
+#[test]
+fn event_fts_bounds_utf8_tool_names_snippets_and_query_limits() -> TestResult {
+    let dir = TempDir::new()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let id = CaseId::parse("case-events-edge")?;
+    insert(&index, &id, 1)?;
+
+    // Multi-byte UTF-8 body + oversized tool_name are truncated safely and charged to byte budget.
+    let huge_tool = "t".repeat(tv_index::MAX_INDEXED_TOOL_NAME_CHARS + 200);
+    let utf8_body = "🦀".repeat(MAX_INDEXED_EVENT_CHARS + 100);
+    let events = vec![
+        event_input(1, Actor::Tool, EventType::ToolCall, Some(&huge_tool), ""),
+        event_input(
+            2,
+            Actor::Tool,
+            EventType::ToolCall,
+            Some("unique_tool_xyz"),
+            "",
+        ),
+        event_input(3, Actor::Assistant, EventType::Message, None, utf8_body),
+    ];
+    let count = index.replace_case_events(&id, &events)?;
+    assert_eq!(count, 3);
+
+    // Tool-name-only match returns a non-empty highlighted snippet (snippet col = -1).
+    let tool_hits = index.search_events(&EventSearchQuery {
+        query: "unique_tool_xyz".into(),
+        ..EventSearchQuery::default()
+    })?;
+    assert_eq!(tool_hits.len(), 1);
+    assert!(tool_hits[0].snippet.contains("unique_tool_xyz"));
+
+    // Oversized tool_name was truncated to MAX_INDEXED_TOOL_NAME_CHARS.
+    let oversized_hits = index.search_events(&EventSearchQuery {
+        case_id: Some(id.clone()),
+        ..EventSearchQuery::default()
+    })?;
+    assert_eq!(
+        oversized_hits[0].tool_name.as_deref().map(str::len),
+        Some(tv_index::MAX_INDEXED_TOOL_NAME_CHARS)
+    );
+
+    // Query byte length and term count limits fail closed.
+    assert!(
+        index
+            .search_events(&EventSearchQuery {
+                query: "a".repeat(tv_index::MAX_FTS_QUERY_BYTES + 1),
+                ..EventSearchQuery::default()
+            })
+            .is_err()
+    );
+    let many_terms = (0..=tv_index::MAX_FTS_QUERY_TERMS)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        index
+            .search_events(&EventSearchQuery {
+                query: many_terms,
+                ..EventSearchQuery::default()
+            })
+            .is_err()
+    );
     Ok(())
 }
 

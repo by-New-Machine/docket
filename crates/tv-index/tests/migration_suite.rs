@@ -423,7 +423,9 @@ fn v1_to_v2_migration_creates_private_backup_is_idempotent_and_supports_readonly
 
     let live_conn = Connection::open(&path)?;
     let live_version: i64 = live_conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(live_version, 2);
+    assert_eq!(live_version, 3);
+    assert!(live_conn.table_exists(None, "events_fts")?);
+    assert!(live_conn.table_exists(None, "event_fts_map")?);
     assert!(live_conn.column_exists(None, "cases", "benchmark_candidate")?);
     assert!(live_conn.column_exists(None, "cases", "parent_session_id")?);
     live_conn.execute(
@@ -527,5 +529,67 @@ fn transient_busy_reader_retries_checkpoint_purge_and_pinned_reader_returns_prom
     assert!(result.is_err());
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     held.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn v2_to_v3_fast_migration_creates_private_backup_enables_secure_delete_and_supports_readonly_v2()
+-> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    // Build a genuine v2 database by initializing v3 then stripping the v3 event tables and stamping v2.
+    {
+        let idx = SqliteIndex::open(&path)?;
+        drop(idx);
+        let raw = Connection::open(&path)?;
+        raw.execute_batch(
+            "DROP TABLE events_fts;
+             DROP TABLE event_fts_map;
+             INSERT INTO cases (case_id,latest_revision,data_rights,sensitivity,allow_export,
+                benchmark_candidate,link_confidence,outcome,title,created_at,updated_at,
+                card_json,error_tags_json,sanitized_excerpt)
+             VALUES ('v2-case',1,'own_open','normal',1,0,'exact','success','V2 Title','1','1','{}','[]','v2');
+             INSERT INTO revisions (case_id,revision,data_rights,sensitivity,allow_export,
+                original_data_rights,original_sensitivity,link_confidence,state,manifest_sha256,created_at)
+             VALUES ('v2-case',1,'own_open','normal',1,'own_open','normal','exact','distilled',lower(hex(zeroblob(32))),'1');
+             PRAGMA user_version = 2;",
+        )?;
+    }
+
+    // Read-only v2 handles search_events cleanly without error.
+    let ro = SqliteIndex::open_readonly(&path)?;
+    assert_eq!(
+        ro.search_events(&tv_index::EventSearchQuery {
+            query: "anything".into(),
+            ..Default::default()
+        })?
+        .len(),
+        0
+    );
+    drop(ro);
+
+    // Writable open creates private 0600 .v2.bak, upgrades to v3, and enables events_fts secure-delete.
+    let idx = SqliteIndex::open(&path)?;
+    assert!(idx.get_case(&CaseId::parse("v2-case")?)?.is_some());
+    drop(idx);
+
+    let bak = dir.path().join("index.sqlite.v2.bak");
+    let bak_meta = std::fs::symlink_metadata(&bak)?;
+    assert!(bak_meta.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_eq!(bak_meta.nlink(), 1);
+        assert_eq!(bak_meta.permissions().mode() & 0o077, 0);
+    }
+    let live = Connection::open(&path)?;
+    let ver: i64 = live.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    assert_eq!(ver, 3);
+    let secure_delete: i64 = live.query_row(
+        "SELECT v FROM events_fts_config WHERE k = 'secure-delete'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(secure_delete, 1);
     Ok(())
 }

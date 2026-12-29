@@ -6,8 +6,8 @@ use tv_spec::{
 use super::{ReadOnlySqliteIndex, SqliteIndex, classification, str_to_link_conf, str_to_state};
 use crate::schema::EFFECTIVE_POLICY;
 use crate::{
-    IndexError, IndexReader, IndexedCaseSummary, IndexedRevisionRecord, SearchHit, SearchQuery,
-    SearchableCardRecord, SearchableCardSource,
+    EventSearchHit, EventSearchQuery, IndexError, IndexReader, IndexedCaseSummary,
+    IndexedRevisionRecord, SearchHit, SearchQuery, SearchableCardRecord, SearchableCardSource,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +28,15 @@ pub struct IndexedRevisionSummary {
     pub case_id: CaseId,
     pub revision: RevisionNumber,
     pub link_confidence: LinkConfidence,
+    pub state: ArtifactState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestArtifactWatermark {
+    pub case_id: CaseId,
+    pub updated_at: String,
+    pub artifact_id: String,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,13 +188,36 @@ impl ReadOnlySqliteIndex {
     pub fn list_all_revisions(&self) -> Result<Vec<IndexedRevisionSummary>, IndexError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT case_id, revision, link_confidence FROM revisions ORDER BY case_id, revision",
+            "SELECT case_id, revision, link_confidence, state FROM revisions ORDER BY case_id, revision",
         )?;
         stmt.query_and_then([], |row| {
             Ok(IndexedRevisionSummary {
                 case_id: CaseId::parse(row.get::<_, String>(0)?)?,
                 revision: RevisionNumber::new(row.get(1)?)?,
                 link_confidence: str_to_link_conf(&row.get::<_, String>(2)?)?,
+                state: str_to_state(&row.get::<_, String>(3)?)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Loads every latest-revision artifact in a single JOIN for fast incremental sync watermarks.
+    pub fn list_latest_artifact_watermarks(
+        &self,
+    ) -> Result<Vec<LatestArtifactWatermark>, IndexError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.case_id, c.updated_at, a.artifact_id, a.source
+             FROM cases c
+             JOIN artifacts a ON a.case_id = c.case_id AND a.revision = c.latest_revision
+             ORDER BY c.case_id ASC, a.artifact_id ASC",
+        )?;
+        stmt.query_and_then([], |row| {
+            Ok(LatestArtifactWatermark {
+                case_id: CaseId::parse(row.get::<_, String>(0)?)?,
+                updated_at: row.get(1)?,
+                artifact_id: row.get(2)?,
+                source: row.get(3)?,
             })
         })?
         .collect()
@@ -327,6 +359,10 @@ impl IndexReader for ReadOnlySqliteIndex {
         self.search(query)
     }
 
+    fn search_events(&self, query: &EventSearchQuery) -> Result<Vec<EventSearchHit>, IndexError> {
+        self.search_events_fts(query)
+    }
+
     fn get_case(&self, case_id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError> {
         self.lock_conn()?
             .prepare(&case_summaries("WHERE case_id = ?1"))?
@@ -365,6 +401,10 @@ impl IndexReader for ReadOnlySqliteIndex {
 impl IndexReader for SqliteIndex {
     fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
         self.inner.search_fts(query)
+    }
+
+    fn search_events(&self, query: &EventSearchQuery) -> Result<Vec<EventSearchHit>, IndexError> {
+        self.inner.search_events(query)
     }
 
     fn get_case(&self, case_id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError> {

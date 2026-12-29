@@ -225,6 +225,13 @@ impl IndexReader for ReloadingIndex {
         self.read(|index| index.search_fts(query))
     }
 
+    fn search_events(
+        &self,
+        query: &tv_index::EventSearchQuery,
+    ) -> Result<Vec<tv_index::EventSearchHit>, IndexError> {
+        self.read(|index| index.search_events(query))
+    }
+
     fn get_case(&self, id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError> {
         self.read(|index| index.get_case(id))
     }

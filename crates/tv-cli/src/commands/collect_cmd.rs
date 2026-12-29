@@ -11,8 +11,8 @@ use tv_adapters::{
     find_heuristic_codex_match, link_sessions, stage_case,
 };
 use tv_index::{
-    DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexWriter, SecureCache,
-    SqliteIndex,
+    DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexedEventInput,
+    MAX_INDEXED_EVENTS_PER_CASE, SecureCache, SqliteIndex,
 };
 use tv_spec::{ArchivePolicy, LinkConfidence, RevisionNumber};
 
@@ -351,24 +351,43 @@ pub(super) fn collect_linked(
         other => CollectError::Command(1, other.to_string()),
     })?;
 
-    let effective = record_staged(index, linked, &staged)
-        .map_err(|original| {
-            if let Err((_, cleanup)) = staging::rollback(paths, index, &staged) {
+    let purge_cache = || -> Result<(), CollectError> {
+        let cache = SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES)
+            .map_err(|e| CollectError::Command(1, e.to_string()))?;
+        cache
+            .purge_case(&linked.case_id)
+            .map_err(|e| CollectError::Command(1, e.to_string()))
+    };
+    let should_purge_before_err = staged.manifest.classification().is_vault_only()
+        || existing
+            .as_ref()
+            .is_some_and(|c| c.classification.is_vault_only());
+
+    let effective = match record_staged(index, linked, &staged) {
+        Ok(effective) => effective,
+        Err(original) => {
+            let committed_vault_only = should_purge_before_err
+                || index
+                    .get_case(&linked.case_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.classification.is_vault_only());
+            if committed_vault_only {
+                let _ = purge_cache();
+            }
+            let err = if let Err((_, cleanup)) = staging::rollback(paths, index, &staged) {
                 failure(format!(
                     "{}; staging rollback failed: {cleanup}",
                     original.1
                 ))
             } else {
                 original
-            }
-        })
-        .map_err(|(code, msg)| CollectError::Command(code, msg))?;
+            };
+            return Err(CollectError::Command(err.0, err.1));
+        }
+    };
     if effective.is_vault_only() {
-        let cache = SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES)
-            .map_err(|e| CollectError::Command(1, e.to_string()))?;
-        cache
-            .purge_case(&linked.case_id)
-            .map_err(|e| CollectError::Command(1, e.to_string()))?;
+        purge_cache()?;
     }
     Ok((staged, effective))
 }
@@ -407,15 +426,30 @@ fn record_staged(
         primary.updated_at.clone()
     };
 
+    let indexed_events: Vec<IndexedEventInput> = if staged.manifest.classification().is_vault_only()
+    {
+        Vec::new()
+    } else {
+        staged
+            .events
+            .iter()
+            .take(MAX_INDEXED_EVENTS_PER_CASE)
+            .map(IndexedEventInput::from)
+            .collect()
+    };
+
     index
-        .record_distilled_revision(&DistilledRevisionWrite {
-            manifest: staged.manifest.clone(),
-            manifest_sha256,
-            card: staged.card.clone(),
-            sanitized_excerpt: excerpt,
-            created_at,
-            updated_at,
-        })
+        .record_distilled_revision_with_events(
+            &DistilledRevisionWrite {
+                manifest: staged.manifest.clone(),
+                manifest_sha256,
+                card: staged.card.clone(),
+                sanitized_excerpt: excerpt,
+                created_at,
+                updated_at,
+            },
+            &indexed_events,
+        )
         .map_err(failure)
 }
 

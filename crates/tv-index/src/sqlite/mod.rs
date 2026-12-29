@@ -16,15 +16,18 @@ use crate::schema;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use tv_spec::{ArtifactState, Classification, DataRights, LinkConfidence, Sensitivity};
 
-pub use reader::{IndexStats, IndexedArtifactRecord, IndexedRevisionSummary};
+pub use reader::{
+    IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, LatestArtifactWatermark,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationState {
     Fresh,
     LegacyV0,
     LegacyV1,
+    LegacyV2,
     InterruptedMigration,
-    CurrentV2,
+    CurrentV3,
     Unsupported(i64),
 }
 
@@ -40,6 +43,8 @@ impl MigrationState {
                 || conn.table_exists(None, "artifacts")?
                 || conn.table_exists(None, "cases_fts")?
                 || conn.table_exists(None, "case_fts_map")?
+                || conn.table_exists(None, "events_fts")?
+                || conn.table_exists(None, "event_fts_map")?
                 || conn.table_exists(None, "case_error_tags")?
                 || conn.table_exists(None, "pending_purges")?;
             return Ok(if version == 0 && !has_other_schema_tables {
@@ -50,6 +55,8 @@ impl MigrationState {
         }
         let schema_complete = conn.table_exists(None, "cases_fts")?
             && conn.table_exists(None, "case_fts_map")?
+            && conn.table_exists(None, "events_fts")?
+            && conn.table_exists(None, "event_fts_map")?
             && conn.table_exists(None, "case_error_tags")?
             && conn.table_exists(None, "pending_purges")?
             && schema::ADDED_COLUMNS
@@ -59,10 +66,11 @@ impl MigrationState {
                 })?;
         match version {
             v if v == SCHEMA_VERSION => Ok(if schema_complete {
-                Self::CurrentV2
+                Self::CurrentV3
             } else {
                 Self::InterruptedMigration
             }),
+            2 => Ok(Self::LegacyV2),
             1 => Ok(Self::LegacyV1),
             0 => Ok(if schema_complete {
                 Self::InterruptedMigration
@@ -200,7 +208,7 @@ impl From<serde_json::Error> for IndexError {
     }
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -413,12 +421,34 @@ fn require_supported_state(conn: &Connection) -> Result<MigrationState, IndexErr
 pub fn init_schema(conn: &Connection) -> Result<(), IndexError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let state = require_supported_state(&tx)?;
-    if state == MigrationState::CurrentV2 {
+    if state == MigrationState::CurrentV3 {
         drop(tx);
         checkpoint_purge(conn, false)?;
         return Ok(());
     }
-    let existing = state != MigrationState::Fresh;
+    let v2_complete = state == MigrationState::LegacyV2
+        && !tx.table_exists(None, "events_fts")?
+        && !tx.table_exists(None, "event_fts_map")?
+        && tx.table_exists(None, "cases_fts")?
+        && tx.table_exists(None, "case_fts_map")?
+        && tx.table_exists(None, "case_error_tags")?
+        && tx.table_exists(None, "pending_purges")?
+        && schema::ADDED_COLUMNS
+            .iter()
+            .try_fold(true, |ok, &(table, column, _)| {
+                Ok::<bool, rusqlite::Error>(ok && tx.column_exists(None, table, column)?)
+            })?
+        && !tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM cases c JOIN revisions r ON r.case_id = c.case_id
+                 WHERE (r.data_rights = 'client_nda' OR r.original_data_rights = 'client_nda'
+                        OR r.sensitivity = 'secret' OR r.original_sensitivity = 'secret')
+                   AND (c.data_rights != 'client_nda' AND c.sensitivity != 'secret')
+             )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let needs_full_backfill = state != MigrationState::Fresh && !v2_complete;
     tx.execute_batch(schema::SCHEMA_SQL)?;
     for &(table, column, definition) in schema::ADDED_COLUMNS {
         if !tx.column_exists(None, table, column)? {
@@ -428,8 +458,11 @@ pub fn init_schema(conn: &Connection) -> Result<(), IndexError> {
         }
     }
     tx.execute_batch(schema::POST_MIGRATE_INDEXES_SQL)?;
-    tx.execute_batch("INSERT INTO cases_fts(cases_fts, rank) VALUES('secure-delete', 1)")?;
-    if existing {
+    tx.execute_batch(
+        "INSERT INTO cases_fts(cases_fts, rank) VALUES('secure-delete', 1);
+         INSERT INTO events_fts(events_fts, rank) VALUES('secure-delete', 1);",
+    )?;
+    if needs_full_backfill {
         tx.execute_batch(&schema::backfill_policy())?;
         tx.execute_batch(&format!(
             "DELETE FROM case_error_tags; INSERT INTO case_error_tags(tag,case_id) {}",
@@ -440,15 +473,19 @@ pub fn init_schema(conn: &Connection) -> Result<(), IndexError> {
     tx.pragma_update(
         None,
         "user_version",
-        if existing { 0 } else { SCHEMA_VERSION },
+        if needs_full_backfill {
+            0
+        } else {
+            SCHEMA_VERSION
+        },
     )?;
     tx.commit()?;
-    if existing {
+    if needs_full_backfill {
         // Legacy deletes leave bytes on free pages. https://www.sqlite.org/lang_vacuum.html
         conn.execute_batch("VACUUM")?;
     }
-    checkpoint_purge(conn, existing)?;
-    if existing {
+    checkpoint_purge(conn, needs_full_backfill)?;
+    if needs_full_backfill {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())
@@ -654,8 +691,10 @@ impl ReadOnlySqliteIndex {
 impl SqliteIndex {
     pub fn open(db_path: &Path) -> Result<Self, IndexError> {
         let (path, conn) = open_connection(db_path, false)?;
-        if MigrationState::detect(&conn)? == MigrationState::LegacyV1 {
-            backup_before_migration(&conn, &path, 1)?;
+        match MigrationState::detect(&conn)? {
+            MigrationState::LegacyV1 => backup_before_migration(&conn, &path, 1)?,
+            MigrationState::LegacyV2 => backup_before_migration(&conn, &path, 2)?,
+            _ => {}
         }
         init_schema(&conn)?;
         Ok(Self {
