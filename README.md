@@ -2,7 +2,7 @@
 
 Docket (formerly TraceVault) collects work from coding agents into a local archive. Find a past error across tools, open the exact event that produced it, or select sessions for analysis, training and evaluation. You can start on one machine without a server or a model API.
 
-**This guide follows the source in this checkout.** [Release v0.2.3](https://github.com/by-New-Machine/docket/releases/tag/v0.2.3) predates the rename to `docket`, event search, ATIF v2, the current plugin sandbox and independent RLVR assessments. This checkout also reports `0.2.3`. Check `docket search --help`, `docket export --help` and `docket evidence --help` before using an installed binary. Use this checkout for the walkthrough.
+**This guide follows the source in this checkout.** [Release v0.2.3](https://github.com/by-New-Machine/docket/releases/tag/v0.2.3) predates the rename to `docket`, event search, ATIF v2, the current plugin sandbox and independent RLVR assessments. This checkout reports `0.3.0`. Check `docket search --help`, `docket export --help` and `docket evidence --help` before using an installed binary. Use this checkout for the walkthrough.
 
 ## Try a synthetic session
 
@@ -11,7 +11,7 @@ A session ended with the label `success`. Did anything go wrong along the way? T
 From the repository root, build the CLI with Rust 1.95 or newer, Cargo and a native C toolchain. Cargo may need network access for dependencies. The example uses Cargo's default target directory.
 
 ```sh
-cargo build --locked -p tv-cli --bin docket
+cargo build --locked -p docket-bin --bin docket
 ```
 
 Run the whole block in Bash or Zsh on macOS or Linux. It uses [synthetic inputs](fixtures/t3-codex-basic/README.md), a fresh temporary home and a local vault. It leaves the demo directory in place and restores your shell's environment on exit. Use `own-open` here only because the data is synthetic.
@@ -78,6 +78,6 @@ WHERE event_type = 'error';
 
 Use [release assets](https://github.com/by-New-Machine/docket/releases) for a tagged version. Read the documentation for that tag and [verify the exact archive](SECURITY.md#release-attestation-verification) before installation. The CLI and the optional server are separate downloads.
 
-For local release builds, run `cargo build --release --locked -p tv-cli`. Build the server separately with `cargo build --release --locked -p tv-daemon`. A combined build can link raw-key operations into the daemon through Cargo feature unification. Follow the [release isolation checks](SECURITY.md#release-isolation) before distribution.
+For local release builds, run `cargo build --release --locked -p docket-bin`. Build the server separately with `cargo build --release --locked -p docket-daemon`. A combined build can link raw-key operations into the daemon through Cargo feature unification. Follow the [release isolation checks](SECURITY.md#release-isolation) before distribution.
 
 Licensed under [Apache License 2.0](LICENSE).

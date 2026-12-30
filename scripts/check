@@ -36,16 +36,16 @@ warn_skip() {
 step "Rust formatting, clippy, and schema sync"
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
-cargo run --locked -p tv-spec --bin emit-schemas -- --check
+cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
+cargo run --locked -p docket-spec --bin emit-schemas -- --check
 
 step "Workspace test suite (nextest + doctests + raw-custody)"
 if command -v cargo-nextest >/dev/null 2>&1; then
   cargo nextest run --profile ci --locked --workspace
-  cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+  cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
 else
   cargo test --locked --workspace
-  cargo test --locked -p tv-vault --features raw-custody
+  cargo test --locked -p docket-vault --features raw-custody
 fi
 cargo test --locked --workspace --doc
 
@@ -171,7 +171,7 @@ fi
 
 if command -v duckdb >/dev/null 2>&1; then
   step "Independent DuckDB Parquet export verification"
-  cargo build --locked -p tv-cli --bin docket
+  cargo build --locked -p docket-bin --bin docket
   python3 - <<'PY'
 import json, os, subprocess, tempfile
 from pathlib import Path
@@ -180,7 +180,7 @@ root = Path(".").resolve()
 cli = root / "target" / "debug" / "docket"
 inputs = root / "fixtures" / "t3-codex-basic" / "inputs"
 
-with tempfile.TemporaryDirectory(prefix="tv-duckdb-") as td:
+with tempfile.TemporaryDirectory(prefix="docket-duckdb-") as td:
     tmp = Path(td)
     env = {
         **os.environ,
@@ -229,19 +229,19 @@ fi
 
 if [[ "$MODE" == "deep" ]]; then
   step "Deep assurance: release isolation"
-  for package in tv-gateway tv-export tv-improve tv-daemon; do
+  for package in docket-gateway docket-export docket-improve docket-daemon; do
     cargo tree --locked -p "$package" -e features -f '{p} {f}' |
       awk -v package="$package" '
         /raw-custody/ { print; bad = 1 }
-        package == "tv-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
+        package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
         END { exit bad || !NR }
       '
   done
-  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p tv-cli
-  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p tv-daemon
+  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p docket-bin
+  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p docket-daemon
   LC_ALL=C nm -C target/release/docket | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
   LC_ALL=C strings target/release/docket | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
-  LC_ALL=C nm -C target/release/docketd | awk '/tv_daemon|docketd/ { found = 1 } /RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !found }'
+  LC_ALL=C nm -C target/release/docketd | awk '/docket_daemon|docketd/ { found = 1 } /RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !found }'
   LC_ALL=C strings target/release/docketd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
 
   if command -v cargo-llvm-cov >/dev/null 2>&1; then
@@ -253,7 +253,7 @@ if [[ "$MODE" == "deep" ]]; then
   if command -v cargo-mutants >/dev/null 2>&1; then
     step "Deep assurance: security mutation testing"
     cargo mutants --cargo-arg --locked --test-tool nextest --timeout 60 \
-      -p tv-spec -f crates/tv-spec/src/local_path.rs -f crates/tv-spec/src/policy.rs
+      -p docket-spec -f crates/docket-spec/src/local_path.rs -f crates/docket-spec/src/policy.rs
   else
     warn_skip cargo-mutants
   fi

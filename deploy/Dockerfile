@@ -8,12 +8,12 @@ COPY --exclude=** --exclude=!**/Cargo.toml --exclude=!**/src/**/*.rs crates/ cra
 
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 RUN <<'BUILD'
-cargo tree --locked -p tv-daemon -e features -f '{p} {f}' |
+cargo tree --locked -p docket-daemon -e features -f '{p} {f}' |
     awk '/raw-custody|russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 } END { exit bad || !NR }'
-cargo build --release --locked -p tv-daemon --bin docketd
+cargo build --release --locked -p docket-daemon --bin docketd
 export LC_ALL=C
 nm -C target/release/docketd | awk '
-    /tv_daemon|docketd/ { found = 1 }
+    /docket_daemon|docketd/ { found = 1 }
     /RawKeyRing|raw\.agekey/ { bad = 1 }
     END { exit bad || !found }
 '

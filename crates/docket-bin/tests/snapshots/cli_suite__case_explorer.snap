@@ -1,0 +1,34 @@
+---
+source: crates/docket-bin/tests/cli_suite.rs
+expression: screen
+---
+╭ docket  1 searchable ────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ / Search sanitized cases                                                                                             │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Cases  1/1 ────────────────────────────╮ 1 Card   2 Outline   3 Events   4 GC   5 Blob
+│▌ ● Fix TLS 1.3 provenance check in too…│╭ Archived r1 ───────────────────────────────────────────────────────────────╮
+│    success · r1 · acme/demo-repo       ││Fix TLS 1.3 provenance check in tool installer                              │
+│                                        ││[own-open/normal]   2026-12-03_t3_c7407531                                  │
+│                                        ││Label      success · Session status                                         │
+│                                        ││Checks     No recognized checks                                             │
+│                                        ││Repository github.com/acme/demo-repo                                        │
+│                                        ││Stack      mise · rust                                                      │
+│                                        ││Errors     tuf_provenance_error · tls_protocol_error                        │
+│                                        ││Activity   7 events · 10m 05s                                               │
+│                                        ││Models     gpt-example-codex                                                │
+│                                        ││Goal       Diagnose why mise upgrade fails npm provenance TUF verification  │
+│                                        ││with bad protocol version                                                   │
+│                                        ││                                                                            │
+│                                        ││Recorded answer                                                             │
+│                                        ││• Root cause: mise 2026.12.1 caps TLS at 1.2 while Sigstore requires TLS    │
+│                                        ││1.3. Upgrading to 2026.12.2 fixes it.                                       │
+│                                        ││                                                                            │
+│                                        ││Dead ends                                                                   │
+│                                        ││• $ mise upgrade --global npm:playwright aube install failed: npm           │
+│                                        ││provenance failed; tls bad protocol version; AUTH=[REDACTED:OPENAI_KEY]     │
+│                                        ││                                                                            │
+│                                        ││Recorded commands                                                           │
+│                                        ││• mise upgrade --global npm:playwright                                      │
+│                                        ││                                                                            │
+╰────────────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────╯
+ / search   j/k case   J/K page   f repo   Tab view   u/d scroll   ? keys   q quit

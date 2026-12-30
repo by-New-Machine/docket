@@ -23,7 +23,7 @@ Start with a keyless receiver on loopback. Add `sanitized.agekey` only when you 
 
 ## Create scoped tokens
 
-On the server, generate a different 32-byte random value per scope and encode it as 64 hex characters. The [token reader](../crates/tv-daemon/src/auth.rs) strips trailing line endings from files, requires at least 32 bytes per token, rejects whitespace and control characters and caps a file at 4,096 bytes. On Unix use a regular file with one link and no group or other permissions. Keep credentials outside the checkout. The commands below refuse to overwrite existing files.
+On the server, generate a different 32-byte random value per scope and encode it as 64 hex characters. The [token reader](../crates/docket-daemon/src/auth.rs) strips trailing line endings from files, requires at least 32 bytes per token, rejects whitespace and control characters and caps a file at 4,096 bytes. On Unix use a regular file with one link and no group or other permissions. Keep credentials outside the checkout. The commands below refuse to overwrite existing files.
 
 The examples below use two scoped token files. For a receiver without MCP credentials, create only `write_token` and omit the read token wherever specified below.
 
@@ -245,7 +245,7 @@ Expected results on a fresh keyless receiver:
 4. If configured, the scoped MCP read token gets `403` on `GET /v1/refs`.
 
 > [!NOTE]
-> `raw_custody` is a static constant in the [router](../crates/tv-daemon/src/server.rs); it does not scan the filesystem or binary at runtime.
+> `raw_custody` is a static constant in the [router](../crates/docket-daemon/src/server.rs); it does not scan the filesystem or binary at runtime.
 
 See [HTTP routes and body limits](architecture.md#server-interfaces) for object framing, retry behavior and request sizes. The write scope also permits reading ciphertext. An accepted upload alone does not prove that the bytes decrypt. See the [security policy](../SECURITY.md#http-authentication-and-daemon-controls) for the combined token and scoped route groups.
 

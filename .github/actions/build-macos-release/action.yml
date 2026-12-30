@@ -28,30 +28,30 @@ runs:
         INSTA_UPDATE: "no"
       run: |
         cargo clippy --locked --workspace --all-targets -- -D warnings
-        cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
+        cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
         cargo nextest run --profile ci --locked --workspace
         cargo test --locked --workspace --doc
-        cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+        cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
     - name: Check each dependency tree in isolation
       shell: bash
       run: |
-        for package in tv-gateway tv-export tv-improve tv-daemon; do
+        for package in docket-gateway docket-export docket-improve docket-daemon; do
           echo "Checking $package"
           cargo tree --locked -p "$package" --target "$TARGET" -e features -f '{p} {f}' |
             awk -v package="$package" '
               /raw-custody/ { print; bad = 1 }
-              package == "tv-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
+              package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
               END { exit bad || !NR }
             '
         done
     - shell: bash
       env:
         CARGO_PROFILE_RELEASE_TRIM_PATHS: "object"
-      run: cargo build --release --locked -p tv-cli --target "$TARGET"
+      run: cargo build --release --locked -p docket-bin --target "$TARGET"
     - shell: bash
       env:
         CARGO_PROFILE_RELEASE_TRIM_PATHS: "object"
-      run: cargo build --release --locked -p tv-daemon --target "$TARGET"
+      run: cargo build --release --locked -p docket-daemon --target "$TARGET"
     - name: Verify the CLI control and inspect the unstripped macOS daemon
       shell: bash
       run: |
@@ -59,7 +59,7 @@ runs:
         nm -C "target/$TARGET/release/docket" | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
         strings "target/$TARGET/release/docket" | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
         nm -C "target/$TARGET/release/docketd" | awk '
-          /tv_daemon|docketd/ { found = 1 }
+          /docket_daemon|docketd/ { found = 1 }
           /RawKeyRing|raw\.agekey/ { bad = 1 }
           END { exit bad || !found }
         '

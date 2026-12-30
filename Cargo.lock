@@ -1027,6 +1027,199 @@ dependencies = [
 ]
 
 [[package]]
+name = "docket-adapters"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "chrono",
+ "docket-redact",
+ "docket-spec",
+ "globset",
+ "proptest",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+ "zstd",
+]
+
+[[package]]
+name = "docket-bin"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "chrono",
+ "clap",
+ "clap_complete",
+ "crossterm",
+ "docket-adapters",
+ "docket-export",
+ "docket-gateway",
+ "docket-improve",
+ "docket-index",
+ "docket-redact",
+ "docket-spec",
+ "docket-vault",
+ "insta",
+ "ratatui",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "docket-daemon"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "bytes",
+ "clap",
+ "docket-gateway",
+ "docket-index",
+ "docket-spec",
+ "docket-vault",
+ "futures-util",
+ "opendal",
+ "rmcp",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "turmoil",
+]
+
+[[package]]
+name = "docket-export"
+version = "0.3.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
+ "docket-index",
+ "docket-spec",
+ "docket-vault",
+ "insta",
+ "parquet",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
+name = "docket-gateway"
+version = "0.3.0"
+dependencies = [
+ "bytes",
+ "docket-index",
+ "docket-spec",
+ "docket-vault",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "docket-improve"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "docket-index",
+ "docket-spec",
+ "insta",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "docket-index"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "docket-spec",
+ "proptest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "docket-redact"
+version = "0.3.0"
+dependencies = [
+ "aho-corasick",
+ "docket-spec",
+ "proptest",
+ "regex",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "docket-spec"
+version = "0.3.0"
+dependencies = [
+ "proptest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "docket-vault"
+version = "0.3.0"
+dependencies = [
+ "age",
+ "blake3",
+ "bytes",
+ "chrono",
+ "docket-spec",
+ "opendal",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "zstd",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4405,199 +4598,6 @@ dependencies = [
  "scoped-tls",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "tv-adapters"
-version = "0.2.3"
-dependencies = [
- "blake3",
- "bytes",
- "chrono",
- "globset",
- "proptest",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tv-redact",
- "tv-spec",
- "url",
- "zstd",
-]
-
-[[package]]
-name = "tv-cli"
-version = "0.2.3"
-dependencies = [
- "blake3",
- "bytes",
- "chrono",
- "clap",
- "clap_complete",
- "crossterm",
- "insta",
- "ratatui",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "tv-adapters",
- "tv-export",
- "tv-gateway",
- "tv-improve",
- "tv-index",
- "tv-redact",
- "tv-spec",
- "tv-vault",
-]
-
-[[package]]
-name = "tv-daemon"
-version = "0.2.3"
-dependencies = [
- "axum",
- "blake3",
- "bytes",
- "clap",
- "futures-util",
- "opendal",
- "rmcp",
- "secrecy",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tower",
- "tracing",
- "tracing-subscriber",
- "turmoil",
- "tv-gateway",
- "tv-index",
- "tv-spec",
- "tv-vault",
-]
-
-[[package]]
-name = "tv-export"
-version = "0.2.3"
-dependencies = [
- "arrow-array",
- "arrow-schema",
- "bytes",
- "insta",
- "parquet",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tv-index",
- "tv-spec",
- "tv-vault",
- "zstd",
-]
-
-[[package]]
-name = "tv-gateway"
-version = "0.2.3"
-dependencies = [
- "bytes",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tv-index",
- "tv-spec",
- "tv-vault",
-]
-
-[[package]]
-name = "tv-improve"
-version = "0.2.3"
-dependencies = [
- "chrono",
- "insta",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tv-index",
- "tv-spec",
-]
-
-[[package]]
-name = "tv-index"
-version = "0.2.3"
-dependencies = [
- "blake3",
- "bytes",
- "proptest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tv-spec",
-]
-
-[[package]]
-name = "tv-redact"
-version = "0.2.3"
-dependencies = [
- "aho-corasick",
- "proptest",
- "regex",
- "thiserror 2.0.21",
- "tv-spec",
-]
-
-[[package]]
-name = "tv-spec"
-version = "0.2.3"
-dependencies = [
- "proptest",
- "schemars",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
-]
-
-[[package]]
-name = "tv-vault"
-version = "0.2.3"
-dependencies = [
- "age",
- "blake3",
- "bytes",
- "chrono",
- "opendal",
- "reqwest",
- "secrecy",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tv-spec",
- "url",
- "zstd",
 ]
 
 [[package]]

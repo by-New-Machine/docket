@@ -75,7 +75,7 @@ jobs:
           tool: mold, nextest, cargo-mutants
       - run: |
           cargo mutants --cargo-arg --locked --test-tool nextest --timeout 60 \
-            -p tv-spec -f crates/tv-spec/src/local_path.rs -f crates/tv-spec/src/policy.rs
+            -p docket-spec -f crates/docket-spec/src/local_path.rs -f crates/docket-spec/src/policy.rs
 
   coverage:
     name: coverage summary

@@ -22,5 +22,5 @@ Execute the rename in phases. Ship the user-facing layer first (`docket`/`docket
 - Existing archives remain readable without re-encryption or CAS migration.
 - Package names stay `tv-*` temporarily until Phase 3 (`docket-bin`, `docket-daemon`, `docket-vault`, etc.).
 
-Enforced by: crates/tv-cli/tests/workflow/mod.rs, crates/tv-daemon/tests/cases/cli.rs, crates/tv-cli/tests/sources/mod.rs
-Code: crates/tv-cli/src/paths.rs, crates/tv-daemon/src/config.rs, crates/tv-adapters/src/plugin/sandbox/snapshot.rs
+Enforced by: crates/docket-bin/tests/workflow/mod.rs, crates/docket-daemon/tests/cases/cli.rs, crates/docket-bin/tests/sources/mod.rs
+Code: crates/docket-bin/src/paths.rs, crates/docket-daemon/src/config.rs, crates/docket-adapters/src/plugin/sandbox/snapshot.rs
