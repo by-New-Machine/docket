@@ -67,7 +67,7 @@ The [current release workflow](.github/workflows/release.yml) prepares separate 
 The workflow generates checksums for archives and a CycloneDX software bill of materials (SBOM). It requests [build attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) for those archives and the SBOM. The checksum list and formula are separate assets. A later job builds and attests a container image by digest. Check what actually published for your tag. For instance, [v0.2.3](https://github.com/by-New-Machine/tracevault/releases/tag/v0.2.3) has no CycloneDX asset.
 
 > [!IMPORTANT]
-> The current repository is [by-New-Machine/tracevault](https://github.com/by-New-Machine/tracevault). The [shell installer](install.sh) and [PowerShell installer](install.ps1) still reference the former repository name. Their provenance check is optional. Do not rely on a redirect or on matching version text to establish who published a binary. Stop if the expected identity, tag or digest cannot be verified.
+> The [shell installer](install.sh) and [PowerShell installer](install.ps1) use the current repository, [by-New-Machine/tracevault](https://github.com/by-New-Machine/tracevault). Their provenance check is optional. Do not rely on a redirect or on matching version text to establish who published a binary. Stop if the expected identity, tag or digest cannot be verified.
 
 ### Verify one archive
 
@@ -85,7 +85,7 @@ Use a fresh private directory. Download only the intended archive and `SHA256SUM
 )
 ```
 
-On macOS, use `shasum -a 256 "$archive"` in the block. Compare all 64 hex digits to the **single entry for that exact filename** in `SHA256SUMS.txt`. Stop on any command failure, missing or duplicate entry, digest mismatch or unexpected signer. A checksum for another file in the same directory proves nothing about this archive. Review [GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify) for repository transfers and identity checks. Older attestations can name a different owner. Do not drop the signer checks to make verification pass.
+On macOS, use `shasum -a 256 "$archive"` in the block. Compare all 64 hex digits to the **single entry for that exact filename** in `SHA256SUMS.txt`. Stop on any command failure, missing or duplicate entry, digest mismatch or unexpected signer. A checksum for another file in the same directory proves nothing about this archive. Review [GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify) for repository transfers and identity checks. Attestations issued before the repository transfer can name a different owner. Do not drop the signer checks to make verification pass.
 
 ### Verify a container
 
