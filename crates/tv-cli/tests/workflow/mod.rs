@@ -455,7 +455,12 @@ fn default_home_prefers_docket_falls_back_to_legacy() -> TestResult {
 
     // 2. Existing ~/.local/share/tracevault is used automatically when ~/.local/share/docket is absent.
     let legacy_fx = CliFixture::new()?;
-    let legacy_dir = legacy_fx.path(".local/share/tracevault");
+    let legacy_dir = legacy_fx
+        .0
+        .path()
+        .join(".local")
+        .join("share")
+        .join("tracevault");
     let init_legacy = run_with_default_home(
         legacy_fx.0.path(),
         &[("TRACEVAULT_HOME", &legacy_dir.to_string_lossy())],
@@ -501,7 +506,12 @@ fn default_home_prefers_docket_falls_back_to_legacy() -> TestResult {
 #[test]
 fn empty_docket_home_falls_back_and_symlinks_fail_closed() -> TestResult {
     let legacy_fx = CliFixture::new()?;
-    let legacy_dir = legacy_fx.path(".local/share/tracevault");
+    let legacy_dir = legacy_fx
+        .0
+        .path()
+        .join(".local")
+        .join("share")
+        .join("tracevault");
     let init_legacy = run_with_default_home(
         legacy_fx.0.path(),
         &[("TRACEVAULT_HOME", &legacy_dir.to_string_lossy())],
