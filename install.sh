@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="loutab4k/tracevault"
+REPO="by-New-Machine/tracevault"
 BASE_URL="https://github.com/$REPO"
 tmpdir=""
 stage=""
