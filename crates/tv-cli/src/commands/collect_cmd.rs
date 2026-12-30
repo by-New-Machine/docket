@@ -324,23 +324,13 @@ pub(super) fn collect_linked(
         &redactor,
         None,
         &StageOptions {
-            staging_root: &paths.staging_dir,
-            revision,
             repo_policy: repo_policy.as_ref(),
             user_policy: user_policy.as_ref(),
-            pseudonymize: user_policy
-                .as_ref()
-                .is_some_and(ArchivePolicy::pseudonymize)
-                || repo_policy
-                    .as_ref()
-                    .is_some_and(ArchivePolicy::pseudonymize),
             cli_data_rights: rights.map(Into::into),
             cli_sensitivity: sensitivity.map(Into::into),
             existing_classification: existing.as_ref().map(|c| c.classification),
             existing_allow_export: existing.as_ref().map(|c| c.allow_export),
-            home_rules_sha: None,
-            dotfiles_sha: None,
-            refuse_existing_stage_dir: true,
+            ..StageOptions::new(&paths.staging_dir, revision)
         },
     )?;
 

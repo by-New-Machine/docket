@@ -162,35 +162,93 @@ fn retina_asset(domain: &str) -> bool {
             .any(|ext| extension.eq_ignore_ascii_case(ext))
 }
 
+// A JSON escape starts on the last backslash of an odd run. An even run
+// represents literal backslashes, so the following letter belongs to the text.
+fn odd_backslashes(prefix: &str) -> bool {
+    prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+fn escaped_control(prefix: &str) -> bool {
+    matches!(
+        prefix.as_bytes(),
+        [.., b'\\', b'n' | b'r' | b't' | b'f' | b'b']
+    ) && odd_backslashes(&prefix[..prefix.len() - 1])
+}
+
+fn email_local(prefix: &str, italic: bool) -> &str {
+    let mut local = prefix
+        .rsplit(|c: char| !c.is_alphanumeric() && !".!#$%&+^_~-".contains(c))
+        .next()
+        .unwrap_or_default();
+    if odd_backslashes(&prefix[..prefix.len() - local.len()]) {
+        local = match local.as_bytes() {
+            [b'n' | b'r' | b't' | b'f' | b'b', ..] => &local[1..],
+            [b'u', digits @ ..]
+                if digits
+                    .get(..4)
+                    .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)) =>
+            {
+                &local[5..]
+            }
+            _ => local,
+        };
+    }
+    local.trim_start_matches(|c| matches!(c, '-' | '~') || (italic && c == '_'))
+}
+
+fn email_domain(suffix: &str) -> Option<&str> {
+    let token = suffix
+        .split(|c: char| !c.is_ascii_alphanumeric() && !".-".contains(c))
+        .next()?;
+    let domain = match token.split_once("--") {
+        Some((head, tail))
+            if !tail.trim_end_matches('.').contains('.')
+                && head.rsplit_once('.').is_some_and(|(_, tld)| valid_tld(tld)) =>
+        {
+            head
+        }
+        _ => token.strip_suffix('.').unwrap_or(token),
+    };
+    let (host, tld) = domain.rsplit_once('.')?;
+    if !valid_tld(tld)
+        || domain
+            .split('.')
+            .any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-'))
+        || retina_asset(domain)
+        || (!host.contains('.')
+            && ["service", "socket", "timer", "target", "mount"]
+                .iter()
+                .any(|unit| tld.eq_ignore_ascii_case(unit)))
+        || host.split_once('-').is_some_and(|(version, _)| {
+            version.contains('.')
+                && version
+                    .split('.')
+                    .all(|label| label.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        return None;
+    }
+    Some(domain)
+}
+
+fn valid_tld(tld: &str) -> bool {
+    (2..=63).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
 fn emails(input: &str) -> impl Iterator<Item = Candidate> + '_ {
     input.match_indices('@').filter_map(move |(at, _)| {
-        let local = input[..at]
-            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !".!#$%&'*+^_~-".contains(c))
-            .next()?
-            .trim_start_matches('\'');
-        let domain = input[at + 1..]
-            .split(|c: char| !c.is_ascii_alphanumeric() && !".-_".contains(c))
-            .next()?;
-        let domain = domain.strip_suffix('.').unwrap_or(domain);
-        let (_, tld) = domain.rsplit_once('.')?;
+        let domain = email_domain(&input[at + 1..])?;
+        let end = at + 1 + domain.len();
+        let local = email_local(&input[..at], input[end..].starts_with('_'));
         if local.is_empty()
             || local.starts_with('.')
             || local.ends_with('.')
             || local.contains("..")
-            || !(2..=63).contains(&tld.len())
-            || !tld.bytes().all(|b| b.is_ascii_alphabetic())
-            || domain.split('.').any(|part| {
-                part.is_empty()
-                    || part.starts_with('-')
-                    || part.ends_with('-')
-                    || part.contains('_')
-            })
-            || retina_asset(domain)
         {
             return None;
         }
         Some(Candidate {
-            span: at - local.len()..at + 1 + domain.len(),
+            span: at - local.len()..end,
             kind: Kind::Email,
             ip: None,
         })
@@ -209,34 +267,59 @@ fn runs(input: &str, accepts: fn(u8) -> bool) -> impl Iterator<Item = Range<usiz
         })
 }
 
-fn bounded(input: &str, span: &Range<usize>, extra: u8) -> bool {
-    let blocked = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == extra;
-    !input.as_bytes()[..span.start].last().is_some_and(blocked)
-        && !input.as_bytes().get(span.end).is_some_and(blocked)
+fn word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn word_before(prefix: &str) -> bool {
+    prefix.bytes().next_back().is_some_and(word_byte) && !escaped_control(prefix)
+}
+
+fn word_after(suffix: &str, punctuation: char) -> bool {
+    suffix
+        .strip_prefix(punctuation)
+        .unwrap_or(suffix)
+        .bytes()
+        .next()
+        .is_some_and(word_byte)
 }
 
 fn ipv4(input: &str) -> impl Iterator<Item = Candidate> + '_ {
-    runs(input, |b| b.is_ascii_digit() || b == b'.').filter_map(move |span| {
-        if !(7..=15).contains(&span.len())
-            || !bounded(input, &span, b'.')
-            || input[span.end..].starts_with('-')
-        {
-            return None;
-        }
-        let ip = input[span.clone()].parse::<Ipv4Addr>().ok()?;
-        if ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() {
-            return None;
-        }
-        Some(Candidate {
-            span,
-            kind: Kind::Ip,
-            ip: Some(ip.into()),
+    runs(input, |b| b.is_ascii_digit() || b == b'.').flat_map(move |run| {
+        let mut offset = run.start;
+        input[run].split("..").filter_map(move |part| {
+            let start = offset;
+            offset += part.len() + 2;
+            let address = part.trim_matches('.');
+            if !(7..=15).contains(&address.len()) {
+                return None;
+            }
+            let start = start + (part.len() - part.trim_start_matches('.').len());
+            let span = start..start + address.len();
+            let before = &input[..start];
+            let after = &input[span.end..];
+            if word_before(before)
+                || (before.ends_with('.') && !before.ends_with(".."))
+                || after.starts_with('-')
+                || word_after(after, '.')
+            {
+                return None;
+            }
+            let ip = address.parse::<Ipv4Addr>().ok()?;
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() {
+                return None;
+            }
+            Some(Candidate {
+                span,
+                kind: Kind::Ip,
+                ip: Some(ip.into()),
+            })
         })
     })
 }
 
-fn plausible_v6(address: &str) -> bool {
-    if address.bytes().filter(|&b| b == b':').count() >= 3 {
+fn plausible_v6(ip: Ipv6Addr, address: &str) -> bool {
+    if ip.is_unicast_link_local() || address.bytes().filter(|&b| b == b':').count() >= 3 {
         return true;
     }
     let Some((prefix, _)) = address.split_once("::") else {
@@ -245,36 +328,62 @@ fn plausible_v6(address: &str) -> bool {
     let prefix = prefix.to_ascii_lowercase();
     address.bytes().any(|b| b.is_ascii_digit())
         && prefix.len() == 4
-        && (matches!(prefix.as_str(), "fe80" | "fc00")
+        && (prefix == "fc00"
             || prefix.starts_with("fd")
             || prefix.starts_with('2')
             || prefix.starts_with("ff"))
 }
 
+fn zone_len(ip: Ipv6Addr, suffix: &str) -> usize {
+    if !ip.is_unicast_link_local() && !matches!(ip.segments()[0], 0xff01 | 0xff02) {
+        return 0;
+    }
+    let Some(zone) = suffix.strip_prefix('%') else {
+        return 0;
+    };
+    if zone
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    {
+        return 0;
+    }
+    let len = zone
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .count();
+    let name = zone[..len].trim_end_matches('.');
+    if name.is_empty() { 0 } else { 1 + name.len() }
+}
+
 fn ipv6(input: &str) -> impl Iterator<Item = Candidate> + '_ {
     runs(input, |b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.')).filter_map(
         move |mut span| {
-            let address = input[span.clone()].trim_end_matches('.');
-            if !address.contains(':') {
+            let token = input[span.clone()].trim_end_matches('.');
+            let before = &input[..span.start];
+            if !token.contains(':')
+                || word_before(before)
+                || (before.ends_with('>') && token.starts_with("::"))
+            {
                 return None;
             }
+            let address = if token.ends_with("::") {
+                token
+            } else {
+                token.strip_suffix(':').unwrap_or(token)
+            };
             let ip = address.parse::<Ipv6Addr>().ok()?;
             if ip.is_loopback() || ip.is_unspecified() {
                 return None;
             }
             span.end = span.start + address.len();
-            if let Some(zone) = input[span.end..].strip_prefix('%') {
-                let len = zone
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                    .count();
-                if len > 0 {
-                    span.end += 1 + len;
-                }
-            }
-            let bracketed =
-                input[..span.start].ends_with('[') && input[span.end..].starts_with(']');
-            if !bounded(input, &span, b':') || !(bracketed || plausible_v6(address)) {
+            span.end += zone_len(ip, &input[span.end..]);
+            let after = &input[span.end..];
+            let bracketed = before.ends_with('[') && after.starts_with(']');
+            if after.starts_with("::")
+                || word_after(after, ':')
+                || !(bracketed || plausible_v6(ip, address))
+            {
                 return None;
             }
             Some(Candidate {
@@ -287,9 +396,29 @@ fn ipv6(input: &str) -> impl Iterator<Item = Candidate> + '_ {
 }
 
 fn separator(rest: &str) -> Option<&str> {
-    rest.strip_prefix(r"\\")
+    rest.strip_prefix(r"\\\\")
+        .or_else(|| rest.strip_prefix(r"\\"))
         .or_else(|| rest.strip_prefix('\\'))
         .or_else(|| rest.strip_prefix('/'))
+}
+
+fn home_boundary(before: &str, drive: bool) -> bool {
+    if before.ends_with('/') {
+        let scheme = if drive { "file:///" } else { "file://" };
+        return before
+            .strip_suffix(scheme)
+            .is_some_and(|prefix| !word_before(prefix));
+    }
+    // Do not retry the /Users/ suffix of a URL's /C:/Users/ as a Unix path.
+    if !drive
+        && matches!(
+            before.as_bytes(),
+            [.., b'/', b'a'..=b'z' | b'A'..=b'Z', b':']
+        )
+    {
+        return false;
+    }
+    !word_before(before) && !before.ends_with(['.', '-'])
 }
 
 fn home_suffix(input: &str, pos: usize) -> Option<&str> {
@@ -311,16 +440,7 @@ fn home_suffix(input: &str, pos: usize) -> Option<&str> {
                 .or_else(|| rest.strip_prefix("/home/"))?,
         )
     };
-    let before = &input[..start];
-    if before
-        .as_bytes()
-        .last()
-        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        || (before.ends_with('/') && !before.ends_with("file://"))
-    {
-        return None;
-    }
-    Some(suffix)
+    home_boundary(&input[..start], start != pos).then_some(suffix)
 }
 
 fn users(input: &str) -> impl Iterator<Item = Candidate> + '_ {

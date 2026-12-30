@@ -513,3 +513,54 @@ fn secret_rules_consume_matches_before_pseudonymization() -> TestResult {
     assert_eq!(staged.redaction_counts["PSEUDONYM_EMAIL"], 1);
     Ok(())
 }
+
+#[test]
+fn pseudonymized_tool_json_retains_nested_paths_and_verification_commands() -> TestResult {
+    let tmp = TempDir::new()?;
+    let mut session = sample_session()?;
+    for (n, input) in [
+        r#"{"command":"printf 'hi'\nalice@corp.test\ncargo test"}"#,
+        r#"{"output":"Working dir:\n/Users/alice/project"}"#,
+        r#"{"output":"Working dir:\r\nC:\\Users\\alice\\project"}"#,
+        r#"{"output":"Server:\n10.0.0.8"}"#,
+        r#"{"output":"Server:\n2001:db8::1"}"#,
+        r#"{"arguments":"{\"path\":\"C:\\\\Users\\\\alice\\\\repo\"}"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut event = tool_event(&n.to_string(), input);
+        event.event_type = tv_spec::EventType::ToolCall;
+        session.events.push(event);
+    }
+    let linked = link_sessions(session, vec![], LinkConfidence::Exact)?;
+    let opts = StageOptions {
+        pseudonymize: true,
+        ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
+    };
+    let staged = stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts)?;
+    let values = staged
+        .events
+        .iter()
+        .map(|event| serde_json::from_str::<serde_json::Value>(&event.content))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        values[0]["command"],
+        "printf 'hi'\n[REDACTED:EMAIL_1]\ncargo test"
+    );
+    assert_eq!(
+        values[1]["output"],
+        "Working dir:\n/Users/[REDACTED:USER_1]/project"
+    );
+    assert_eq!(
+        values[2]["output"],
+        "Working dir:\r\nC:\\Users\\[REDACTED:USER_1]\\project"
+    );
+    assert_eq!(values[3]["output"], "Server:\n[REDACTED:IP_1]");
+    assert_eq!(values[4]["output"], "Server:\n[REDACTED:IP_2]");
+    let nested: serde_json::Value =
+        serde_json::from_str(values[5]["arguments"].as_str().ok_or("missing arguments")?)?;
+    assert_eq!(nested["path"], r"C:\Users\[REDACTED:USER_1]\repo");
+    assert_eq!(staged.card.verification_commands, ["cargo test"]);
+    Ok(())
+}

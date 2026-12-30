@@ -167,3 +167,165 @@ fn long_nonmatches_finish_without_unbounded_rescanning() -> TestResult {
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
     Ok(())
 }
+
+fn check_fields(fields: &[(&str, &str)]) -> TestResult {
+    let mut case = CasePseudonymizer::new();
+    let mut counts = BTreeMap::new();
+    let mut differences = Vec::new();
+    for &(input, expected) in fields {
+        let actual = case.pseudonymize(input, &mut counts)?;
+        if actual != expected {
+            differences.push(format!(
+                "{input:?} produced {actual:?}, expected {expected:?}"
+            ));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn json_escapes_are_boundaries_only_after_odd_backslashes() -> TestResult {
+    check_fields(&[
+        ("alice@corp.test", "[REDACTED:EMAIL_1]"),
+        (r"\nalice@corp.test", r"\n[REDACTED:EMAIL_1]"),
+        (r"\ralice@corp.test", r"\r[REDACTED:EMAIL_1]"),
+        (r"\talice@corp.test", r"\t[REDACTED:EMAIL_1]"),
+        (r"\\\nalice@corp.test", r"\\\n[REDACTED:EMAIL_1]"),
+        (r"\\nalice@corp.test", r"\\[REDACTED:EMAIL_2]"),
+        ("nalice@corp.test", "[REDACTED:EMAIL_2]"),
+        (r"\u0020alice@corp.test", r"\u0020[REDACTED:EMAIL_1]"),
+        (
+            r"\n/Users/alice/project",
+            r"\n/Users/[REDACTED:USER_1]/project",
+        ),
+        (
+            r"\r\nC:\\Users\\alice\\project",
+            r"\r\nC:\\Users\\[REDACTED:USER_1]\\project",
+        ),
+        (
+            r"\t/home/alice/project",
+            r"\t/home/[REDACTED:USER_1]/project",
+        ),
+        (r"\n10.0.0.8", r"\n[REDACTED:IP_1]"),
+        (r"\n2001:db8::1", r"\n[REDACTED:IP_2]"),
+        (r"\\\t10.0.0.8", r"\\\t[REDACTED:IP_1]"),
+        (
+            r"\\n10.0.0.8 \\r2001:db8::1 \\t/Users/alice",
+            r"\\n10.0.0.8 \\r2001:db8::1 \\t/Users/alice",
+        ),
+    ])
+}
+
+#[test]
+fn logs_preserve_ip_punctuation_and_ranges() -> TestResult {
+    check_fields(&[
+        ("Connected to 10.0.0.8.", "Connected to [REDACTED:IP_1]."),
+        ("Host is 192.168.100.200.", "Host is [REDACTED:IP_2]."),
+        (
+            "Connecting to 10.0.0.8...",
+            "Connecting to [REDACTED:IP_1]...",
+        ),
+        (
+            "Range 10.0.0.1..10.0.0.254",
+            "Range [REDACTED:IP_3]..[REDACTED:IP_4]",
+        ),
+        ("10.0.0.8", "[REDACTED:IP_1]"),
+        (
+            "connect to 2001:db8::1: Connection refused",
+            "connect to [REDACTED:IP_5]: Connection refused",
+        ),
+        (
+            "2001:db8::1:\n2001:db8::1:",
+            "[REDACTED:IP_5]:\n[REDACTED:IP_5]:",
+        ),
+        ("2001:db8::", "[REDACTED:IP_6]"),
+        ("2001:db8::1:word", "2001:db8::1:word"),
+    ])
+}
+
+#[test]
+fn scoped_ipv6_zones_preserve_url_encoding_and_sentence_periods() -> TestResult {
+    check_fields(&[
+        (
+            "https://api.example.com/check?ip=2001:db8::1%26mode%3Dstrict",
+            "https://api.example.com/check?ip=[REDACTED:IP_1]%26mode%3Dstrict",
+        ),
+        ("ip=2001:db8::1%20ok", "ip=[REDACTED:IP_1]%20ok"),
+        ("2001:db8::1%en0", "[REDACTED:IP_1]%en0"),
+        ("Connected to fe80::1%en0.", "Connected to [REDACTED:IP_2]."),
+        ("fe80::1%20ok", "[REDACTED:IP_2]%20ok"),
+        ("fe80::1%en0.2...", "[REDACTED:IP_2]..."),
+        (
+            "ff01::1%eth0 ff02::1%3 ff05::1%eth0",
+            "[REDACTED:IP_3] [REDACTED:IP_4] [REDACTED:IP_5]%eth0",
+        ),
+        ("fe90::1%en0 febf::1%en0", "[REDACTED:IP_6] [REDACTED:IP_7]"),
+    ])
+}
+
+#[test]
+fn mail_wrappers_are_separate_from_unicode_and_hyphenated_addresses() -> TestResult {
+    check_fields(&[
+        ("alice@corp.test", "[REDACTED:EMAIL_1]"),
+        (
+            "Contact _alice@corp.test_ please",
+            "Contact _[REDACTED:EMAIL_1]_ please",
+        ),
+        (
+            "Contact alice@corp.test--thanks",
+            "Contact [REDACTED:EMAIL_1]--thanks",
+        ),
+        ("send(b'alice@corp.test')", "send(b'[REDACTED:EMAIL_1]')"),
+        ("curl -d'alice@corp.test'", "curl -d'[REDACTED:EMAIL_1]'"),
+        (
+            "Contact **alice@corp.test**",
+            "Contact **[REDACTED:EMAIL_1]**",
+        ),
+        (
+            "-alice@corp.test ~~alice@corp.test~~",
+            "-[REDACTED:EMAIL_1] ~~[REDACTED:EMAIL_1]~~",
+        ),
+        ("müller@firma.de", "[REDACTED:EMAIL_2]"),
+        ("✉️李四@my-corp.test!", "✉️[REDACTED:EMAIL_3]!"),
+        ("ller@firma.de", "[REDACTED:EMAIL_4]"),
+        ("first_last@my-corp.test", "[REDACTED:EMAIL_5]"),
+        ("alice@xn--bcher-kva.test", "[REDACTED:EMAIL_6]"),
+        ("alice@123-company.test", "[REDACTED:EMAIL_7]"),
+        ("alice@sub.xn--bcher-kva.test", "[REDACTED:EMAIL_8]"),
+    ])
+}
+
+#[test]
+fn file_uris_recognize_windows_drive_roots() -> TestResult {
+    check_fields(&[
+        (
+            "file:///C:/users/alice/repo",
+            "file:///C:/users/[REDACTED:USER_1]/repo",
+        ),
+        (
+            r"file:///C:\\Users\\alice\\repo",
+            r"file:///C:\\Users\\[REDACTED:USER_1]\\repo",
+        ),
+        (
+            "https://host/C:/Users/alice/repo",
+            "https://host/C:/Users/alice/repo",
+        ),
+        ("profile:///home/test", "profile:///home/test"),
+        ("cwd:/home/alice/app", "cwd:/home/[REDACTED:USER_1]/app"),
+        ("path:/Users/alice", "path:/Users/[REDACTED:USER_1]"),
+    ])
+}
+
+#[test]
+fn version_suffixes_units_and_generic_syntax_are_not_entities() -> TestResult {
+    for input in [
+        "v1.2.3.4 1.2.3.4-beta 1.2.3.4.5 1.2.3.4.foo 1.2.3.4._x",
+        "getty@tty1.service user@1000.service a@b.socket a@b.timer a@b.target a@b.mount",
+        "react@19.0.0-rc.canary",
+        "<T>::dead:beef <Vec<T>>::dead:beef",
+    ] {
+        check_fields(&[(input, input)])?;
+    }
+    Ok(())
+}
