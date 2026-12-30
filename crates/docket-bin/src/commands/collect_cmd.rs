@@ -4,8 +4,8 @@ use chrono::{SecondsFormat, Utc};
 use clap::Args;
 use docket_adapters::hash::sha256_digest;
 use docket_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, OpenCodeAdapter,
-    PolicySessionTarget, SourceAdapter, StageOptions, T3Adapter, ZedAdapter,
+    AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, HermesAdapter, OpenCodeAdapter,
+    PiAdapter, PolicySessionTarget, SourceAdapter, StageOptions, T3Adapter, ZedAdapter,
     find_heuristic_codex_match, link_sessions, stage_case,
 };
 use docket_index::{
@@ -46,6 +46,12 @@ pub struct CollectArgs {
     /// Collect a Zed agent thread by native ID.
     #[arg(long)]
     pub zed_thread: Option<String>,
+    /// Collect a Pi coding agent session by native ID.
+    #[arg(long)]
+    pub pi_session: Option<String>,
+    /// Collect a Hermes agent session by native ID.
+    #[arg(long)]
+    pub hermes_session: Option<String>,
     #[command(flatten)]
     pub plugin: super::discover_cmd::PluginArgs,
     /// Load this native session through the selected plugin.
@@ -71,12 +77,15 @@ enum SelectedSource<'a> {
     OpenCode(&'a str),
     GeminiCli(&'a str),
     Zed(&'a str),
+    Pi(&'a str),
+    Hermes(&'a str),
     Plugin(&'a str),
 }
 
 fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)> {
     const SOURCE_FLAGS: &str = "--t3-thread, --codex-thread, --claude-session, --opencode-session, \
-                                --gemini-session, --zed-thread, or --plugin-*";
+                                --gemini-session, --zed-thread, --pi-session, --hermes-session, \
+                                or --plugin-*";
     let mut selected = None;
     for candidate in [
         args.t3_thread.as_deref().map(SelectedSource::T3),
@@ -89,6 +98,8 @@ fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)>
             .as_deref()
             .map(SelectedSource::GeminiCli),
         args.zed_thread.as_deref().map(SelectedSource::Zed),
+        args.pi_session.as_deref().map(SelectedSource::Pi),
+        args.hermes_session.as_deref().map(SelectedSource::Hermes),
     ]
     .into_iter()
     .flatten()
@@ -132,6 +143,8 @@ fn resolve_linked_case(
         SelectedSource::OpenCode(id) => (Box::new(OpenCodeAdapter::new(inputs.opencode_db())), id),
         SelectedSource::GeminiCli(id) => (Box::new(GeminiCliAdapter::new(inputs.gemini_dir())), id),
         SelectedSource::Zed(id) => (Box::new(ZedAdapter::new(inputs.zed_db())), id),
+        SelectedSource::Pi(id) => (Box::new(PiAdapter::new(inputs.pi_dir())), id),
+        SelectedSource::Hermes(id) => (Box::new(HermesAdapter::new(inputs.hermes_db())), id),
         SelectedSource::Plugin(session) => {
             (Box::new(args.plugin.adapter(paths, Vec::new())?), session)
         }

@@ -6,9 +6,11 @@ mod evidence;
 pub mod gemini_cli;
 pub mod git_origin;
 pub mod hash;
+pub mod hermes;
 pub mod linker;
 pub mod opencode;
 pub mod packager;
+pub mod pi;
 pub mod plugin;
 pub mod policy_rules;
 pub mod sqlite_snapshot;
@@ -36,9 +38,11 @@ pub use git_origin::{
     CwdOriginScan, canonicalize_deepest_ancestor, collect_repo_ids_for_cwd, infer_repo_id_from_cwd,
     inspect_cwd_origins,
 };
+pub use hermes::HermesAdapter;
 pub use linker::{LinkedCase, find_heuristic_codex_match, link_sessions, make_case_id};
 pub use opencode::OpenCodeAdapter;
 pub use packager::{StageOptions, StagedCase, stage_case, validate_exclude_patterns};
+pub use pi::PiAdapter;
 pub use plugin::{PluginAdapter, PluginSandboxConfig, discover_plugin_adapters};
 pub use policy_rules::{CompiledPolicyRules, PolicySessionTarget};
 pub use sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};

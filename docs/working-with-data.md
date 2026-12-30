@@ -16,6 +16,8 @@ Start with the [synthetic walkthrough](../README.md#try-a-synthetic-session). Th
 | `opencode` | `--opencode-session ID` | `--opencode-db FILE` | Session, messages and parts exported from SQLite |
 | `gemini-cli` | `--gemini-session ID` | `--gemini-dir DIR` | Gemini CLI JSONL or legacy JSON recording |
 | `zed` | `--zed-thread ID` | `--zed-db FILE` | Agent thread exported from the Zed database |
+| `pi` | `--pi-session ID` | `--pi-dir DIR` | Pi JSONL session tree (active branch) |
+| `hermes` | `--hermes-session ID` | `--hermes-db FILE` | Session and messages exported from Hermes SQLite |
 | `plugin` | `--plugin-session ID` | `--plugin-bin PATH --plugin-name NAME`, repeatable `--plugin-input FILE` | The selected adapter's `load` response |
 
 The [default paths](../crates/docket-bin/src/paths.rs) come from the client layout. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked rollouts from your default Codex directory unless you set `--codex-dir DIR`. A recorded working directory can also lead to local Git configuration and a project policy.

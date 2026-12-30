@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 use docket_adapters::{
     AdapterError, ClaudeAdapter, CodexAdapter, CompiledPolicyRules, DiscoveredSession,
-    GeminiCliAdapter, OpenCodeAdapter, PluginAdapter, PluginSandboxConfig, PolicySessionTarget,
-    SourceAdapter, T3Adapter, ZedAdapter, discover_plugin_adapters,
+    GeminiCliAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, PluginAdapter,
+    PluginSandboxConfig, PolicySessionTarget, SourceAdapter, T3Adapter, ZedAdapter,
+    discover_plugin_adapters,
 };
 use docket_redact::{RedactionEngine, Redactor};
 use docket_spec::{ArchivePolicy, Classification};
@@ -31,6 +32,10 @@ pub enum Source {
     GeminiCli,
     /// Zed agent threads.
     Zed,
+    /// Pi coding agent sessions.
+    Pi,
+    /// Hermes agent sessions.
+    Hermes,
     /// Executable docket-adapter-* plugins on PATH.
     Plugin,
 }
@@ -56,12 +61,18 @@ pub struct SourcePaths {
     /// Read Zed agent threads from this SQLite database.
     #[arg(long, value_name = "PATH")]
     pub zed_db: Option<PathBuf>,
+    /// Read Pi coding agent sessions from this directory.
+    #[arg(long, value_name = "PATH")]
+    pub pi_dir: Option<PathBuf>,
+    /// Read Hermes agent sessions from this SQLite database.
+    #[arg(long, value_name = "PATH")]
+    pub hermes_db: Option<PathBuf>,
 }
 
 pub(super) fn reserved(name: &str) -> bool {
     matches!(
         name,
-        "t3" | "codex" | "claude" | "opencode" | "gemini-cli" | "zed"
+        "t3" | "codex" | "claude" | "opencode" | "gemini-cli" | "zed" | "pi" | "hermes"
     )
 }
 
@@ -106,6 +117,14 @@ impl SourcePaths {
     pub(super) fn zed_db(&self) -> PathBuf {
         self.zed_db.clone().unwrap_or_else(paths::default_zed_db)
     }
+    pub(super) fn pi_dir(&self) -> PathBuf {
+        self.pi_dir.clone().unwrap_or_else(paths::default_pi_dir)
+    }
+    pub(super) fn hermes_db(&self) -> PathBuf {
+        self.hermes_db
+            .clone()
+            .unwrap_or_else(paths::default_hermes_db)
+    }
 
     pub(crate) fn adapters(
         &self,
@@ -132,6 +151,12 @@ impl SourcePaths {
         }
         if wanted(Source::Zed) && (self.zed_db.is_some() || self.zed_db().is_file()) {
             adapters.push(Box::new(ZedAdapter::new(self.zed_db())));
+        }
+        if wanted(Source::Pi) && (self.pi_dir.is_some() || self.pi_dir().is_dir()) {
+            adapters.push(Box::new(PiAdapter::new(self.pi_dir())));
+        }
+        if wanted(Source::Hermes) && (self.hermes_db.is_some() || self.hermes_db().is_file()) {
+            adapters.push(Box::new(HermesAdapter::new(self.hermes_db())));
         }
         if wanted(Source::Plugin) {
             for plugin in discover_plugin_adapters() {

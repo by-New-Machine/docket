@@ -131,6 +131,8 @@ fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
             "opencode" => inputs.opencode_db.is_some(),
             "gemini-cli" => inputs.gemini_dir.is_some(),
             "zed" => inputs.zed_db.is_some(),
+            "pi" => inputs.pi_dir.is_some(),
+            "hermes" => inputs.hermes_db.is_some(),
             _ => {
                 // Health checks list installed plugins without executing third-party code.
                 sources.push(format!("plugin:{name}"));

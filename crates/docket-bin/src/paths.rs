@@ -532,3 +532,50 @@ pub fn default_zed_db() -> PathBuf {
             .join("threads.db")
     }
 }
+
+/// Default Pi coding agent sessions directory.
+#[must_use]
+pub fn default_pi_dir() -> PathBuf {
+    let non_empty_path = |var: &str| {
+        env::var_os(var)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| is_allowed_local_disk_path(dir))
+    };
+    if let Some(session_dir) = non_empty_path("PI_CODING_AGENT_SESSION_DIR") {
+        return session_dir;
+    }
+    if let Some(agent_dir) = non_empty_path("PI_CODING_AGENT_DIR") {
+        return agent_dir.join("sessions");
+    }
+    default_home_dir()
+        .join(".pi")
+        .join("agent")
+        .join("sessions")
+}
+
+/// Default Hermes agent SQLite state database.
+#[must_use]
+pub fn default_hermes_db() -> PathBuf {
+    if let Some(home) = env::var_os("HERMES_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| is_allowed_local_disk_path(dir))
+    {
+        return home.join("state.db");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| is_allowed_local_disk_path(dir))
+            .unwrap_or_else(|| default_home_dir().join("AppData").join("Local"))
+            .join("hermes")
+            .join("state.db")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        default_home_dir().join(".hermes").join("state.db")
+    }
+}

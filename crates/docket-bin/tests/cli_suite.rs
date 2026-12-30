@@ -51,6 +51,9 @@ impl CliFixture {
             .env("USERPROFILE", self.0.path())
             .env("LOCALAPPDATA", self.0.path().join("AppData").join("Local"))
             .env_remove("XDG_DATA_HOME")
+            .env_remove("PI_CODING_AGENT_SESSION_DIR")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("HERMES_HOME")
             .env("PATH", self.0.path())
             .args(["--vault-home", "home"]);
         command
@@ -172,11 +175,26 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
     documented(&docket_bin::Cli::command());
     for subcommand in ["discover", "sync", "collect", "doctor"] {
         let help = cli.run(&[subcommand, "--help"], 0)?;
-        assert!(help.contains("--gemini-dir") && help.contains("--zed-db"));
+        assert!(
+            help.contains("--gemini-dir")
+                && help.contains("--zed-db")
+                && help.contains("--pi-dir")
+                && help.contains("--hermes-db")
+        );
         if matches!(subcommand, "discover" | "sync") {
-            assert!(help.contains("- gemini-cli:") && help.contains("- zed:"));
+            assert!(
+                help.contains("- gemini-cli:")
+                    && help.contains("- zed:")
+                    && help.contains("- pi:")
+                    && help.contains("- hermes:")
+            );
         } else if subcommand == "collect" {
-            assert!(help.contains("--gemini-session") && help.contains("--zed-thread"));
+            assert!(
+                help.contains("--gemini-session")
+                    && help.contains("--zed-thread")
+                    && help.contains("--pi-session")
+                    && help.contains("--hermes-session")
+            );
         }
     }
     for name in ["bash", "fish", "zsh", "elvish", "powershell"] {
@@ -187,8 +205,12 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                 "upload-and-verify",
                 "gemini-dir",
                 "zed-db",
+                "pi-dir",
+                "hermes-db",
                 "gemini-session",
                 "zed-thread",
+                "pi-session",
+                "hermes-session",
             ]
             .iter()
             .all(|flag| output.contains(flag)),
