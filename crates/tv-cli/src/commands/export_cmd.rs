@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
-use tv_export::{ExportError, ExportFilter, ExportFormat, ExportRequest, VaultTrajectoryExporter};
+use tv_export::{
+    ExportError, ExportFilter, ExportFormat, ExportRequest, ExportSplit, SplitConfig,
+    VaultTrajectoryExporter, parse_eval_ratio,
+};
 use tv_index::SqliteIndex;
 use tv_spec::CaseId;
 
@@ -36,6 +39,12 @@ impl From<CliExportFormat> for ExportFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliExportSplit {
+    Train,
+    Eval,
+}
+
 /// Export destination, rights and case selection.
 #[derive(Debug, Args)]
 pub struct ExportArgs {
@@ -60,6 +69,15 @@ pub struct ExportArgs {
     /// Export at most this many eligible cases.
     #[arg(long)]
     pub limit: Option<u32>,
+    /// Keep one deterministic partition, grouping cases by verified repository ID.
+    #[arg(long, value_enum)]
+    pub split: Option<CliExportSplit>,
+    /// Evaluation fraction with 1 to 6 decimal places, excluding 0 and 1 (default 0.1).
+    #[arg(long, requires = "split", value_name = "DECIMAL", value_parser = parse_eval_ratio)]
+    pub eval_ratio: Option<u32>,
+    /// Seed for repository assignment (default 0).
+    #[arg(long, requires = "split", value_name = "U64")]
+    pub split_seed: Option<u64>,
     /// Grant export only if the vault has no policy.toml.
     #[arg(long)]
     pub allow_export: bool,
@@ -78,6 +96,7 @@ fn export_error(error: ExportError) -> (u8, String) {
     match error {
         ExportError::RightsViolation
         | ExportError::EmptyRightsFilter
+        | ExportError::InvalidEvalRatio
         | ExportError::UnsupportedProvenanceFormat(_)
         | ExportError::InvalidAssessments(_)
         | ExportError::InvalidTrainingReviews(_) => invalid_argument(error),
@@ -123,6 +142,18 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
     let (vault, keys) = open_primary(paths)?;
     let mut exporter = VaultTrajectoryExporter::new(index, vault, keys).with_filter(filter);
+    if let Some(split) = args.split {
+        exporter = exporter.with_split(SplitConfig {
+            split: match split {
+                CliExportSplit::Train => ExportSplit::Train,
+                CliExportSplit::Eval => ExportSplit::Eval,
+            },
+            eval_ratio_ppm: args
+                .eval_ratio
+                .unwrap_or(SplitConfig::DEFAULT_EVAL_RATIO_PPM),
+            seed: args.split_seed.unwrap_or(SplitConfig::DEFAULT_SEED),
+        });
+    }
     let assessment_source = if rlvr {
         let (records, source) = super::evidence_cmd::assessments(args.assessments)?;
         exporter = exporter.with_assessments(records);

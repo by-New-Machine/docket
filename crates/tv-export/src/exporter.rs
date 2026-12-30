@@ -21,6 +21,7 @@ use tv_vault::{
 };
 
 use crate::formats::Writer;
+use crate::split::{SplitConfig, SplitCounter, SplitSummary};
 use crate::training_review::CaseProvenance;
 use crate::{
     AssessmentSet, BoxFuture, ExportError, ExportFilter, ExportFormat, ExportReport, ExportRequest,
@@ -35,6 +36,7 @@ pub struct VaultTrajectoryExporter<I, V, K> {
     vault: V,
     key_ring: K,
     filter: ExportFilter,
+    split: Option<SplitConfig>,
     repo_veto: Option<RepoVetoFn>,
     assessments: AssessmentSet,
     training_reviews: Option<TrainingReviewSet>,
@@ -113,6 +115,7 @@ struct StagedCases {
     skipped_cases: usize,
     skipped_unassessed: usize,
     skipped_unapproved: usize,
+    split: Option<SplitSummary>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -256,10 +259,14 @@ fn validate(
     request: &ExportRequest,
     filter: &ExportFilter,
     has_training_reviews: bool,
+    split: Option<SplitConfig>,
 ) -> Result<(), ExportError> {
     request.validate()?;
     if has_training_reviews && !request.format.supports_provenance() {
         return Err(ExportError::UnsupportedProvenanceFormat(request.format));
+    }
+    if let Some(config) = split {
+        config.validate()?;
     }
     if !filter.policy_allow_export {
         return Err(ExportError::RightsViolation);
@@ -277,6 +284,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             vault,
             key_ring,
             filter: ExportFilter::default(),
+            split: None,
             repo_veto: None,
             assessments: AssessmentSet::default(),
             training_reviews: None,
@@ -287,6 +295,12 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
     #[must_use]
     pub fn with_filter(mut self, filter: ExportFilter) -> Self {
         self.filter = filter;
+        self
+    }
+
+    #[must_use]
+    pub fn with_split(mut self, config: SplitConfig) -> Self {
+        self.split = Some(config);
         self
     }
 
@@ -340,7 +354,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         candidates: &[IndexedCaseSummary],
         filter: &ExportFilter,
     ) -> Result<ExportReport, ExportError> {
-        validate(request, filter, self.training_reviews.is_some())?;
+        validate(request, filter, self.training_reviews.is_some(), self.split)?;
         let selected =
             self.select_ids(request, filter, candidates.iter().map(|case| &case.case_id))?;
         self.write_cases(request, filter, selected).await
@@ -417,7 +431,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             || filter.matches(case.repo_id.as_deref(), &case.outcome);
         // Explicit strict-binding selections must also authorize the historical card before any omission.
         if !(mode == SelectionMode::ExplicitIds && self.strict_binding(request))
-            && (filter.limit == Some(0) || !matches_summary)
+            && ((self.split.is_none() && filter.limit == Some(0)) || !matches_summary)
         {
             return Ok(());
         }
@@ -581,11 +595,14 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             ..StagedCases::default()
         };
         let mut writer = Writer::new(request.format, with_provenance, file)?;
+        let mut split = self.split.map(SplitCounter::new);
         for (case, matches_summary) in selected.cases {
             let at_limit = filter
                 .limit
                 .is_some_and(|max| staged.exported_cases >= max as usize);
-            if at_limit && !(strict_binding && mode == SelectionMode::ExplicitIds) {
+            let stop_counting = at_limit && split.is_none();
+            let explicit_strict = strict_binding && mode == SelectionMode::ExplicitIds;
+            if stop_counting && !explicit_strict {
                 break;
             }
             let manifest = if strict_binding {
@@ -616,9 +633,8 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
                     SelectionMode::ExplicitIds => return Err(ExportError::RightsViolation),
                 }
             }
-            let explicit_strict = strict_binding && mode == SelectionMode::ExplicitIds;
             // Match select(): filter-excluded cases are omitted, not counted as skipped.
-            if at_limit
+            if stop_counting
                 || !matches_summary
                 || !filter.matches(data.card.repo_id.as_deref(), &data.card.outcome)
             {
@@ -653,19 +669,26 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
                 staged.skipped_cases += 1;
                 continue;
             }
-            let bytes = self.read(&case.binding.events).await?;
-            if with_provenance {
-                data.provenance = Some(compute_provenance(
-                    &data,
-                    bytes.as_ref(),
-                    effective_classification.sensitivity(),
-                    review,
-                )?);
+            let included = split
+                .as_mut()
+                .is_none_or(|counter| counter.includes(&data.card));
+            if included && !at_limit {
+                let bytes = self.read(&case.binding.events).await?;
+                if with_provenance {
+                    data.provenance = Some(compute_provenance(
+                        &data,
+                        bytes.as_ref(),
+                        effective_classification.sensitivity(),
+                        review,
+                    )?);
+                }
+                staged.exported_events += writer.write(&data, bytes.as_ref())?;
+                staged.exported_cases += 1;
             }
-            staged.exported_events += writer.write(&data, bytes.as_ref())?;
-            staged.exported_cases += 1;
+            // Counted cases also contribute to the public report and need a final recheck.
             staged.checked.push((case, data.card.repo_id));
         }
+        staged.split = split.map(|counter| counter.summary);
         writer.finish()?;
         file.sync_all()?;
         Ok(staged)
@@ -736,6 +759,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
                 .training_reviews
                 .is_some()
                 .then_some(staged.skipped_unapproved),
+            split: staged.split,
         })
     }
 }
@@ -752,7 +776,7 @@ where
         &self,
         request: &ExportRequest,
     ) -> Result<ExportReport, ExportError> {
-        validate(request, &self.filter, self.training_reviews.is_some())?;
+        validate(request, &self.filter, self.training_reviews.is_some(), self.split)?;
         let selected = match SelectionMode::from_filter(&self.filter) {
             SelectionMode::Bulk => self.select_all(request)?,
             SelectionMode::ExplicitIds => {

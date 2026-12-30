@@ -67,6 +67,16 @@ pub fn domain_for_staged_path(rel: &SafeRelPath) -> Result<KeyDomain, VaultError
     }
 }
 
+/// Hash the concatenation of the supplied slices without allocating a combined buffer.
+#[must_use]
+pub fn blake3_hash_slices(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 pub fn blake3_of(bytes: &[u8]) -> Result<Blake3Digest, VaultError> {
     Ok(Blake3Digest::parse(
         blake3::hash(bytes).to_hex().to_string(),

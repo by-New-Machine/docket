@@ -4,6 +4,7 @@ mod binding;
 mod exporter;
 mod formats;
 mod parquet_writer;
+pub mod split;
 mod tar_writer;
 mod training_review;
 
@@ -15,6 +16,7 @@ pub use assessment::{Acceptance, Assessment, AssessmentSet, Verification};
 pub use binding::verified_evidence_manifest;
 pub use exporter::VaultTrajectoryExporter;
 use serde::Serialize;
+pub use split::{ExportSplit, SplitConfig, SplitSummary, assign_split, parse_eval_ratio};
 use thiserror::Error;
 pub use training_review::TrainingReviewSet;
 use tv_spec::{CaseId, Classification, DataRights, SpecError};
@@ -39,6 +41,11 @@ pub enum ExportError {
 
     #[error("export request must specify at least one allowed data_rights tier")]
     EmptyRightsFilter,
+
+    #[error(
+        "eval ratio must be 0 followed by a decimal point and 1 to 6 digits, with at least one nonzero digit"
+    )]
+    InvalidEvalRatio,
 
     #[error("output error: {0}")]
     Io(String),
@@ -129,6 +136,8 @@ pub struct ExportReport {
     pub skipped_unassessed: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_unapproved: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<SplitSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

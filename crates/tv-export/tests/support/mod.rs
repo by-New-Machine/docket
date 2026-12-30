@@ -66,7 +66,7 @@ impl<'a> Seed<'a> {
     pub fn open(id: &'a str) -> Self {
         Self {
             id,
-            repo: None,
+            repo: Some(id),
             rights: DataRights::OwnOpen,
             sensitivity: Sensitivity::Normal,
             revision: 1,
@@ -135,7 +135,6 @@ impl Fixture {
             outcome,
             models,
         } = seed;
-        let repo = repo.unwrap_or(id);
         let card: CaseCard = serde_json::from_value(json!({
             "case_id":id, "title":format!("Fix {id}"), "repo_id":repo, "stack":[],
             "goal":id, "outcome":outcome,"what_worked":what_worked,

@@ -88,6 +88,17 @@ Check your downstream reader against a sample. A source may label a session succ
 - Add `--with-provenance` on `sft`, `dpo`, `rlvr`, `atif-v2-jsonl`, `atif-v2-tar-zst` or `parquet` to attach `content_origin` (`user`, `assistant`, `tool`, `system`, `mixed` or `unknown`), sorted deduplicated `sources` and `models`, `sensitivity`, and `training_eligibility` (`unknown` unless backed by a review file). `parquet` appends six columns (`content_origin`, `case_content_origin`, `training_eligibility`, `provider`, `terms_reference`, `models_json`), while `atif-v2-*` places `provenance` and per-step `content_origin` under `extensions["dev.docket"]`. `atif` and `swe-bench` reject provenance flags with exit status 2, and omitting both flags leaves output byte-for-byte unchanged.
 - Add `--training-reviews FILE` (implies `--with-provenance`) to require an explicit `approved` record matching `(case_id, revision, manifest_sha256)` from a private `0600` JSONL file matching the [training review schema](../spec/schemas/training-review.schema.json). Missing, stale, `unknown` or `denied` revisions are skipped and counted in `skipped_unapproved` without consuming `--limit`. Docket never infers `provider` from client or model names. See [training-rights reviews](privacy-and-data-rights.md#export-authorization).
 
+### Split training and evaluation data
+
+Run both exports against the same verified revisions with matching filters, ratio and seed. Each nonempty repository ID on a verified card stays in one split. Cases without a repository ID are assigned individually by case ID, so check `cases_without_repo` before relying on repository isolation.
+
+```sh
+docket --json export --format sft --allow-rights own-open --allow-export --split train --output train.jsonl
+docket --json export --format sft --allow-rights own-open --allow-export --split eval --output eval.jsonl
+```
+
+With `--split`, the defaults are `--eval-ratio 0.1` and `--split-seed 0`. Use a decimal strictly between 0 and 1 with up to six fractional digits. The ratio sets each group's chance of entering evaluation. Either split can contain zero cases. The JSON `split` summary counts eligible cases and distinct repositories on both sides before `--limit` caps writes to the selected file.
+
 ## Analyze past work
 
 `docket improve cluster` groups searchable cases by recurring tags. The default minimum is two cases. Use `--repo` and `--allow-rights` to narrow the analysis. `improve propose` drafts possible fixes for a person to review. It does not edit your projects. `improve eval` measures how often training-set tags cover held-out cases. Coverage alone cannot show whether a proposed change saves time or prevents mistakes.

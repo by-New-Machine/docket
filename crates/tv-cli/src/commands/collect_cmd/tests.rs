@@ -111,6 +111,9 @@ fn atif_export_args(
     };
 
     ExportArgs {
+        split: None,
+        eval_ratio: None,
+        split_seed: None,
         assessments: None,
         with_provenance: false,
         training_reviews: None,

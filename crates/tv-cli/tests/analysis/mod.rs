@@ -408,3 +408,107 @@ fn improve_costs_cli_summarizes_searchable_cases_and_blocks_client_nda() -> Test
     cli.run(&["improve", "--allow-rights", "client-nda", "costs"], 2)?;
     Ok(())
 }
+
+#[test]
+fn export_split_requires_valid_flags_before_output() -> TestResult {
+    let cli = CliFixture::uploaded()?;
+    let base = [
+        "export",
+        "--format",
+        "sft",
+        "--output",
+        "data.jsonl",
+        "--allow-rights",
+        "own-open",
+        "--allow-export",
+    ];
+    for (flags, diagnostic) in [
+        (&["--eval-ratio", "0.1"][..], "--split"),
+        (&["--split-seed", "0"], "--split"),
+        (&["--split", "other"], "invalid value"),
+        (&["--split", "train", "--split-seed=-1"], "invalid value"),
+        (
+            &["--split", "eval", "--split-seed", "18446744073709551616"],
+            "invalid value",
+        ),
+    ] {
+        let error = cli.run(&[&base[..], flags].concat(), 2)?;
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(!cli.path("data.jsonl").exists());
+    }
+    for ratio in [
+        "",
+        "0",
+        "1",
+        "1.5",
+        "-0.1",
+        "0.000000",
+        "NaN",
+        "inf",
+        "1e-1",
+        "0.1234567",
+    ] {
+        let error = cli.run(
+            &[
+                &base[..],
+                &["--split", "train", &format!("--eval-ratio={ratio}")],
+            ]
+            .concat(),
+            2,
+        )?;
+        assert!(error.contains("invalid value"), "{error}");
+        assert!(!cli.path("data.jsonl").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn export_split_defaults_and_empty_output() -> TestResult {
+    let cli = CliFixture::uploaded()?;
+    let base = [
+        "export",
+        "--format",
+        "sft",
+        "--allow-rights",
+        "own-open",
+        "--allow-export",
+        "--output",
+    ];
+    let full = cli.json(&[&base[..], &["all"]].concat())?;
+    assert!(full.get("split").is_none());
+    let mut union = Vec::new();
+    for split in ["train", "eval"] {
+        let report = cli.json(&[&base[..], &[split, "--split", split]].concat())?;
+        let stats = &report["split"];
+        assert_eq!(stats["split"], split);
+        assert_eq!(stats["seed"], 0);
+        assert_eq!(stats["eval_ratio"], "0.1");
+        assert_eq!(stats["cases_without_repo"], 0);
+        assert_eq!(report["skipped_cases"], 0);
+        assert_eq!(report["exported_cases"], stats[format!("{split}_cases")]);
+        assert_eq!(stats["train_cases"], stats["train_repos"]);
+        assert_eq!(stats["eval_cases"], stats["eval_repos"]);
+        let bytes = fs::read(cli.path(split))?;
+        assert_eq!(bytes.is_empty(), report["exported_cases"] == 0);
+        union.extend(bytes);
+    }
+    assert_eq!(union, fs::read(cli.path("all"))?);
+    let custom = cli.json(
+        &[
+            &base[..],
+            &[
+                "custom",
+                "--split",
+                "eval",
+                "--split-seed",
+                "18446744073709551615",
+                "--eval-ratio",
+                "0.000001",
+            ],
+        ]
+        .concat(),
+    )?;
+    assert_eq!(custom["split"]["seed"], u64::MAX);
+    assert_eq!(custom["split"]["eval_ratio"], "0.000001");
+    Ok(())
+}
