@@ -36,36 +36,43 @@ pub(super) struct Stage {
 
 impl Stage {
     pub fn start(dir: TempDir, inputs: usize) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        let mut command = {
-            let mut cmd = Command::new("/usr/bin/sh");
-            cmd.args(["-c", &format!("{}{CLEANUP}", super::linux::CHECK_FDS), "sh"]);
-            cmd
-        };
-        #[cfg(target_os = "macos")]
-        let mut command = {
-            let mut cmd = super::macos::launcher();
-            cmd.args(["/bin/sh", "-c", CLEANUP, "sh"]);
-            cmd
-        };
-        command
-            .arg(dir.path())
-            .args((0..inputs).map(|i| format!("input-{i}")));
-        Self::arm(dir, command)
+        Self::arm_with(dir, |path| {
+            #[cfg(target_os = "linux")]
+            let mut command = {
+                let mut cmd = super::linux::launcher()?;
+                cmd.args(["/usr/bin/sh", "-c", CLEANUP, "sh"]);
+                cmd
+            };
+            #[cfg(target_os = "macos")]
+            let mut command = {
+                let mut cmd = super::macos::launcher();
+                cmd.args(["/bin/sh", "-c", CLEANUP, "sh"]);
+                cmd
+            };
+            command
+                .arg(path)
+                .args((0..inputs).map(|i| format!("input-{i}")));
+            Ok(command)
+        })
     }
 
-    fn arm(dir: TempDir, command: Command) -> io::Result<Self> {
+    fn arm_with(
+        dir: TempDir,
+        build: impl FnOnce(&Path) -> io::Result<Command>,
+    ) -> io::Result<Self> {
         // Relinquish recursive removal before any fallible operation. Even a
-        // failed handshake must never recursively delete a reused pathname.
+        // failed launcher check or handshake must never recursively delete a reused pathname.
         let path = dir.keep();
         let original = fs::symlink_metadata(&path)?;
-        let (owner, helper) = Self::handshake(&path, command).inspect_err(|_| {
-            if fs::symlink_metadata(&path)
-                .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino()))
-            {
-                let _ = fs::remove_dir(&path);
-            }
-        })?;
+        let (owner, helper) = build(&path)
+            .and_then(|command| Self::handshake(&path, command))
+            .inspect_err(|_| {
+                if fs::symlink_metadata(&path)
+                    .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino()))
+                {
+                    let _ = fs::remove_dir(&path);
+                }
+            })?;
         Ok(Self {
             path,
             owner,
@@ -138,9 +145,34 @@ mod tests {
             let path = dir.path().to_owned();
             let mut command = Command::new("/bin/sh");
             command.args(["-c", script]);
-            assert!(Stage::arm(dir, command).is_err());
+            assert!(Stage::arm_with(dir, |_| Ok(command)).is_err());
             assert!(!path.try_exists()?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_launcher_check_preserves_a_replacement() -> io::Result<()> {
+        let unmodified = tempfile::tempdir()?;
+        let unmodified_path = unmodified.path().to_owned();
+        assert!(Stage::arm_with(unmodified, |_| Err(io::ErrorKind::Unsupported.into())).is_err());
+        assert!(!unmodified_path.try_exists()?);
+
+        let parent = tempfile::tempdir()?;
+        let dir = tempfile::tempdir_in(&parent)?;
+        let path = dir.path().to_owned();
+        let moved = parent.path().join("moved");
+        assert!(
+            Stage::arm_with(dir, |stage_path| {
+                fs::rename(stage_path, &moved)?;
+                fs::create_dir(stage_path)?;
+                fs::write(stage_path.join("other"), b"preserved")?;
+                Err(io::ErrorKind::Unsupported.into())
+            })
+            .is_err()
+        );
+        assert!(moved.is_dir());
+        assert_eq!(fs::read(path.join("other"))?, b"preserved");
         Ok(())
     }
 
@@ -163,7 +195,7 @@ mod tests {
             ])
             .arg(&path)
             .arg(&moved);
-        assert!(Stage::arm(dir, command).is_err());
+        assert!(Stage::arm_with(dir, |_| Ok(command)).is_err());
         assert!(moved.is_dir());
         assert_eq!(std::fs::read(path.join("other"))?, b"preserved");
         Ok(())

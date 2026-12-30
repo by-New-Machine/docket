@@ -12,29 +12,37 @@ use super::cleanup::wait_bounded;
 const UNAVAILABLE: AdapterError = AdapterError::PluginSandboxUnavailable;
 const SETPRIV: &str = "/usr/bin/setpriv";
 const BWRAP: &str = "/usr/bin/bwrap";
+const PERL: &str = "/usr/bin/perl";
 const SHELL: &str = "/usr/bin/sh";
 const TRUE: &str = "/usr/bin/true";
 const WORK: &str = "/plugin";
 const ADAPTER: &str = "/plugin/adapter";
 const PATH: &str = "/usr/bin:/bin";
 
-// Bubblewrap forwards extra descriptors to its target. Check in the exec chain, where
-// close-on-exec has already run and sibling threads cannot open more descriptors.
-// The glob may list its own temporary directory fd, so check that each link still exists.
-pub(super) const CHECK_FDS: &str = r#"
-    [ -L /proc/self/fd/0 ] && [ -L /proc/self/fd/1 ] && [ -L /proc/self/fd/2 ] || exit 125
-    for path in /proc/self/fd/*; do
-        case "$path" in
-            /proc/self/fd/[012]) ;;
-            *) [ ! -L "$path" ] || exit 125 ;;
-        esac
-    done
-"#;
+// A trusted launcher closes inherited descriptors (including non-CLOEXEC pipes
+// from test runners), binds the seccomp filter pipe to fd 3, and replaces itself
+// with bubblewrap or the cleanup shell before any plugin code runs.
+const LAUNCHER: &str = include_str!("linux.pl");
 
-const EXEC: &str = r#"
-    exec 3<&0 0</dev/null
-    exec "$@"
-"#;
+fn checked_tool(tool: &str) -> io::Result<()> {
+    let resolved = fs::canonicalize(tool)?;
+    if resolved.parent() == Some(Path::new("/usr/bin")) && resolved.is_file() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+pub(super) fn launcher() -> io::Result<Command> {
+    if !Path::new("/usr/bin").is_dir() || !canonical_is("/usr/bin", "/usr/bin") {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    checked_tool(PERL)?;
+    checked_tool(SHELL)?;
+    let mut command = Command::new(PERL);
+    command.args(["-MPOSIX", "-e", LAUNCHER, "--"]);
+    Ok(command)
+}
 
 #[derive(Debug)]
 struct Runtime {
@@ -62,11 +70,8 @@ impl Runtime {
                 return Err(UNAVAILABLE);
             }
         }
-        for tool in [SETPRIV, BWRAP, SHELL, TRUE] {
-            let resolved = fs::canonicalize(tool).map_err(|_| UNAVAILABLE)?;
-            if resolved.parent() != Some(Path::new("/usr/bin")) || !resolved.is_file() {
-                return Err(UNAVAILABLE);
-            }
+        for tool in [SETPRIV, BWRAP, PERL, SHELL, TRUE] {
+            checked_tool(tool).map_err(|_| UNAVAILABLE)?;
         }
         // A recursive bind would also expose files mounted at or inside these paths,
         // even when their source is outside the allowlist.
@@ -117,10 +122,11 @@ impl Runtime {
             .args([
                 "--no-new-privs",
                 "--",
-                SHELL,
-                "-c",
-                &format!("{CHECK_FDS}{EXEC}"),
-                "sh",
+                PERL,
+                "-MPOSIX",
+                "-e",
+                LAUNCHER,
+                "--",
                 BWRAP,
             ])
             .args([
@@ -491,26 +497,66 @@ mod tests {
     }
 
     #[test]
-    fn exec_chain_rejects_an_inherited_descriptor() -> io::Result<()> {
-        let script = format!("{CHECK_FDS}{EXEC}");
-        let gate = [SHELL, "-c", &script, "sh", TRUE];
-        let clean = Command::new(SHELL)
+    fn launcher_closes_inherited_descriptors_and_rejects_other_programs() -> io::Result<()> {
+        let verify_closed = r#"
+            [ -L /proc/self/fd/0 ] && [ -L /proc/self/fd/1 ] && [ -L /proc/self/fd/2 ] || exit 11
+            [ ! -e /proc/self/fd/9 ] && [ ! -e /proc/self/fd/64 ] || exit 12
+            for path in /proc/self/fd/*; do
+                case "$path" in
+                    /proc/self/fd/[012]) ;;
+                    *) [ ! -L "$path" ] || exit 13 ;;
+                esac
+            done
+        "#;
+        let open_extra_fds = r"
+            use strict;
+            use warnings;
+            $^F = 64;
+            my $null = POSIX::open('/dev/null', POSIX::O_RDONLY);
+            die unless defined $null;
+            for my $fd (9, 64) {
+                my $dup = POSIX::dup2($null, $fd);
+                die unless defined($dup) && $dup == $fd;
+            }
+            if ($null != 9 && $null != 64) {
+                defined(POSIX::close($null)) or die;
+            }
+            exec { $ARGV[0] } @ARGV;
+            die;
+        ";
+        let cleaned = Command::new(PERL)
             .env_clear()
-            .args(&gate[1..])
+            .process_group(0)
+            .args([
+                "-MPOSIX",
+                "-e",
+                open_extra_fds,
+                "--",
+                PERL,
+                "-MPOSIX",
+                "-e",
+                LAUNCHER,
+                "--",
+                SHELL,
+                "-c",
+                verify_closed,
+                "sh",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?;
-        assert!(clean.success());
-        let inherited = Command::new(SHELL)
+        assert!(cleaned.success(), "expected clean fd set, got {cleaned}");
+
+        let rejected = launcher()?
             .env_clear()
-            .args(["-c", "exec 9</dev/null; exec \"$@\"", "sh"])
-            .args(gate)
+            .process_group(0)
+            .arg(TRUE)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?;
-        assert_eq!(inherited.code(), Some(125));
+        assert!(!rejected.success());
         Ok(())
     }
 
