@@ -4,6 +4,8 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
 ### Added
 
 - Opt-in per-case pseudonymization (`pseudonymize = true` in `policy.toml`) replacing emails, IPv4/IPv6 addresses, and Unix/Windows home usernames with consistent per-case `[REDACTED:<KIND>_N]` placeholders while preserving JSON escapes, code/URL syntax, and byte-identical default-off output ([privacy-and-data-rights.md](docs/privacy-and-data-rights.md#per-case-pseudonyms)).
@@ -18,9 +20,9 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ### Changed
 
-- **Renamed workspace crates to `docket-*` (Phase 3) and bumped version to `0.3.0`.** Internal crates moved from `crates/tv-*` to `crates/docket-*` (`docket-bin` for the CLI, `docket-daemon` for the daemon, and `docket-{spec,redact,adapters,vault,index,gateway,export,improve}` for libraries) alongside CI, release, Kani, mutants, and Dockerfile updates. On-disk `.tvpack.zst.age` CAS pack paths remain unchanged.
+- **Renamed workspace crates to `docket-*` (Phase 3) and bumped version to `0.3.0`.** Internal crates moved from `crates/tv-*` to `crates/docket-*` (`docket-bin` for the CLI, `docket-daemon` for the daemon, and `docket-{spec,redact,adapters,vault,index,gateway,export,improve}` for libraries) alongside CI, release, Kani, mutants, and Dockerfile updates.
 - **Renamed TraceVault to Docket (Phase 1).** CLI and daemon binaries are now `docket` and `docketd`, default vault home is `~/.local/share/docket`, and environment variables use the `DOCKET_*` / `DOCKETD_*` prefix (`DOCKET_HOME`, `DOCKETD_TOKEN`, `DOCKET_INSTALL_DIR`, `DOCKET_VERSION`, `DOCKET_VERIFY_ATTESTATION`, `DOCKET_LIBC`, `DOCKET_TEST_REQUIRE_SANDBOX`). Server defaults move to `/var/lib/docket`, `/var/lib/docket-secondary`, `/etc/docket/docketd.env`, user/group `docket`, and `ghcr.io/by-new-machine/docketd`.
-- **Legacy fallback policy.** `DOCKET_HOME` falls back to `TRACEVAULT_HOME`, `CASE_VAULT_HOME`, and an existing `~/.local/share/tracevault` when `~/.local/share/docket` is absent. `DOCKETD_TOKEN` falls back to `TRACEVAULTD_TOKEN` when unset. The plugin sandbox denies both `docket` and legacy `tracevault` protected vault paths. Internal Rust workspace crate names (`tv-*`) and on-disk `.tvpack.zst.age` pack files remain unchanged in Phase 1.
+- **Legacy fallback policy.** `DOCKET_HOME` falls back to `TRACEVAULT_HOME`, `CASE_VAULT_HOME`, and an existing `~/.local/share/tracevault` when `~/.local/share/docket` is absent. `DOCKETD_TOKEN` falls back to `TRACEVAULTD_TOKEN` when unset. The plugin sandbox denies both `docket` and legacy `tracevault` protected vault paths. On-disk `.tvpack.zst.age` CAS pack files remain unchanged.
 - **ATIF v2 and plugin protocol cutover.** Plugins are named `docket-adapter-*` and receive `DOCKET_PLUGIN_INPUT_COUNT` / `DOCKET_PLUGIN_INPUT_{i}`. ATIF v2 exports emit `exporter: "docket"` and `dev.docket` extensions.
 - **RLVR eligibility.** An assessment must independently verify the exact case, revision and manifest. Unassessed cases are counted and skipped. A previously nonempty selection can produce zero rows. Earlier exports remain unchanged.
 - **Plugin compatibility.** Every plugin launch requires OS isolation. Plugins receive no session files unless you [grant them explicitly](docs/plugin-protocol.md#explicit-inputs). Existing plugins that scan home directories may need changes. Windows can list plugins but refuses to run them.
