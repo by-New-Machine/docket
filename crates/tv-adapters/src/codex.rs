@@ -270,10 +270,9 @@ fn resolve_rollout_path(rollout_path: &str, codex_dir: &Path) -> Result<PathBuf,
             "refusing non-local Codex rollout path".to_owned(),
         ));
     }
-    let canonical_codex = tv_spec::strip_verbatim_disk(
-        fs::canonicalize(codex_dir)
-            .map_err(|e| AdapterError::SourceIo(format!("canonicalize codex_dir failed: {e}")))?,
-    );
+    let raw_canonical_codex = fs::canonicalize(codex_dir)
+        .map_err(|e| AdapterError::SourceIo(format!("canonicalize codex_dir failed: {e}")))?;
+    let canonical_codex = tv_spec::strip_verbatim_disk(raw_canonical_codex.clone());
     if !tv_spec::is_allowed_local_disk_path(&canonical_codex) {
         return Err(AdapterError::SourceIo(
             "refusing non-local codex_dir path".to_owned(),
@@ -317,11 +316,10 @@ fn resolve_rollout_path(rollout_path: &str, codex_dir: &Path) -> Result<PathBuf,
             continue;
         }
         if cand.is_file() {
-            let resolved = tv_spec::strip_verbatim_disk(fs::canonicalize(&cand).map_err(|e| {
-                AdapterError::SourceIo(format!("canonicalize rollout failed: {e}"))
-            })?);
-            if resolved.starts_with(&canonical_codex) {
-                return Ok(resolved);
+            let raw_resolved = fs::canonicalize(&cand)
+                .map_err(|e| AdapterError::SourceIo(format!("canonicalize rollout failed: {e}")))?;
+            if raw_resolved.starts_with(&raw_canonical_codex) {
+                return Ok(tv_spec::strip_verbatim_disk(raw_resolved));
             }
         }
     }

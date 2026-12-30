@@ -213,7 +213,12 @@ impl Store {
             return Err(failure("staged evidence changed before publication"));
         }
         let (previous, _guard) = staged?;
-        if previous.is_some() {
+        let replace = previous.is_some();
+        // Windows MoveFileExW fails with ACCESS_DENIED if the destination still
+        // has an open handle; `_guard` remains held across the rename.
+        #[cfg(windows)]
+        drop(previous);
+        if replace {
             temp.persist(&path).map_err(|e| failure(e.error))?;
         } else {
             temp.persist_noclobber(&path)
@@ -221,6 +226,8 @@ impl Store {
         }
         #[cfg(unix)]
         directory.sync_all().map_err(failure)?;
+        #[cfg(not(windows))]
+        drop(previous);
         if read(&path)?.as_deref() != Some(sealed) {
             return Err(failure("published evidence readback mismatch"));
         }
