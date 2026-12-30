@@ -1067,3 +1067,26 @@ fn windows_path_allowlist_codex_unc_and_plugin_id_hardening() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn unsupported_plugin_paths_are_refused_before_resolution() -> TestResult {
+    use tv_adapters::{AdapterError, PluginSandboxConfig};
+    for path in [
+        r"\\example.invalid\share\adapter.exe",
+        r"\\.\NUL",
+        r"C:adapter.exe",
+    ] {
+        let plugin = PluginAdapter::new("probe", PathBuf::from(path))?
+            .with_sandbox(PluginSandboxConfig::default().with_input_files([PathBuf::from(path)]));
+        assert!(matches!(
+            plugin.discover(),
+            Err(AdapterError::PluginSandboxUnavailable)
+        ));
+        assert!(matches!(
+            plugin.load_session("s1"),
+            Err(AdapterError::PluginSandboxUnavailable)
+        ));
+    }
+    Ok(())
+}

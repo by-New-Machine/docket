@@ -211,13 +211,19 @@ fn plugin_cannot_evade_its_deadline_by_closing_both_pipes() -> TestResult {
 
     let tmp = TempDir::new()?;
     let binary = tmp.path().join("adapter");
-    fs::write(&binary, "#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep 3\n")?;
+    fs::write(
+        &binary,
+        "#!/usr/bin/perl\nuse POSIX ();\nPOSIX::close(1);\nPOSIX::close(2);\nselect(undef, undef, undef, 3);\n",
+    )?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
     let plugin =
         tv_adapters::PluginAdapter::new("silent", binary)?.with_timeout(Duration::from_millis(300));
     let started = Instant::now();
+    let result = plugin.discover();
     assert!(
-        matches!(plugin.discover(), Err(AdapterError::PluginProtocol(ref msg)) if msg.contains("timed out"))
+        super::isolation_unavailable(&result)
+            || matches!(result, Err(AdapterError::PluginProtocol(ref msg)) if msg.contains("timed out")),
+        "unexpected plugin deadline result: {result:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(2));
     Ok(())

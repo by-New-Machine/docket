@@ -67,7 +67,7 @@ Use DeltaDB to collaborate live on in-progress work, and TraceVault to preserve,
 | **OpenCode** | `--opencode-session <ID>` | Read-only SQLite snapshot (`session`, `message`, `part`) |
 | **Gemini CLI** | `--gemini-session <ID>` | JSONL and legacy JSON recordings under `~/.gemini/tmp/<project>/chats/` (override the root with `--gemini-dir`) |
 | **Zed** | `--zed-thread <ID>` | Read-only SQLite snapshot of agent threads, stored as JSON or zstd-compressed JSON (override the database with `--zed-db`) |
-| **External plugin** | `--plugin-bin`, `--plugin-name`, `--plugin-session` | Executable implementing `discover` and `load <native_id>` ([spec](docs/plugin-protocol.md), [sample](examples/plugins/tracevault-adapter-sample)) |
+| **External plugin** | `--plugin-bin`, `--plugin-name`, `--plugin-session`, repeatable `--plugin-input FILE` | Isolated executable on supported macOS and Linux systems implementing `discover` and `load <native_id>` ([spec](docs/plugin-protocol.md), [sample](examples/plugins/tracevault-adapter-sample)) |
 
 TraceVault looks for Zed threads in `~/Library/Application Support/Zed/threads/threads.db` on macOS, `%LOCALAPPDATA%\Zed\threads\threads.db` on Windows (falling back to `%USERPROFILE%\AppData\Local\Zed\threads\threads.db`), and `$XDG_DATA_HOME/zed/threads/threads.db` on Linux (falling back to `~/.local/share/zed/threads/threads.db`). By default, `tracevault doctor` only checks whether the Zed database exists. Pass `--zed-db <PATH>` to check thread discovery.
 
@@ -148,7 +148,9 @@ tracevault doctor
 
 That links two source artifacts into one immutable revision with 7 redacted events and 1 offloaded blob, writes 5 encrypted CAS objects locally, reads every object back to verify integrity, clears the verified staging copy (`--purge-staging`, or run `tracevault purge-staging` later), and confirms vault health. No server is required.
 
-For daily workstation updates across all detected local agents and `PATH` plugins, use `tracevault sync --since 7d --upload --purge-staging`. Add a source filter such as `--source gemini-cli` or `--source zed` to update one client. For a single session, choose the [source flags](#supported-sources-and-dataset-exports) and set `--data-rights` accurately. The `own-open` setting above is only for the synthetic fixture.
+For daily workstation updates across all detected local agents and self-contained `PATH` plugins, use `tracevault sync --since 7d --upload --purge-staging`. Add a source filter such as `--source gemini-cli` or `--source zed` to update one client. For a single session, choose the [source flags](#supported-sources-and-dataset-exports) and set `--data-rights` accurately. The `own-open` setting above is only for the synthetic fixture.
+
+External plugins receive no session files by default. To grant a read-only copy, select a single executable with `--plugin-bin ./my-adapter --plugin-name my-tool` and pass `--plugin-input ./session.jsonl`. [Plugin isolation](docs/plugin-protocol.md#execution-requirements) is mandatory. Windows supports built-in sources only.
 
 ### 2. Search and inspect
 
@@ -252,7 +254,7 @@ TraceVault is a 10-crate pure Rust 2024 workspace with `unsafe_code = "forbid"`,
 | [Self-hosting](docs/self-hosting.md) | Deploying `tracevaultd` with systemd or Docker Compose, ZFS, Nginx TLS, replication, HTTP MCP |
 | [Plugin protocol](docs/plugin-protocol.md) | Writing a `tracevault-adapter-<name>` executable (plus [sample plugin](examples/plugins/tracevault-adapter-sample)) |
 | [Agent skill](skills/tracevault/SKILL.md) | Version-matched `SKILL.md` guide (`tracevault skills get`) for safe `search_cases` → `read_case` usage |
-| [Roadmap](docs/roadmap.md) | Shipped adapters and plans for ACP interoperability, ATIF v2.0, an offline model catalog, and sandboxed plugins |
+| [Roadmap](docs/roadmap.md) | Shipped adapters and plans for ACP interoperability, ATIF v2.0, an offline model catalog, and Windows plugin isolation |
 | [Demo tape](docs/demo.tape) | Reproducible VHS terminal recording script (`discover` → `collect` → `upload-and-verify` → `search` → `tui` → `export`) |
 | [Security](SECURITY.md) | Vulnerability reporting, split-key custody, release isolation & attestations, local hardening, scoped HTTP auth |
 | [Contributing](CONTRIBUTING.md) | Human-only contributor policy, Rust conventions, local CI, `cargo-deny`, Kani, mutation, and snapshot checks |

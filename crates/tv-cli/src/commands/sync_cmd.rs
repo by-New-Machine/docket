@@ -42,6 +42,19 @@ pub struct SyncArgs {
     pub secondary: SecondaryArgs,
 }
 
+impl SyncArgs {
+    fn adapters(&self, paths: &VaultPaths) -> CommandResult<Vec<Box<dyn SourceAdapter>>> {
+        let protected = self
+            .secondary
+            .secondary_dir
+            .iter()
+            .chain(&self.secondary.secondary_token_file)
+            .cloned()
+            .collect();
+        self.discovery.adapters(paths, protected)
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Summary {
     discovered: usize,
@@ -264,13 +277,14 @@ pub(super) async fn run(paths: &VaultPaths, args: &SyncArgs, as_json: bool) -> C
         args.secondary.validate()?;
     }
     paths.load_validated_policy().map_err(invalid_argument)?;
+    let adapters = args.adapters(paths)?;
     let _sync_lock = paths.acquire_sync_lock()?;
     initialize(paths).await?;
     let index = SqliteIndex::open(&paths.index_db).map_err(failure)?;
     let mut known = watermarks(&index)?;
     let mut summary = Summary::default();
     let mut cases = BTreeSet::new();
-    for adapter in args.discovery.inputs.adapters(args.discovery.source) {
+    for adapter in adapters {
         let sessions = discover(adapter.as_ref())?;
         summary.discovered += sessions.len();
         if !as_json {

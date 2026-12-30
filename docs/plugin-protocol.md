@@ -2,10 +2,10 @@
 
 Write a standalone executable plugin to ingest coding-agent sessions from any custom tool into TraceVault. Read this guide when implementing a plugin adapter or wiring one into `tracevault discover`, `tracevault sync`, or `tracevault collect`.
 
-> [!WARNING]
-> **Only run trusted plugins.** TraceVault provides no OS process sandbox yet (planned post-v0.2 in the [roadmap](roadmap.md)): plugins inherit the caller's environment, working directory, and operating system permissions. Keep diagnostics on stderr and never print credentials on either stream.
+> [!IMPORTANT]
+> TraceVault requires OS isolation for every plugin launch. A plugin that looked for sessions under the user's home directory now needs explicit input files. Windows can list plugin names, but cannot run them. There is no flag to bypass isolation.
 
-The [plugin adapter](../crates/tv-adapters/src/plugin.rs) spawns a fresh process per operation directly without a shell, connects stdin to `/dev/null`, and captures stdout and stderr. For a complete working reference, inspect the shipped sample plugin [`examples/plugins/tracevault-adapter-sample`](../examples/plugins/tracevault-adapter-sample).
+The [adapter](../crates/tv-adapters/src/plugin.rs) starts a separate process for each operation. The [sample plugin](../examples/plugins/tracevault-adapter-sample) emits synthetic data and needs no input files. Use TraceVault for both operations so that the isolation policy applies.
 
 ## Protocol overview
 
@@ -16,31 +16,45 @@ The [plugin adapter](../crates/tv-adapters/src/plugin.rs) spawns a fresh process
 
 ## Discovery and selection
 
-Name the executable `tracevault-adapter-<name>` (on Windows, `tracevault-adapter-<name>.exe`, `.cmd`, or `.bat`; `.exe` is recommended and takes priority over `.cmd`/`.bat`), where `<name>` matches `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli`, and `zed` for built-in adapters. On Unix, the target must be a regular file with at least one execute bit set; on Windows, only `.exe`/`.cmd`/`.bat` files in absolute local-disk `PATH` entries are discovered. File metadata follows symlinks.
+Name the executable `tracevault-adapter-<name>`. Names match `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli` and `zed` for built-in adapters. Use a stable, distinct name and `native_id`, since both affect the [case ID](../crates/tv-adapters/src/linker.rs).
 
-- **PATH auto-discovery:** [`discover_plugin_adapters`](../crates/tv-adapters/src/plugin.rs) scans directories in `PATH` order, skipping unreadable entries and non-UTF-8 filenames, keeping the first valid executable per name, and sorting results by name.
-- **Health check (`tracevault doctor`):** [Doctor](../crates/tv-cli/src/doctor.rs) skips reserved names and lists other plugins as `plugin:<name>` without executing them or enumerating their sessions.
-- **Batch discovery & sync:** [`tracevault discover`](../crates/tv-cli/src/commands/discover_cmd.rs) and [`tracevault sync`](../crates/tv-cli/src/commands/sync_cmd.rs) automatically discover non-reserved `tracevault-adapter-*` executables on `PATH` (pass `--source plugin` to target plugins alone). `discover` runs `<plugin> discover`, while `sync` discovers and loads new or updated sessions via `<plugin> load <native_id>`.
-- **Single-session collection:** Try the shipped sample plugin directly or place it on `PATH`:
+- [Automatic discovery](../crates/tv-adapters/src/plugin.rs) searches absolute local `PATH` entries in order and keeps the first executable per name. It sorts results by name. Windows recognizes `.exe`, `.cmd` and `.bat` in that priority order within each directory.
+- [Doctor](../crates/tv-cli/src/doctor.rs) reports non-reserved plugin names. It checks files and execute access without invoking any plugin.
+- [Discover](../crates/tv-cli/src/commands/discover_cmd.rs) and [sync](../crates/tv-cli/src/commands/sync_cmd.rs) scan `PATH` unless a specific source or plugin was selected. Use `--source plugin` for all plugins. Automatically selected plugins receive **zero input files**. Sync calls `load` only for eligible new or changed sessions.
+- To select exactly one executable, pass `--plugin-bin` and `--plugin-name` together. An explicit name can differ from the filename. A bare program name resolves on `PATH` only without file grants. Do not mix a plugin selection with a built-in source.
+- [Collect](../crates/tv-cli/src/commands/collect_cmd.rs) also requires `--plugin-session`. It calls `load` directly.
 
 ```sh
-examples/plugins/tracevault-adapter-sample discover
-examples/plugins/tracevault-adapter-sample load sample-001
-tracevault collect \
-  --plugin-bin examples/plugins/tracevault-adapter-sample \
-  --plugin-name sample \
-  --plugin-session sample-001
+tracevault discover --plugin-bin examples/plugins/tracevault-adapter-sample --plugin-name sample
+tracevault collect --plugin-bin examples/plugins/tracevault-adapter-sample \
+  --plugin-name sample --plugin-session sample-001
 ```
 
-[Collection](../crates/tv-cli/src/commands/collect_cmd.rs) enforces these rules:
+## Explicit inputs
 
-- `--plugin-bin`, `--plugin-name`, and `--plugin-session` are **all three required together**, and only one source selector is allowed per invocation.
-- Collection invokes `load <native_id>` directly (it does not call `discover`).
-- `--plugin-bin` accepts either a program name on `PATH` or an explicit path.
-- `--plugin-name` must match `^[a-z0-9_-]{1,48}$` independently of the binary filename. The same reserved names apply to explicit collection.
+Choose the executable by path (for example `./my-adapter`) and repeat `--plugin-input FILE` for each selected session file. This works with `discover`, `sync` and `collect`. An adapter that expects two JSONL files could be invoked as follows.
 
-> [!TIP]
-> Use a stable, distinct `--plugin-name` and `native_id`—both contribute to the [case ID](../crates/tv-adapters/src/linker.rs).
+```sh
+tracevault sync --plugin-bin ./my-adapter --plugin-name my-tool \
+  --plugin-input ./first.jsonl --plugin-input ./second.jsonl
+```
+
+The child receives `TV_PLUGIN_INPUT_COUNT=2`, `TV_PLUGIN_INPUT_0=./input-0` and `TV_PLUGIN_INPUT_1=./input-1`. Read these paths relative to the initial working directory. The launcher passes no original filename, sibling directory or host working directory. All selected files are available to **every operation on this adapter**, including discovery. Use separate invocations to keep sets of files apart. A plugin can return anything it reads in its protocol output. Grant only data it may process and archive.
+
+The [snapshot code](../crates/tv-adapters/src/plugin/sandbox/snapshot.rs) accepts up to 16 regular inputs totaling at most 128 MiB. The executable has a separate 128 MiB limit. Discovery checks the caller's execute access. Staging checks the opened executable again. Linux uses `/proc/self/fd/0` in a trusted process. macOS checks the file descriptor and verifies the named file in a pinned working directory before asking the OS to evaluate access, including ACLs. An executable symlink is allowed only without input grants.
+
+The launcher rejects directories, final input symlinks, multiply linked files, parent traversal in inputs, virtual device paths, protected vault paths and the two case-insensitive filenames `raw.agekey` and `sanitized.agekey`. It checks the identity of protected files and directories as well as their paths. The CLI excludes configured bearer token files and secondary paths supplied for this sync from input grants. Other credential filenames are not automatically recognized. Keep secrets outside the system runtime.
+
+The first operation makes private plaintext copies under the system temporary directory. Operations and clones on the same adapter reuse that snapshot. Create a new adapter to read updates. Rust callers can grant files with `PluginSandboxConfig::with_input_files` and add protected paths with `with_deny_read_paths`. Normal cleanup runs when the last clone drops. A machine crash or failure of the cleanup process can leave private copies behind. The boundary assumes a trusted OS, runtime installation and owner account.
+
+## Execution requirements
+
+- **macOS** uses [Seatbelt](../crates/tv-adapters/src/plugin/sandbox/macos.sb) through `/usr/bin/sandbox-exec`. A fixed [system Perl launcher](../crates/tv-adapters/src/plugin/sandbox/macos.pl) closes inherited descriptors. A watcher stops the active process group if the CLI disappears during execution. Runtime access covers system binaries, libraries and the Command Line Tools Python runtime. The system loader must open `/`, so the plugin can see top-level names. This does not grant access to the contents of those entries.
+- **Linux** uses [bubblewrap, seccomp and Landlock](../crates/tv-adapters/src/plugin/sandbox/linux.rs) through a fixed [system Perl launcher](../crates/tv-adapters/src/plugin/sandbox/linux.pl) that closes inherited descriptors. It requires little-endian 64-bit x86 or ARM, a merged `/usr`, `/usr/bin/perl`, `/usr/bin/bwrap`, a `setpriv` supporting the required Landlock rules (including TCP), user and other namespaces, and a working executable `/tmp`. The launcher refuses nested mounts in the runtime trees and failed isolation probes. Only the staged files, `/usr/bin`, `/usr/lib` and optional `/usr/lib64` are bound read-only. Bubblewrap terminates the worker on parent death. Restrictive outer containers can prevent launch.
+- **macOS and Linux cleanup** uses a [fixed helper](../crates/tv-adapters/src/plugin/sandbox/cleanup.rs) with the system shell, `/bin/rm` and `/bin/rmdir`. It must signal readiness before copying starts. The helper owns one snapshot across calls and clones. When its private connection to the caller closes, it removes only generated names from its working directory and attempts to remove the empty directory. It never removes a directory tree recursively. This assumes other processes running as the same user do not race the final empty-directory removal.
+- **Windows and other targets** refuse execution. Built-in adapters remain independent of the plugin launcher.
+
+Standard input is empty. The launcher clears the parent environment and sets the runtime search path, locale, Python safety options and input variables. The OS policy denies network access, new child processes and writes to host files. Use a single-process plugin. Scripts must use an interpreter available in the runtime. An `exec` can replace the process. Commands that fork helpers or start worker threads may fail. Plugin arguments are passed as separate values, never interpolated into launcher code.
 
 ## `discover`
 
@@ -161,8 +175,7 @@ The adapter [normalizes](../crates/tv-adapters/src/codex.rs) `repo_id` from a re
 | Constraint | Limit / default | Behavior |
 | --- | --- | --- |
 | **stdout** | `32 MiB` per invocation | Hard cap across the entire response. Exceeding it terminates the plugin and fails the call, including for multi-line `discover` output. |
-| **stderr** | `64 KiB` captured | Capture stops at `64 KiB`. A nonzero exit fails the call; the CLI replaces raw plugin error text with a generic diagnostic so stderr cannot leak sensitive input. Keep diagnostics concise and free of private information. |
-| **Timeout & process groups** | `30 seconds` (default) | On Unix, each plugin runs in its own process group (`process_group(0)`). Stdout and stderr are received over channels with `recv_timeout` against a single overall deadline, so even a fast-exiting child whose background descendant keeps pipes open cannot hang the adapter. On timeout or error, the adapter sends `SIGKILL` to the entire Unix process group (`kill -KILL -- -<pid>`), or on Windows invokes `taskkill.exe /T /F /PID <pid>` from `SystemRoot\System32`, then kills and reaps the direct child. Rust callers can override the deadline via `PluginAdapter::with_timeout`; there is no CLI override. |
+| **stderr** | No retained bytes | The adapter drains and discards diagnostics. The library and CLI report a safe error category for invalid output or a nonzero exit. Never put secrets in either stream. |
+| **Timeout** | 30 seconds per operation | The deadline starts before preparation and covers both pipes and process exit. Blocking filesystem preparation and cleanup can extend elapsed time. Rust callers can use `PluginAdapter::with_timeout`. |
 
-> [!NOTE]
-> Even with process-group cleanup on timeout, well-behaved plugins should still close inherited pipes or avoid leaving detached background descendants so `discover` and `load` finish promptly without waiting for the 30-second deadline.
+On failure with a live process, the adapter sends `SIGTERM` to the private Unix process group. After up to 100 ms of grace it sends `SIGKILL`, reaps the direct child and bounds the wait for pipe readers. Isolation setup failures never trigger a retry with fewer restrictions. A refused input or unavailable sandbox is distinct from a malformed plugin response.

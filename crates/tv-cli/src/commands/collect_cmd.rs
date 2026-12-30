@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use clap::Args;
 use serde_json::json;
 use tv_adapters::hash::sha256_digest;
 use tv_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, OpenCodeAdapter, PluginAdapter,
+    AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, OpenCodeAdapter,
     PolicySessionTarget, SourceAdapter, StageOptions, T3Adapter, ZedAdapter,
     find_heuristic_codex_match, link_sessions, stage_case,
 };
@@ -47,12 +46,8 @@ pub struct CollectArgs {
     /// Collect a Zed agent thread by native ID.
     #[arg(long)]
     pub zed_thread: Option<String>,
-    /// Run this adapter executable for plugin collection.
-    #[arg(long)]
-    pub plugin_bin: Option<PathBuf>,
-    /// Identify the plugin source in this archive.
-    #[arg(long)]
-    pub plugin_name: Option<String>,
+    #[command(flatten)]
+    pub plugin: super::discover_cmd::PluginArgs,
     /// Load this native session through the selected plugin.
     #[arg(long)]
     pub plugin_session: Option<String>,
@@ -76,11 +71,7 @@ enum SelectedSource<'a> {
     OpenCode(&'a str),
     GeminiCli(&'a str),
     Zed(&'a str),
-    Plugin {
-        bin: &'a Path,
-        name: &'a str,
-        session: &'a str,
-    },
+    Plugin(&'a str),
 }
 
 fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)> {
@@ -109,34 +100,30 @@ fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)>
         }
         selected = Some(candidate);
     }
-    let plugin_any =
-        args.plugin_bin.is_some() || args.plugin_name.is_some() || args.plugin_session.is_some();
-    if plugin_any {
+    if args.plugin.selected() || args.plugin_session.is_some() {
         if selected.is_some() {
             return Err(invalid_argument(format!(
                 "specify only one source flag at a time ({SOURCE_FLAGS})"
             )));
         }
-        let (Some(bin), Some(name), Some(session)) = (
-            args.plugin_bin.as_deref(),
-            args.plugin_name.as_deref(),
+        let (Some(_), Some(_), Some(session)) = (
+            &args.plugin.binary,
+            &args.plugin.name,
             args.plugin_session.as_deref(),
         ) else {
             return Err(invalid_argument(
                 "plugin collection requires --plugin-bin, --plugin-name, and --plugin-session",
             ));
         };
-        if super::discover_cmd::reserved(name) {
-            return Err(invalid_argument(
-                "plugin name is reserved for a built-in adapter",
-            ));
-        }
-        selected = Some(SelectedSource::Plugin { bin, name, session });
+        selected = Some(SelectedSource::Plugin(session));
     }
     selected.ok_or_else(|| invalid_argument(format!("specify one source: {SOURCE_FLAGS}")))
 }
 
-fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, (u8, String)> {
+fn resolve_linked_case(
+    paths: &VaultPaths,
+    args: &CollectArgs,
+) -> Result<tv_adapters::LinkedCase, (u8, String)> {
     let inputs = &args.inputs;
     let (source, id): (Box<dyn SourceAdapter>, &str) = match select_source(args)? {
         SelectedSource::T3(id) => (Box::new(T3Adapter::new(inputs.t3_db())), id),
@@ -145,13 +132,9 @@ fn resolve_linked_case(args: &CollectArgs) -> Result<tv_adapters::LinkedCase, (u
         SelectedSource::OpenCode(id) => (Box::new(OpenCodeAdapter::new(inputs.opencode_db())), id),
         SelectedSource::GeminiCli(id) => (Box::new(GeminiCliAdapter::new(inputs.gemini_dir())), id),
         SelectedSource::Zed(id) => (Box::new(ZedAdapter::new(inputs.zed_db())), id),
-        SelectedSource::Plugin { bin, name, session } => (
-            Box::new(
-                PluginAdapter::new(name, bin.to_path_buf())
-                    .map_err(|_| invalid_argument("invalid adapter plugin name"))?,
-            ),
-            session,
-        ),
+        SelectedSource::Plugin(session) => {
+            (Box::new(args.plugin.adapter(paths, Vec::new())?), session)
+        }
     };
     load_linked_case(source.as_ref(), id, inputs, args.heuristic_link, false)
         .map_err(LoadCaseError::into_collect_command)
@@ -270,7 +253,7 @@ pub(super) async fn cmd_collect(
     as_json: bool,
 ) -> Result<String, (u8, String)> {
     paths.load_validated_policy().map_err(invalid_argument)?;
-    let linked = resolve_linked_case(args)?;
+    let linked = resolve_linked_case(paths, args)?;
     load_effective_repo_policy(&linked).map_err(invalid_argument)?;
     initialize(paths).await?;
     let index = SqliteIndex::open(&paths.index_db).map_err(failure)?;
