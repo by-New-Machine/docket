@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -291,10 +289,5 @@ impl TrainingReviewRecord {
             validate_terms_reference(terms)?;
         }
         Ok(())
-    }
-
-    #[must_use]
-    pub const fn schema_title() -> Cow<'static, str> {
-        Cow::Borrowed("TrainingReviewRecord")
     }
 }

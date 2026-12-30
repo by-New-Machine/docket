@@ -304,6 +304,7 @@ fn training_review_parser_binds_records_and_rejects_malformed_input_without_echo
         format!(r#"{base},"training_eligibility":"{canary}"}}"#),
         format!(r#"{base},"training_eligibility":null}}"#),
         format!(r#"{base},"training_eligibility":{{"approved":null}}}}"#),
+        format!(r#"{base},"training_eligibility":"denied","training_eligibility":"approved"}}"#),
         format!(r#"{base},"unexpected":"{canary}"}}"#),
         format!(r#"{base},"provider":"UPPER-{canary}"}}"#),
         format!(r#"{base},"provider":""}}"#),
@@ -1029,5 +1030,141 @@ async fn non_rlvr_training_reviews_enforces_staging_identity_checks() -> Result 
     assert!(matches!(err, Err(ExportError::Io(_))));
     assert!(!req.output_path.exists());
     assert!(!parent.with_extension("old").join("export.jsonl").exists());
+    Ok(())
+}
+
+struct DowngradedRightsIndex {
+    index: SqliteIndex,
+}
+
+impl IndexReader for DowngradedRightsIndex {
+    fn search_fts(
+        &self,
+        query: &tv_index::SearchQuery,
+    ) -> std::result::Result<Vec<tv_index::SearchHit>, tv_index::IndexError> {
+        self.index.search_fts(query)
+    }
+
+    fn search_events(
+        &self,
+        query: &tv_index::EventSearchQuery,
+    ) -> std::result::Result<Vec<tv_index::EventSearchHit>, tv_index::IndexError> {
+        self.index.search_events(query)
+    }
+
+    fn get_case(
+        &self,
+        id: &CaseId,
+    ) -> std::result::Result<Option<tv_index::IndexedCaseSummary>, tv_index::IndexError> {
+        let mut case = self.index.get_case(id)?;
+        if let Some(record) = &mut case {
+            record.classification =
+                tv_spec::Classification::new(DataRights::OwnOpen, Sensitivity::Normal);
+        }
+        Ok(case)
+    }
+
+    fn get_revision(
+        &self,
+        id: &CaseId,
+        revision: Option<RevisionNumber>,
+    ) -> std::result::Result<Option<tv_index::IndexedRevisionRecord>, tv_index::IndexError> {
+        let mut rev = self.index.get_revision(id, revision)?;
+        if let Some(record) = &mut rev {
+            let downgraded = tv_spec::Classification::new(DataRights::OwnOpen, Sensitivity::Normal);
+            record.classification = downgraded;
+            record.original_classification = downgraded;
+        }
+        Ok(rev)
+    }
+}
+
+#[tokio::test]
+async fn ratcheted_manifest_rights_override_downgraded_index_across_formats() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    fixture
+        .seed(Seed {
+            rights: DataRights::OwnPrivate,
+            ..Seed::open(PRIVATE)
+        })
+        .await?;
+    let reviews = parse_reviews(&[bound_review(
+        &fixture,
+        PRIVATE,
+        1,
+        TrainingEligibility::Approved,
+        None,
+        None,
+    )?])?;
+    let cases = fixture.index.list_cases(10)?;
+    let exporter = VaultTrajectoryExporter::new(
+        DowngradedRightsIndex {
+            index: fixture.index,
+        },
+        fixture.vault,
+        fixture.keys,
+    )
+    .with_training_reviews(reviews);
+
+    // SFT must emit own_private from the verified manifest, not downgraded own_open.
+    let sft_req = provenance_request(&dir, "ratcheted.sft.jsonl", ExportFormat::SftJsonl);
+    exporter
+        .export_filtered(&sft_req, &cases, &explicit(PRIVATE)?)
+        .await?;
+    let sft_row: Value = serde_json::from_slice(&fs::read(&sft_req.output_path)?)?;
+    assert_eq!(sft_row["data_rights"], "own_private");
+
+    // Parquet must emit own_private on every row.
+    let pq_req = provenance_request(&dir, "ratcheted.parquet", ExportFormat::Parquet);
+    exporter
+        .export_filtered(&pq_req, &cases, &explicit(PRIVATE)?)
+        .await?;
+    let (_, pq_rows) = read_parquet_schema_and_strings(&pq_req.output_path)?;
+    assert_eq!(pq_rows.len(), 2);
+    assert!(
+        pq_rows
+            .iter()
+            .all(|row| row["data_rights"].as_deref() == Some("own_private"))
+    );
+
+    // ATIF v2 JSONL must emit own_private inside dev.docket metadata.
+    let atif_req = provenance_request(&dir, "ratcheted.atif.jsonl", ExportFormat::AtifV2Jsonl);
+    exporter
+        .export_filtered(&atif_req, &cases, &explicit(PRIVATE)?)
+        .await?;
+    let atif_lines: Vec<Value> = fs::read_to_string(&atif_req.output_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(
+        atif_lines[1]["trajectory"]["extensions"]["dev.docket"]["data_rights"],
+        "own_private"
+    );
+
+    // ATIF v2 tar.zst must also emit own_private.
+    let tar_req = provenance_request(&dir, "ratcheted.atif.tar.zst", ExportFormat::AtifV2TarZst);
+    exporter
+        .export_filtered(&tar_req, &cases, &explicit(PRIVATE)?)
+        .await?;
+    let tar_bytes = zstd::stream::decode_all(fs::read(&tar_req.output_path)?.as_slice())?;
+    let tar_text = String::from_utf8_lossy(&tar_bytes);
+    assert!(tar_text.contains(r#""data_rights":"own_private""#));
+    assert!(!tar_text.contains(r#""data_rights":"own_open""#));
+
+    // Only own_open allowed must reject the own_private manifest even with downgraded index.
+    let open_only = ExportRequest {
+        format: ExportFormat::SftJsonl,
+        output_path: dir.path().join("open-only.jsonl"),
+        allowed_rights: vec![DataRights::OwnOpen],
+        with_provenance: true,
+    };
+    assert!(matches!(
+        exporter
+            .export_filtered(&open_only, &cases, &explicit(PRIVATE)?)
+            .await,
+        Err(ExportError::RightsViolation)
+    ));
+    assert!(!open_only.output_path.exists());
     Ok(())
 }

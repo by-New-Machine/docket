@@ -260,6 +260,31 @@ fn cli_rejects_unsafe_or_malformed_training_reviews_without_echoing_canary() -> 
         fs::rename(cli.path("reviews.jsonl"), cli.path("symlink.jsonl"))?;
         fs::hard_link(cli.path("original.jsonl"), cli.path("reviews.jsonl"))?;
         let _ = cli.run(&base_args, 2)?;
+
+        // Named pipe (FIFO) must be rejected without blocking on open/read.
+        let fifo = cli.path("fifo.jsonl");
+        let status = std::process::Command::new("mkfifo")
+            .args(["-m", "0600"])
+            .arg(&fifo)
+            .status()?;
+        assert!(status.success(), "mkfifo failed: {status}");
+        let _ = cli.run(
+            &[
+                "export",
+                "--format",
+                "sft",
+                "--output",
+                "out.jsonl",
+                "--allow-rights",
+                "own-open",
+                "--allow-export",
+                "--case-id",
+                CASE,
+                "--training-reviews",
+                "fifo.jsonl",
+            ],
+            2,
+        )?;
     }
     assert!(!cli.path("out.jsonl").exists());
     Ok(())

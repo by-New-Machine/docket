@@ -101,7 +101,8 @@ impl PrivateJsonlSource {
         if self.unchanged() {
             Ok(())
         } else {
-            Err(failure(format!("{} file changed, retry", self.label)))
+            let name = self.label.strip_suffix('s').unwrap_or(self.label);
+            Err(failure(format!("{name} file changed, retry")))
         }
     }
 }

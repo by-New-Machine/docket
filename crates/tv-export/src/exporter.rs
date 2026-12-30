@@ -537,6 +537,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         let classification = manifest.map_or(case.classification, |m| {
             case.classification.ratchet(m.classification())
         });
+        data.rights = classification.data_rights();
         let allow_export = manifest.is_none_or(CaseManifest::allow_export);
         let rights_allowed = !request
             .allowed_rights
