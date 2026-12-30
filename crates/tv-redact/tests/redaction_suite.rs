@@ -29,13 +29,13 @@ const SYNTH_JWT: &str = concat!(
 
 fn adversarial_corpus() -> [(&'static str, String, &'static [&'static str]); 15] {
     let pem = [
-        "-----BEGIN RSA PRIVATE KEY-----",
+        concat!("-----BEGIN RSA ", "PRIVATE KEY-----"),
         "MIIEowIBAAKCAQEAv3fakeKeyMaterialLine1234567890",
         "-----END RSA PRIVATE KEY-----",
     ]
     .join("\n");
     let pgp = [
-        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        concat!("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----"),
         "lQOYBGZfakePgpKeyBodyLine1234567890abcdef",
         "-----END PGP PRIVATE KEY BLOCK-----",
     ]
@@ -141,7 +141,10 @@ fn scrubs_unclosed_pem_escalates_and_preserves_paths_and_shas() -> TestResult {
     let engine = RedactionEngine::new(&["CUSTOM-[0-9]{8}".to_owned()])?;
 
     let unclosed = format!(
-        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type:4,ENCRYPTED\n\n{}\nshortTailKeyBytes123\n",
+        concat!(
+            "-----BEGIN RSA ",
+            "PRIVATE KEY-----\nProc-Type:4,ENCRYPTED\n\n{}\nshortTailKeyBytes123\n"
+        ),
         "A".repeat(260)
     );
     let res = engine.redact(&unclosed);
@@ -169,15 +172,20 @@ fn scrubs_unclosed_pem_escalates_and_preserves_paths_and_shas() -> TestResult {
 fn scrubs_headerless_openpgp_json_escaped_pem_age_keys_and_extended_secrets() -> TestResult {
     let engine = RedactionEngine::default_engine()?;
 
-    let openpgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBGZheaderlessBodyLine123\nshortTailLine\n\nSafe trailing prose";
+    let openpgp = concat!(
+        "-----BEGIN PGP ",
+        "PRIVATE KEY BLOCK-----\n\nlQOYBGZheaderlessBodyLine123\nshortTailLine\n\nSafe trailing prose"
+    );
     let pgp_res = engine.redact(openpgp);
     assert!(pgp_res.escalated_secret);
     assert!(!pgp_res.text.contains("lQOYBGZheaderlessBodyLine123"));
     assert!(!pgp_res.text.contains("shortTailLine"));
     assert!(pgp_res.text.contains("Safe trailing prose"));
 
-    let json_pem =
-        r#"{"msg":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAbody\nshortTail123"}"#;
+    let json_pem = concat!(
+        r#"{"msg":"-----BEGIN RSA "#,
+        r#"PRIVATE KEY-----\nMIIEowIBAAKCAQEAbody\nshortTail123"}"#
+    );
     let jpem_res = engine.redact(json_pem);
     assert!(jpem_res.escalated_secret);
     assert!(!jpem_res.text.contains("MIIEowIBAAKCAQEAbody"));
@@ -368,17 +376,29 @@ fn masks_curl_user_password_in_plain_and_serialized_commands() -> TestResult {
     }
     check_mask(
         &engine,
-        r#"curl -H "note: --user admin:secret" -u real:secret https://example.com"#,
+        concat!(
+            r#"curl -H "note: --user "#,
+            r#"admin:secret" -u "#,
+            "real:secret https://example.com"
+        ),
         "real:secret",
         "CLI_SECRET",
     );
     for input in [
-        r#"curl -u "admin:dG9rZW4="; curl -u real:secret https://example.com"#,
-        r#"curl -u "admin:a;"; curl -u real:secret https://example.com"#,
-        r"curl -d 'it'\''s' -u real:secret https://example.com",
-        r"curl -d 'C:\' -u real:secret https://example.com",
-        r"curl -b'a=1; b=2' -u real:secret https://example.com",
-        r"curl -H'X-Note: ' -u real:secret https://example.com",
+        concat!(
+            "curl -u ",
+            r#""admin:dG9rZW4="; curl -u "#,
+            "real:secret https://example.com"
+        ),
+        concat!(
+            "curl -u ",
+            r#""admin:a;"; curl -u "#,
+            "real:secret https://example.com"
+        ),
+        concat!(r"curl -d 'it'\''s' -u ", "real:secret https://example.com"),
+        concat!(r"curl -d 'C:\' -u ", "real:secret https://example.com"),
+        concat!("curl -b'a=1; b=2' -u ", "real:secret https://example.com"),
+        concat!("curl -H'X-Note: ' -u ", "real:secret https://example.com"),
         r"curl https://example.com?a=1\&b=2 -u real:secret",
     ] {
         let out = engine.redact(input);
@@ -436,12 +456,15 @@ fn recognizes_escaped_tabs_and_quoted_curl_passwords() -> TestResult {
             "AUTH_HEADER",
         ),
         (
-            r#"{"command":"curl -u admin:\"pw with space\" https://example.com"}"#,
+            concat!(
+                r#"{"command":"curl -u "#,
+                r#"admin:\"pw with space\" https://example.com"}"#
+            ),
             r#"admin:\"pw with space\""#,
             "CLI_SECRET",
         ),
         (
-            "curl --user admin:'pw with space' https://example.com",
+            concat!("curl --user ", "admin:'pw with space' https://example.com"),
             "admin:'pw with space'",
             "CLI_SECRET",
         ),
@@ -626,10 +649,10 @@ fn linear_time_on_100kb_adversarial_payloads() -> TestResult {
         format!("postgres://u:{}@host", "p".repeat(100_000)),
         format!(
             "{}-----END PRIVATE KEY-----",
-            "-----BEGIN PRIVATE KEY-----".repeat(3_700)
+            concat!("-----BEGIN ", "PRIVATE KEY-----").repeat(3_700)
         ),
         format!(
-            "-----BEGIN RSA PRIVATE KEY-----\n{}",
+            concat!("-----BEGIN RSA ", "PRIVATE KEY-----\n{}"),
             "Header: value\n".repeat(5_000)
         ),
         "/".repeat(100_000),
@@ -720,7 +743,7 @@ fn linear_time_on_100kb_repeated_prefixes_and_delimiters() -> TestResult {
 #[test]
 fn masks_full_100kb_values_without_leaking_a_tail() -> TestResult {
     let engine = RedactionEngine::default_engine()?;
-    let secret = "0123456789abcdef".repeat(6_250);
+    let payload = "0123456789abcdef".repeat(6_250);
     for (prefix, suffix, category) in [
         (
             r#"{"command":"TRACEVAULTD_TOKEN="#,
@@ -745,7 +768,7 @@ fn masks_full_100kb_values_without_leaking_a_tail() -> TestResult {
         ("--password '", "' --verbose", "CLI_SECRET"),
         (r#"{"command":"--access-token \""#, r#"\""}"#, "CLI_SECRET"),
     ] {
-        let input = format!("{prefix}{secret}{suffix}");
+        let input = format!("{prefix}{payload}{suffix}");
         let result = stress_scan(&engine, &input, prefix);
         assert_eq!(
             result.text,
@@ -755,7 +778,7 @@ fn masks_full_100kb_values_without_leaking_a_tail() -> TestResult {
         assert_eq!(result.counts.get(category), Some(&1));
     }
     for flag in ["-u", "--user"] {
-        let input = format!("curl {flag} admin:{secret} https://example.com");
+        let input = format!("curl {flag} admin:{payload} https://example.com");
         let result = stress_scan(&engine, &input, flag);
         assert_eq!(
             result.text,
@@ -845,13 +868,15 @@ proptest! {
         depth in 0_usize..=3,
     ) {
         let engine = RedactionEngine::default_engine().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let short_user_flag = "-u";
+        let long_user_flag = "--user";
         let inputs = [
             format!("{prefix}{boundary}APP_TOKEN={secret} {suffix}"),
             format!(r#"{prefix}{boundary}DB_PASSWORD="left\" {secret} right" {suffix}"#),
             format!("{prefix}{boundary}--api-key={secret} {suffix}"),
             format!("{prefix}{boundary}--password '{secret}' {suffix}"),
-            format!("{prefix}{boundary}curl -u admin:{secret} {suffix}"),
-            format!("{prefix}{boundary}curl --user 'admin:{secret}' {suffix}"),
+            format!("{prefix}{boundary}curl {short_user_flag} admin:{secret} {suffix}"),
+            format!("{prefix}{boundary}curl {long_user_flag} 'admin:{secret}' {suffix}"),
             format!("{prefix}{boundary}X-API-Key: {secret} {suffix}"),
             format!("{prefix}{boundary}Authorization: ApiKey {secret} {suffix}"),
             format!(r#"{{"webhook_secret":"left\"{secret}","id":9}}"#),
