@@ -88,6 +88,13 @@ fn golden_fixture_parity_matches_manifest_events_card_and_blobs() -> TestResult 
     let t3 = T3Adapter::new(t3_db.clone());
     let codex = CodexAdapter::new(codex_dir.clone());
 
+    assert!(
+        t3.discover()?
+            .into_iter()
+            .chain(codex.discover()?)
+            .all(|item| item.cwd.is_none()),
+        "The README demo must not look up a project on the host during discovery"
+    );
     let t3_session = t3.load_session("t3:fixture-0001")?;
     assert_eq!(
         t3_session.linked_native_ids,
@@ -97,6 +104,10 @@ fn golden_fixture_parity_matches_manifest_events_card_and_blobs() -> TestResult 
         )]
     );
     let codex_session = codex.load_session("00000000-0000-4000-8000-000000000001")?;
+    assert!(
+        t3_session.cwd.is_none() && codex_session.cwd.is_none(),
+        "Keep both demo sessions free of host paths that can load a real project policy"
+    );
     assert_eq!(codex_session.outcome, "success");
     let linked = link_sessions(t3_session, vec![codex_session], LinkConfidence::Exact)?;
 

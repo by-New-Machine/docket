@@ -321,11 +321,13 @@ fn build_trajectory(
     let mut steps: Vec<AtifStep> = Vec::new();
     let mut pending_calls: HashMap<String, Option<(usize, usize)>> = HashMap::new();
     let mut primary_source: Option<String> = None;
+    let mut total_tool_calls = 0;
 
     let event_count = data.events(reader, |event| {
         if primary_source.is_none() && !event.source.is_empty() {
             primary_source = Some(event.source.clone());
         }
+        total_tool_calls += u64::from(event.is_tool_invocation());
         push_event(event, &mut steps, &mut pending_calls);
         Ok(())
     })?;
@@ -346,7 +348,7 @@ fn build_trajectory(
             final_metrics: AtifFinalMetrics {
                 total_steps,
                 total_events: event_count,
-                total_tool_calls: card.metrics.tool_calls,
+                total_tool_calls,
                 duration_sec: card.metrics.duration_sec,
                 total_tokens: card.metrics.total_tokens,
             },

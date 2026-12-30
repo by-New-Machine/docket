@@ -39,6 +39,7 @@ use crate::doctor::{CheckStatus, run_with_sources};
 use crate::paths::{VaultPaths, initialize};
 use crate::tui::run_interactive_tui;
 pub(crate) use discover_cmd::adapter_error;
+pub(crate) use evidence_cmd::checked_recent_links;
 
 /// Archive coding sessions, verify encrypted backups and search sanitized cases.
 #[derive(Debug, Parser)]

@@ -1,18 +1,19 @@
 # Architecture
 
-This guide covers TraceVault 0.2.0's process boundaries, crate ownership, revision lifecycle, on-disk layouts, and daemon HTTP interface. Read it to trace a session from a client database to a verified CAS revision, or to decide which files and keys belong on a server.
+This guide describes the current source tree. Start with [working with data](working-with-data.md) for user workflows. A workstation keeps the local index and keys. The primary object store can be local or remote. Only a separate, explicitly provisioned server index can provide remote search.
 
 ## Processes and trust boundaries
 
-TraceVault splits work across two independent binaries: **`tracevault`** (workstation CLI) and **`tracevaultd`** (server daemon).
+The workstation runs **`tracevault`**. The optional **`tracevaultd`** daemon receives encrypted objects. The diagram shows alternative destinations for those objects.
 
 ```mermaid
 flowchart TD
     subgraph Workstation ["Workstation — tracevault (raw + sanitized keys)"]
         client["Client databases and plugins"] --> adapters["Adapters, exclusions and linker"]
-        adapters --> staging["Private plaintext staging"]
-        adapters --> redact["Redaction gate"]
-        redact --> index["Card + SQLite/FTS5 index"]
+        adapters -->|"raw artifacts"| staging["Private plaintext staging"]
+        adapters --> redact["Redaction and card distillation"]
+        redact -->|"sanitized files"| staging
+        redact --> index["Plaintext SQLite and bounded FTS5 indexes"]
         staging -->|"upload-and-verify (local FS, HTTP, OpenDAL)"| pcas["Primary CAS (raw + sanitized)"]
         pcas -->|"replicate (local FS or HTTP)"| scas["Secondary CAS"]
         index --> gw["Read gateway (sanitized key only)"]
@@ -28,13 +29,14 @@ flowchart TD
         dgw --> dmcp["Streamable HTTP MCP (/mcp)"]
     end
 
-    staging -.->|"--vault-url / config.toml"| http
+    staging -.->|"encrypted by CLI before transfer"| http
+    index -.->|"separate snapshot for MCP"| dgw
     pcas -.->|"--secondary-url"| http
 ```
 
 - **Local, HTTP, and cloud backends in the CLI.** The [CLI](../crates/tv-cli/src/commands/mod.rs) talks directly to a local `LocalFsVault` by default, to a remote `tracevaultd` over HTTPS via [`HttpVaultBackend`](../crates/tv-vault/src/http_backend.rs) (`--vault-url`, `--secondary-url`, or `<vault_home>/config.toml`), or to feature-gated OpenDAL cloud stores (`s3`, `webdav`, `gdrive`) configured in [`<vault_home>/config.toml`](../crates/tv-cli/src/backend/config.rs).
 - **No server-side indexing.** Uploading ciphertext to `tracevaultd` does not create or update a search index. Serving HTTP MCP still requires pushing a standalone `index.sqlite` snapshot to the server.
-- **Narrow read key in the CLI.** Even though collection, verification, and scrub can load both keys, the CLI's read gateway only ever loads `sanitized.agekey`.
+- **Read path.** The gateway receives only the sanitized key. This limits its API. A process with direct filesystem access under the workstation account can still read plaintext files or keys. See [key custody](../SECURITY.md#split-key-custody).
 
 > [!IMPORTANT]
 > **Build `tv-cli` and `tv-daemon` in separate Cargo invocations.** Only `tv-cli` enables `tv-vault/raw-custody`. Building both workspace members in a single `cargo build` can pull raw-key code into `tracevaultd` through Cargo feature unification.
@@ -63,22 +65,27 @@ flowchart TD
 
 ## From session to revision
 
-The Tier-1 read-only adapters are `T3Adapter`, `CodexAdapter`, `ClaudeAdapter`, `OpenCodeAdapter`, [`GeminiCliAdapter`](../crates/tv-adapters/src/gemini_cli.rs), and [`ZedAdapter`](../crates/tv-adapters/src/zed.rs). The Gemini CLI adapter replays JSONL recordings and reads legacy JSON files. The Zed adapter reads thread metadata from a SQLite snapshot during discovery and decodes JSON or zstd-compressed JSON when loading a thread.
+The [source table](working-with-data.md#choose-a-source) identifies the six built-in adapters, their inputs and the plugin protocol. Collection can capture an exported record or a source file. In particular a T3, OpenCode or Zed artifact is an export of a session, not a byte copy of the client database.
 
 The CLI reserves all six source names when selecting [plugins](plugin-protocol.md#discovery-and-selection). By default, `doctor` checks for the Gemini CLI directory and the Zed database file without opening either source. Explicit `--gemini-dir` and `--zed-db` paths run discovery and report counts or errors.
 
-1. **Collect.** Select one source via `tracevault collect` (or batch-ingest new/updated sessions with `tracevault sync`). A T3 thread automatically pulls in linked Codex sessions by native reference; if none load, `--heuristic-link` can match a Codex session by working directory, timing, and text similarity. The [linker](../crates/tv-adapters/src/linker.rs) computes the case ID as `<YYYY-MM-DD>_<source>_<8-hex-sha256>`, taking the primary creation date, source name, and first 8 hex digits of SHA-256 over `source:native_id`. Each collection increments the revision number.
-2. **Stage and index.** The [packager](../crates/tv-adapters/src/packager.rs) enforces `exclude_paths` globs, preserves separate source artifacts, orders events by timestamp, source, and input position, and redacts text before offloading large values. It distills a case card, records both SHA-256 and BLAKE3 per file, persists any `allow_export = false` repository veto on the manifest, and publishes the revision directory atomically by rename. SQLite stores the manifest SHA-256, classification, export flag, and (when not `vault_only`) a searchable summary.
-3. **Upload and verify.** The [CLI](../crates/tv-cli/src/commands/revision.rs) validates the staged tree and manifest against SQLite (case ID, revision, manifest SHA-256, and classification). In [`workflow.rs`](../crates/tv-vault/src/workflow.rs), `check_staging` first enforces the **128 MiB** pre-upload plaintext cap on the manifest and every staged file, then uploads missing or corrupt objects (reusing valid deduplicated objects). `verify_uploaded_objects` reads back, decrypts, and verifies both BLAKE3 and SHA-256 on every newly uploaded object **before** `publish_and_verify_ref` writes the encrypted manifest reference (`put_ref` acts as the atomic commit point), verifies the reference on read-back, and stores the verification proof (`put_proof`). The CLI then runs [`complete_primary_verification`](../crates/tv-index/src/sqlite/writer.rs) in a single SQLite transaction to record sanitized object digests, advance `Distilled` through `UploadedPrimary` to `RestoredVerified`, update `latest_verified_revision`, and save `snapshot_id` + `verified_at`. Pass `--purge-staging` (or run `tracevault purge-staging` later) to remove verified plaintext staging directories without touching native client sessions.
-4. **Read or scrub.** Search queries SQLite alone. For a permitted read, the gateway resolves one file path from the target verified revision; a cache miss fetches a single sanitized object. `scrub` checks the stored manifest reference against the indexed manifest digest and verifies every object in both `raw` and `sanitized` domains.
-5. **Replicate.** The [CLI copier](../crates/tv-cli/src/commands/replicate_cmd.rs) accepts a `RestoredVerified` or `ReplicatedSecondary` revision, decrypts the reference with the sanitized key (pinned to the indexed manifest SHA-256), validates metadata, copies both object domains and the encrypted reference to either a non-overlapping `--secondary-dir` or a remote `--secondary-url` (`tracevaultd`), and verifies ciphertext BLAKE3 digests on read-back. The [server copier](../crates/tv-daemon/src/replicator.rs) performs the copy server-side and returns a report and proof without advancing the workstation index.
+1. **Identify the case.** `collect` selects one native session. T3 can include linked Codex sessions by native reference. If no exact link loads, `--heuristic-link` opts into a match by directory, timing and text. The [linker](../crates/tv-adapters/src/linker.rs) uses a date prefix from the primary creation time (fallback `1970-01-01`), the source name and the first eight SHA-256 hex digits of `source:native_id`. Explicit collection increments the revision. [Sync](working-with-data.md#collect-and-verify) can skip known inputs.
+2. **Stage and index.** The [packager](../crates/tv-adapters/src/packager.rs) evaluates exclusions, keeps the source artifacts separate, orders events by parsed time, redacts text, offloads large values and distills a card. It keeps original time strings. The manifest binds logical file paths to SHA-256 and BLAKE3 digests and records the effective policy. The CLI publishes the staging directory and records the revision, effective rights and permitted search data in SQLite. Staging and SQLite are separate stores.
+3. **Upload and verify.** The [CLI](../crates/tv-cli/src/commands/revision.rs) checks the staging tree and manifest against the index. The [vault workflow](../crates/tv-vault/src/workflow.rs) enforces a 128 MiB plaintext cap per staged file, checks existing objects before reuse and reads back newly uploaded objects. A write-once backend can reject a conflicting existing object. The workflow publishes the encrypted reference only after verifying the objects, reads the reference back and writes the proof. The [index writer](../crates/tv-index/src/sqlite/writer.rs) then records verification in a transaction. An interrupted upload can leave objects without a published reference or a verified index entry.
+4. **Read or scrub.** A cache miss for an authorized view fetches one sanitized object. `scrub` checks the stored manifest reference against the indexed digest and verifies every referenced object in both domains. It cannot establish that the source application can import those artifacts or that the user's task succeeded.
+5. **Replicate.** The [CLI copier](../crates/tv-cli/src/commands/replicate_cmd.rs) accepts a verified revision, checks the reference against the indexed manifest digest, and copies both ciphertext domains and the encrypted reference to a separate directory or receiver. It verifies the copy on read-back. The [server copier](../crates/tv-daemon/src/replicator.rs) returns a report and proof without advancing the workstation index. Neither path replicates the workstation keys or index.
+
+The [Codex reader](../crates/tv-adapters/src/codex/rollout.rs) can split large raw rollouts into chunks. The [limits](../crates/tv-adapters/src/lib.rs) apply separately to input bytes, decompressed stream, individual records, extracted events and the final staged files. Chunking the raw artifact does not remove the cap on the serialized `sanitized/events.jsonl`.
 
 ## Search, reads, and improvement
 
-> [!NOTE]
-> **Searchable does not yet mean readable.** Collection commits the SQLite index and records object digests before `upload-and-verify` uploads encrypted sanitized objects to the CAS. A newly collected case with no verified revision yet can appear in search results before its card or events can be read through the gateway or exported.
+[Case and event searches](../crates/tv-index/src/sqlite/fts.rs) use SQLite. The index represents the latest collected case even if that revision has no objects in the vault yet. See [event limits and paging](working-with-data.md#find-a-case-and-open-the-right-revision). The [MCP tools](../crates/tv-gateway/src/mcp.rs) are `search_cases`, `search_events` and `read_case`.
 
-`tracevault read` and MCP `read_case` default to **`latest_verified_revision`** when available (falling back to `latest_revision` only if no revision has been verified yet), so collecting a newly staged `rev-(N+1)` never breaks reading an already-verified `rev-N`. Pass `--revision` to inspect a specific revision.
+| Consumer | Revision selection | What the check establishes |
+| --- | --- | --- |
+| [CLI and MCP reads](../crates/tv-gateway/src/gateway.rs) | Requested revision, otherwise `latest_verified_revision`, then `latest_revision` if no verified pointer exists | Permitted case and revision, available object and matching digest. A staged object may be unavailable. |
+| [Terminal explorer](../crates/tv-cli/src/tui/detail.rs) | Current index preview while editing or when no verified revision exists. Otherwise details for the verified revision. | The preview can differ from an older verified card. |
+| [Dataset export](../crates/tv-export/src/exporter.rs) | Latest verified pointer only | Requires verified state, a nonempty verification timestamp, matching contents and [export permissions](privacy-and-data-rights.md#export-authorization). RLVR adds an independent verdict. |
 
 | View | Source file | Pagination & limits | Notes |
 | --- | --- | --- | --- |
@@ -100,7 +107,7 @@ The [assessment file](task-evidence.md) is supplied explicitly to a command. An 
 
 ### Improvement pipeline
 
-`tv-improve` works strictly from searchable cards through the [`SearchableCardSource`](../crates/tv-index/src/lib.rs) trait (no CAS access or keys). All three subcommands (`cluster`, `propose`, and `eval`) accept `--allow-rights` (`own-open`, `own-private`; `client-nda` is rejected) and `--repo` to scope analysis consistently across clustering, proposal evidence, and holdout evaluation:
+The four [CLI operations](../crates/tv-cli/src/commands/improve_cmd.rs) use searchable cards via [`SearchableCardSource`](../crates/tv-index/src/lib.rs). They need no object-store connection or keys. `--allow-rights` can narrow analysis to `own-open` or `own-private`. `--repo` filters one repository. `client-nda` is rejected. Subagents are excluded by default. See [analysis limits](working-with-data.md#analyze-past-work).
 
 - **Fix Ladder.** [`proposal.rs`](../crates/tv-improve/src/proposal.rs) maps a failure tag to one of five escalating intervention levels:
   1. **Test or lint check** (`TestLinterHook`)
@@ -109,6 +116,8 @@ The [assessment file](task-evidence.md) is supplied explicitly to a command. An 
   4. **Shared policy change** (`SharedPolicy`)
   5. **Prompt hint** (`PromptHint`)
 - **Holdout evaluation.** [`eval.rs`](../crates/tv-improve/src/eval.rs) splits case IDs with a deterministic SHA-256 partition and measures the share of tagged holdout cases with at least one tag covered by a training cluster. No proposed change executes during evaluation.
+
+- **Offline estimates.** `improve costs` uses the [embedded catalog](../crates/tv-improve/src/catalog.rs). The terminal card shows an estimate when one is available. Model prices and recorded token counts can be incomplete.
 
 ## Artifact lifecycle
 
@@ -131,7 +140,7 @@ flowchart LR
 - **Proof bindings:** `RestoreProof`, `SecondaryReplicationProof`, and `ExactLinkProof` bind to a `(case_id, revision)` pair. Cleanup transitions additionally require a `NativeDeleteProof` bound to the artifact ID.
 
 > [!WARNING]
-> **Native-session deletion is locked.** The CLI stops at `ReplicatedSecondary`. [Garbage collection](../crates/tv-cli/src/gc.rs) (`tracevault gc`) defaults to dry-run inspection (passing `--execute` exits with status `2`); no command performs `CleanupEligible`, `Quarantined`, or `Cleaned`. Only verified plaintext staging copies can be removed with `tracevault purge-staging` or `--purge-staging`.
+> **Native-session deletion is locked.** The CLI stops at `ReplicatedSecondary`. [Garbage collection](../crates/tv-cli/src/gc.rs) (`tracevault gc`) defaults to dry-run inspection (passing `--execute` exits with status `2`); no command performs `CleanupEligible`, `Quarantined`, or `Cleaned`. For [staging cleanup](working-with-data.md#manage-disk-space-and-recovery) alone use `tracevault purge-staging --case-id CASE_ID`.
 
 ## Workstation layout
 
@@ -140,7 +149,7 @@ flowchart LR
 1. `--vault-home`
 2. `TRACEVAULT_HOME`
 3. `CASE_VAULT_HOME`
-4. `~/.local/share/tracevault` (default)
+4. `.local/share/tracevault` under the resolved home directory. The CLI tries `HOME`, then on Windows `USERPROFILE`, then the current directory. Set an explicit vault home for unattended use.
 
 User-wide defaults live at `<vault_home>/policy.toml`, and optional remote/cloud backend settings live at `<vault_home>/config.toml`. `--vault-dir` overrides the local CAS root (default `<vault_home>/vault`); `--vault-url` overrides the backend to a remote `tracevaultd` endpoint without reusing credentials from `config.toml`.
 
@@ -151,7 +160,9 @@ User-wide defaults live at `<vault_home>/policy.toml`, and optional remote/cloud
 ├── keys/
 │   ├── sanitized.agekey                      # decrypts sanitized/, distilled/, refs/
 │   └── raw.agekey                            # workstation + offline recovery only
-├── index.sqlite                              # WAL database + FTS5 index
+├── index.sqlite                              # plaintext WAL database and FTS5 tables
+├── index.sqlite.v2.bak                       # possible pre-migration copy (also v1)
+├── evidence-v1.age                           # optional local projection, sanitized key
 ├── cache/<case_id>/rev-<N>/                  # read-through cache (~256 MiB mtime target)
 │   ├── distilled/card.json
 │   ├── sanitized/events.jsonl
@@ -164,8 +175,9 @@ User-wide defaults live at `<vault_home>/policy.toml`, and optional remote/cloud
     └── distilled/card.json
 ```
 
-- **Staging** retains plaintext after verification by default so you can inspect or re-upload locally. T3, OpenCode, and Zed store session-specific SQLite exports. Codex, Claude Code, and Gemini CLI preserve original source file bytes. Plugins save their complete `load` response. Run `tracevault upload-and-verify --purge-staging`, `tracevault sync --upload --purge-staging`, or `tracevault purge-staging` to delete verified staging copies while leaving native client databases untouched.
-- **Read cache** stores only verified `sanitized/` and `distilled/` files needed for reads, targets `256 MiB`, and evicts older entries by modification time (`mtime`).
+- **Staging** retains plaintext after verification by default so you can inspect or re-upload locally. T3, OpenCode, and Zed store session-specific SQLite exports. Codex, Claude Code, and Gemini CLI preserve original source file bytes. Plugins save their complete `load` response. Use `tracevault purge-staging --case-id CASE_ID` to remove verified staging copies for one case. Omitting `--case-id` selects all cases. To purge during upload, use `tracevault upload-and-verify CASE_ID --purge-staging`. [Sync](working-with-data.md#collect-and-verify) can also collect new work, run plugins and upload to the configured backend.
+- **Read cache** stores digest-checked `sanitized/` and `distilled/` plaintext. It targets 256 MiB and evicts older entries by modification time. That budget applies only to the cache.
+- **Index upgrades** on writable open can create a [pre-migration backup](../crates/tv-index/src/sqlite/mod.rs) from v1 or v2. Protect it like the original index. A schema upgrade adds event search tables without re-indexing old event bodies. `evidence migrate` is a separate operation and leaves the index schema unchanged.
 - **Digest split:** A blob filename is the **SHA-256** of its full redacted content; its CAS object path uses **BLAKE3**.
 
 ## Vault layout
@@ -191,27 +203,18 @@ User-wide defaults live at `<vault_home>/policy.toml`, and optional remote/cloud
 
 ## Differences from the draft RFCs
 
-On-disk vault and policy layouts match the synchronized RFC drafts, while several draft capabilities remain post-v0.2 work:
+The two drafts distinguish implementation notes from proposals. Use this checkout's code and generated schemas for interoperability.
 
 | Draft RFC | Implemented today | Not yet wired in CLI |
 | --- | --- | --- |
 | [RFC-0001: Open Trajectory Format](../spec/RFC-0001-open-trajectory-format.md) | `gc` defaults to `--dry-run` (`--execute` disabled); `exclude_paths` globs and repository `allow_export = false` vetoes are enforced; `redact_extra_patterns` masks matching text without auto-escalation. | Destructive `gc` execution, OpenTelemetry export, and configurable hard-escalation rules. |
 | [RFC-0002: Split-Key CAS Vault](../spec/RFC-0002-split-key-cas-vault.md) | `0600` file identities, local FS + remote HTTP `tracevaultd` + OpenDAL cloud (`s3`, `webdav`, `gdrive`) CLI backends, write-once daemon CAS, verified staging purge, and mtime-based cache eviction. | OS keychain storage, packed CLI uploads, SFTP CLI backend selection, and restic migration. |
 
-## Positioning vs. Zed Delta / DeltaDB
-
-TraceVault and Zed Delta / DeltaDB operate at complementary layers rather than competing for the same job:
-
-| Layer | Focus | Primary job |
-| --- | --- | --- |
-| **Zed Delta / DeltaDB** | Collaborative team workflow | Live code review, sharing work between commits, and replacing pull requests while code is being written. |
-| **TraceVault** | Local-first split-key archive & AI-lab data plane | Post-quantum (`age::pq`) split-key isolation, monotonic `client_nda` / `vault_only` governance, verified off-machine backups, rights-gated dataset exports (`Parquet`, `ATIF-v1.6`, `SFT`, `DPO`, `RLVR`, `SWE-bench`), and Fix Ladder failure improvement across heterogeneous coding agents. |
-
-Use a live-review layer while collaborating on in-progress code, and TraceVault to preserve, search, govern, and learn from completed trajectories across all your coding agents. The [roadmap](roadmap.md) covers the native Zed adapter and planned Agent Client Protocol interoperability.
-
 ## Server interfaces
 
-The [`tracevaultd` router](../crates/tv-daemon/src/server.rs) exposes a public `/healthz` endpoint outside the concurrency cap (returning `503` with `"draining": true` once shutdown begins), applies a shared concurrency cap of **`32`** active requests (`MAX_CONCURRENCY = 32`, shared with the blocking worker pool and streaming object transfers) to `/v1/*` and `/mcp`, and protects every authenticated endpoint with constant-time Bearer authentication and same-origin checks.
+The [`tracevaultd` router](../crates/tv-daemon/src/server.rs) keeps public `/healthz` outside the request limit. During shutdown it returns `503` with `"draining": true`. The router checks bearer credentials and any supplied `Origin` on protected routes. See [HTTP controls](../SECURITY.md#http-authentication-and-daemon-controls).
+
+**Three independent limits** use `MAX_CONCURRENCY = 32`. The authenticated routes `/v1/*` and `/mcp` share one request limit. The blocking worker pool has its own 32 permits. A separate pool permits 32 simultaneous [object downloads](../crates/tv-daemon/src/server/cas.rs). A transfer holds its permit until the response body is dropped.
 
 - **Scoped tokens (recommended):** Configure `--write-token-file` / `--write-token-env` for `/v1/*` and `--mcp-read-token-file` / `--mcp-read-token-env` for `/mcp` (tokens must be distinct, `>= 32` bytes, with no whitespace or control characters). Presenting a valid token to the wrong route group (such as using an MCP read token against `/v1/*`) returns HTTP **`403 Forbidden`**; missing or unrecognized credentials return **`401 Unauthorized`**. Legacy combined `--auth-token-env` / `--auth-token-file` remains supported for single-token setups.
 - **Write-once CAS and age framing:** `OpaqueCasStore` enables no-clobber writes on objects and refs: replaying byte-for-byte identical ciphertext returns `204`, while different bytes for an existing digest or `(case_id, revision)` return **`409 Conflict`**. `PUT /v1/objects/...` and `PUT /v1/refs/...` also require non-empty payloads starting with the `age-encryption.org/v1\n` header.
@@ -227,8 +230,8 @@ The [`tracevaultd` router](../crates/tv-daemon/src/server.rs) exposes a public `
 | `GET`, `PUT` | `/v1/refs/{case_id}/{revision}` | Write (or legacy) | `256 MiB` | Read or write-once store an encrypted manifest reference (`age-encryption.org/v1`, `409` on differing overwrite). |
 | `PUT` | `/v1/proofs/{case_id}/{revision}` | Write (or legacy) | **`64 KiB`** | Store primary verification proof (must be valid JSON). |
 | `POST` | `/v1/replicate/{case_id}/{revision}` | Write (or legacy) | — | Copy revision to configured secondary directory and verify copied ciphertext (requires sanitized key and secondary directory). |
-| Any | `/mcp` | MCP read (or legacy) | `4 MiB` | Streamable HTTP MCP when an MCP credential, sanitized key, and readable `index.sqlite` are configured at startup. Returns HTTP `503` when disabled. |
+| Any | `/mcp` | MCP read (or legacy) | `4 MiB` | Streamable HTTP MCP when an MCP credential, sanitized key, and readable `index.sqlite` are configured at startup. Authorized requests receive HTTP `503` when disabled. |
 
-The CAS receiver can run without a sanitized key or index; in that keyless mode, authorized requests to `/mcp` receive HTTP `503`.
+The CAS receiver can run without a sanitized key or index. Uploads alone never enable remote search.
 
 See [self-hosting](self-hosting.md) for deployment and [privacy and data rights](privacy-and-data-rights.md) for policy enforcement.

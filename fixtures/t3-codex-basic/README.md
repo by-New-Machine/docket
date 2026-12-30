@@ -1,15 +1,22 @@
-# Golden Fixture: `t3-codex-basic`
+# Synthetic T3 and Codex session
 
-Anonymized, portable parity fixture for cross-implementation verification (Bun/TS v0.1 prototype -> Rust workspace).
+Use the [README walkthrough](../../README.md#try-a-synthetic-session) to create one searchable case without access to a real client account. The fixture intentionally contains fake credentials to exercise redaction. Its session, repository and model are synthetic. The recorded working directories are empty so discovery and collection do not consult a real project's Git metadata or `.archive-policy.toml`.
 
-- **Inputs (`inputs/`):**
-  - `t3/statev2.sqlite`: minimal T3 v2 schema with 1 completed thread (`t3:fixture-0001`), strong `nativeThreadRef` to Codex `00000000-0000-4000-8000-000000000001`, synthetic OpenAI key in command output, and TLS/TUF failure diagnostics.
-  - `codex/state_5.sqlite` + `codex/archived_sessions/rollout-...jsonl.zst`: minimal Codex metadata with embedded git credential URL (must be stripped to `github.com/acme/demo-repo`) and zstd-compressed rollout containing a > 8 KiB tool output with an embedded `postgres://` credential (must be redacted *before* blob offloading).
-- **Expected (`expected/`):**
-  - `manifest.json`: portable golden manifest (`case_id: 2026-12-03_t3_c7407531`, `link_confidence: exact`, `data_rights: own_open`, `sensitivity: normal`, `files_sha256`).
-  - `events.jsonl`: chronologically merged, redacted canonical trace with blob preview reference.
-  - `blobs/ffbb66f3904fba22930b7d2d6439c131e35de658420b3d56bb994faf7336912f.txt`: redacted offloaded blob.
-  - `card.json`: deterministic distilled case card (`error_tags`, `what_worked`, `dead_ends`, `metrics`).
-  - `redaction_counts.json`: exact redaction category counts (`OPENAI_KEY: 1`, `URL_CRED: 1`).
+## What the inputs exercise
 
-Contains zero real user data, machine paths, or live credentials.
+- `inputs/t3/statev2.sqlite` contains the completed thread `t3:fixture-0001`. Its native thread reference links to a Codex session. An event contains a TLS failure and a synthetic key.
+- `inputs/codex/state_5.sqlite` contains metadata for a compressed rollout under `inputs/codex/archived_sessions/`. The repository URL has fake credentials. A tool output larger than 8 KiB contains another credential that must be masked before the output is moved to a blob.
+
+## Expected result
+
+The [adapter suite](../../crates/tv-adapters/tests/adapters_suite.rs) checks that neither source provides a working directory and compares the staged case to the files under `expected/`. The [CLI walkthrough test](../../crates/tv-cli/tests/documentation/mod.rs) uses the same inputs.
+
+| Check | Expected value |
+| --- | --- |
+| Identity | `2026-12-03_t3_c7407531`, revision 1 in an empty archive, `exact` link |
+| Contents | Two source artifacts, seven events, two tool invocations and one separate sanitized blob |
+| Interpretation | The source reports `success`. Event 3 records an error. The card contains no recognized check attempts. Neither fact supplies an independent verdict. |
+| Redaction | One `OPENAI_KEY` and one `URL_CRED` replacement. The normalized repository ID is `github.com/acme/demo-repo`. |
+| Archive | Five files verified. `expected/manifest.json` is a portable comparison fixture marked `0.1`. Use the [current manifest schema](../../spec/schemas/case-manifest.schema.json) for new integrations. |
+
+The expected card reflects the current collector. Recollecting with a different build can produce different derived fields. An upgrade does not rewrite old cards.

@@ -4,6 +4,27 @@ All notable changes to TraceVault are documented here following [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Search [bounded, sanitized event text](docs/working-with-data.md#find-a-case-and-open-the-right-revision) with `search --events` and MCP `search_events`. A writable index upgrade adds the v3 tables without filling them from prior sessions.
+- Export [ATIF v2](docs/working-with-data.md#choose-an-export-format) as JSON Lines or a Zstandard-compressed tar archive.
+- Inspect [recorded checks](docs/task-evidence.md) on new cards, rebuild a separate encrypted history from eligible revisions and supply independent assessments for specific manifests.
+- Estimate costs using a bundled model catalog. The improvement library also adds trajectory comparison, trigger measurement, a simulated driver and evaluation with protected paths.
+- Include a CycloneDX SBOM in the release workflow and extend recovery tests for interrupted uploads and replication.
+- Browse beyond the first 100 matches in the terminal explorer. Preview indexed excerpts, filter by repository and inspect recorded checks alongside the source label.
+
+### Changed
+
+- **RLVR eligibility.** An assessment must independently verify the exact case, revision and manifest. Unassessed cases are counted and skipped. A previously nonempty selection can produce zero rows. Earlier exports remain unchanged.
+- **Plugin compatibility.** Every plugin launch requires OS isolation. Plugins receive no session files unless you [grant them explicitly](docs/plugin-protocol.md#explicit-inputs). Existing plugins that scan home directories may need changes. Windows can list plugins but refuses to run them.
+- Stream large Codex rollouts and chunk large raw artifacts. Collection still enforces limits on records and staged files.
+- Update the [quickstart](README.md#try-a-synthetic-session), [operator guide](docs/working-with-data.md) and [agent guide](skills/tracevault/SKILL.md) with synthetic examples and checks against this checkout's CLI.
+
+### Fixed
+
+- Discard stale results when the index changes between terminal interactions.
+- Count tool invocations once in new cards and ATIF v2 exports. Existing cards remain unchanged.
+
 ## [0.2.3] - 2026-12-25
 
 ### Fixed

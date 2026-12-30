@@ -98,6 +98,33 @@ pub struct EventSpan {
     pub reasoning: Option<String>,
 }
 
+impl EventSpan {
+    fn is_t3_tool_outcome(&self) -> bool {
+        matches!(self.event_type, EventType::ToolResult | EventType::Error)
+            && self.actor == Actor::Tool
+            && self.source == "t3"
+    }
+
+    /// Only an explicit native command name can attribute a T3 check.
+    #[must_use]
+    pub fn is_inline_t3_command(&self) -> bool {
+        self.is_t3_tool_outcome() && self.tool_name.as_deref() == Some("command_execution")
+    }
+
+    /// T3 alone records an invocation and its outcome together. Such a record
+    /// still counts as activity when a custom policy has masked the tool name.
+    #[must_use]
+    pub fn is_tool_invocation(&self) -> bool {
+        self.event_type == EventType::ToolCall
+            || self.is_inline_t3_command()
+            || (self.is_t3_tool_outcome()
+                && self
+                    .tool_name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("[REDACTED:CUSTOM_SECRET]")))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CaseMetrics {
     pub event_count: u64,

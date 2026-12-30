@@ -37,7 +37,11 @@ Always test manually against a fresh temporary `TRACEVAULT_HOME` and synthetic i
 
 ## Verify the workspace
 
-Run the core checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The second Clippy and test passes explicitly exercise `tv-vault` with `raw-custody`:
+Run [`./scripts/check`](scripts/check) from the repository root before a pull request. It uses Bash, Python 3.11 or newer (for `tomllib`), Ruby, Git and the Rust toolchain. It prefers nextest, checks doctests and Markdown links, and reports unavailable optional tools. Check the log for skips. DuckDB, when installed, independently reads the synthetic Parquet export. The [CI workflow](.github/workflows/ci.yml) selects jobs by changed paths. A docs-only pull request can skip Rust tests.
+
+For deep local assurance, `./scripts/check --deep` adds available checks such as mutation testing, coverage and a container smoke test. Review the script before running it. Some steps need network access and a local container engine.
+
+To reproduce the core Rust steps individually, use the commands below. The second Clippy and test passes explicitly exercise `tv-vault` with `raw-custody`.
 
 ```sh
 cargo fmt --all -- --check
@@ -46,7 +50,18 @@ cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D war
 cargo run --locked -p tv-spec --bin emit-schemas -- --check
 cargo test --locked --workspace
 cargo test --locked -p tv-vault --features raw-custody
+cargo test --locked --workspace --doc
 ```
+
+### Verify user documentation
+
+Use the help text from a standalone build of the CLI in this checkout. Matching version strings alone do not prove that two binaries expose the same commands. Keep release history in the [changelog](CHANGELOG.md), user procedures in the [data guide](docs/working-with-data.md), policy in [privacy and data rights](docs/privacy-and-data-rights.md) and proposals in the [roadmap](docs/roadmap.md).
+
+```sh
+cargo test --locked -p tv-cli --test cli_suite -- documentation:: skills::skills_get
+```
+
+The [documentation tests](crates/tv-cli/tests/documentation/mod.rs) compare the guide's source and export tables to CLI choices. They run fixed arguments from the test on the [synthetic session](fixtures/t3-codex-basic/README.md) and compare the command sequence with the README. No shell code is executed from Markdown. The [skill test](crates/tv-cli/tests/skills/mod.rs) checks the embedded agent guide. Rehearse the [whole shell example](README.md#try-a-synthetic-session) separately after changes to quoting, paths or setup. Check that selecting a new vault never silently redirects a test to real client inputs.
 
 ### Supply-chain, formal verification, mutation, and snapshot checks
 
@@ -65,14 +80,14 @@ cargo mutants -p tv-spec -p tv-redact -p tv-gateway
 
 ### Snapshot testing (`insta`)
 
-CLI `--help`, `ratatui` TUI rendering, dataset exports, and Fix Ladder proposals include [`insta`](https://insta.rs/) snapshots under `crates/*/tests/snapshots/`. By default `cargo test` runs with `INSTA_UPDATE=no` so any unintended output drift fails immediately. When an output change is intentional, inspect and accept the diff explicitly before committing:
+CLI help, terminal views, dataset exports and proposals have [Insta](https://insta.rs/docs/advanced/) snapshots under `crates/*/tests/snapshots/`. The project script sets `INSTA_UPDATE=no`. Bare `cargo test` can behave differently. To review an intentional change, generate pending snapshots, inspect the diff and accept only the changes you intended.
 
 ```sh
-INSTA_UPDATE=unseen cargo test --locked --workspace
+INSTA_UPDATE=new cargo test --locked --workspace
 cargo insta review
 ```
 
-(Or set `INSTA_UPDATE=always` on the targeted test and inspect `git diff -- crates/*/tests/snapshots/` carefully.)
+Rerun the affected tests with `INSTA_UPDATE=no` after review.
 
 ### Updating JSON Schemas
 
@@ -126,7 +141,7 @@ Then run the [`nm -C` and `strings` checks](SECURITY.md#release-isolation) on th
 
 - [ ] Describe a reproducible input, expected result, and observed behavior.
 - [ ] Add focused regression tests (and review any `insta` snapshot diffs) for behavior changes, noting platform limits.
-- [ ] Pass `rustfmt`, both Clippy passes, `emit-schemas --check`, both test suites, and `cargo deny check`.
+- [ ] Run `./scripts/check` and record any skipped checks. Include the documentation tests when changing commands, examples or the bundled guide.
 - [ ] Run `cargo kani -p tv-spec` and/or `cargo mutants -p tv-spec -p tv-redact -p tv-gateway` when modifying policy, state transitions, redaction, or gateway code.
 - [ ] Verify `0 unsafe`, `0 #[allow]`/`#[expect]`, `0` `.unwrap()`/`.expect()`/`panic!`/`dbg!`, and `<= 1000` LOC per source file under `crates/*/src/`.
 - [ ] Verify all four non-raw dependency trees and inspect the separately built unstripped `tracevaultd` binary.

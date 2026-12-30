@@ -63,11 +63,14 @@ fn skills_get_prints_spec_compliant_skill_without_creating_vault() -> TestResult
         "clamped to `1`–`100`",
         "has_more",
         "blob_ref",
-        "no `offset` parameter",
+        "`search_cases` has **no `offset` parameter**",
+        "`search_events`",
+        "tracevault search --events",
         "64-character lowercase",
         "missing/malformed `blob_ref`",
-        "ignores a syntactically valid `blob_ref`",
-        "FTS5 covers cards and excerpts only",
+        "reject `blob_ref` on other views",
+        "case or object not found",
+        "offset 10,000",
     ] {
         assert!(body.contains(required), "SKILL.md missing {required:?}");
     }

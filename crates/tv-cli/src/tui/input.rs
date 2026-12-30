@@ -1,8 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{DetailTab, TuiApp, UiMode};
+use tv_index::MAX_FTS_QUERY_BYTES;
 
-/// Requested I/O, kept explicit so cursor movement cannot trigger a search.
+use super::{CASE_PAGE_SIZE, DetailTab, TuiApp, UiMode};
+
+/// Only crossing a result boundary needs a new search during navigation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refresh {
     None,
@@ -30,23 +32,12 @@ impl TuiApp {
                 }
                 Refresh::None
             }
-            UiMode::Searching { .. } => {
-                if control && key.code == KeyCode::Char('u') {
-                    if !self.query.is_empty() {
-                        self.query.clear();
-                        self.selected = 0;
-                        return self.reset(Refresh::Search);
-                    }
-                    return Refresh::None;
-                }
-                self.edit_query(key)
-            }
+            UiMode::Searching { .. } => self.edit_query(key),
             UiMode::Normal => {
                 if control && key.code == KeyCode::Char('u') {
                     if !self.query.is_empty() && self.tab != DetailTab::GcDryRun {
                         self.query.clear();
-                        self.selected = 0;
-                        return self.reset(Refresh::Search);
+                        return self.first_result();
                     }
                     return Refresh::None;
                 }
@@ -58,38 +49,54 @@ impl TuiApp {
         }
     }
 
+    fn finish_query(&mut self, cancel: bool) -> Refresh {
+        let UiMode::Searching {
+            previous_query,
+            previous_selected,
+            previous_result_offset,
+            previous_tab,
+            edited,
+        } = std::mem::replace(&mut self.mode, UiMode::Normal)
+        else {
+            return Refresh::None;
+        };
+        if cancel {
+            let tab_changed = self.tab != previous_tab;
+            self.query = previous_query;
+            self.selected = previous_selected;
+            self.result_offset = previous_result_offset;
+            self.tab = previous_tab;
+            if edited {
+                return Refresh::Search;
+            }
+            if tab_changed {
+                return Refresh::Detail;
+            }
+        } else if (edited || previous_tab != self.tab) && self.selected_hit().is_some() {
+            return self.reset(Refresh::Detail);
+        }
+        Refresh::None
+    }
+
     fn edit_query(&mut self, key: KeyEvent) -> Refresh {
         match key.code {
-            KeyCode::Esc => {
-                let previous = std::mem::replace(&mut self.mode, UiMode::Normal);
-                if let UiMode::Searching {
-                    previous_query,
-                    previous_selected,
-                    previous_tab,
-                } = previous
-                {
-                    let query_changed =
-                        self.query != previous_query || self.selected != previous_selected;
-                    let tab_changed = self.tab != previous_tab;
-                    self.query = previous_query;
-                    self.selected = previous_selected;
-                    self.tab = previous_tab;
-                    if query_changed {
-                        return self.reset(Refresh::Search);
-                    }
-                    if tab_changed {
-                        return self.reset(Refresh::Detail);
-                    }
-                }
-                return Refresh::None;
+            KeyCode::Esc => return self.finish_query(true),
+            KeyCode::Enter => return self.finish_query(false),
+            KeyCode::Down | KeyCode::PageDown => {
+                return self.move_case(true, key.code == KeyCode::PageDown);
             }
-            KeyCode::Enter => {
-                self.mode = UiMode::Normal;
-                return Refresh::None;
+            KeyCode::Up | KeyCode::PageUp => {
+                return self.move_case(false, key.code == KeyCode::PageUp);
+            }
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && !self.query.is_empty() =>
+            {
+                self.query.clear();
             }
             KeyCode::Backspace if self.query.pop().is_some() => {}
             KeyCode::Char(ch)
                 if !ch.is_control()
+                    && self.query.len() + ch.len_utf8() <= MAX_FTS_QUERY_BYTES
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -98,23 +105,74 @@ impl TuiApp {
             }
             _ => return Refresh::None,
         }
+        self.first_result()
+    }
+
+    fn first_result(&mut self) -> Refresh {
+        self.result_offset = 0;
         self.selected = 0;
         self.reset(Refresh::Search)
     }
 
     fn reset(&mut self, action: Refresh) -> Refresh {
         self.scroll.set(0);
-        self.offset = 0;
-        self.blob = 0;
+        // A preview never uses the open event/blob page. Keep it for Esc.
+        if let UiMode::Searching { edited, .. } = &mut self.mode {
+            *edited = true;
+        } else {
+            self.offset = 0;
+            self.blob = 0;
+        }
         action
     }
 
-    fn select(&mut self, index: usize) -> Refresh {
-        if index == self.selected || index >= self.hits.len() || self.tab == DetailTab::GcDryRun {
+    fn move_case(&mut self, next: bool, jump: bool) -> Refresh {
+        if self.tab == DetailTab::GcDryRun || self.hits.is_empty() {
             return Refresh::None;
         }
-        self.selected = index;
-        self.reset(Refresh::Detail)
+        if !jump
+            && let Some(index) = self.selected.checked_add_signed(if next { 1 } else { -1 })
+            && index < self.hits.len()
+        {
+            self.selected = index;
+            return self.reset(Refresh::Detail);
+        }
+        let start = if next && self.more_results {
+            self.result_offset.checked_add(CASE_PAGE_SIZE)
+        } else if !next {
+            self.result_offset.checked_sub(CASE_PAGE_SIZE)
+        } else {
+            None
+        };
+        let Some(start) = start else {
+            return Refresh::None;
+        };
+        self.result_offset = start;
+        self.selected = if next || jump {
+            0
+        } else {
+            CASE_PAGE_SIZE as usize - 1
+        };
+        self.reset(Refresh::Search)
+    }
+
+    pub(super) fn selected_repo(&self) -> Option<&str> {
+        self.selected_hit()?
+            .repo_id
+            .as_deref()
+            .filter(|repo| !repo.is_empty())
+    }
+
+    fn toggle_repo(&mut self) -> Refresh {
+        if self.repo.is_none() {
+            let Some(repo) = self.selected_repo() else {
+                return Refresh::None;
+            };
+            self.repo = Some(repo.to_owned());
+        } else {
+            self.repo = None;
+        }
+        self.first_result()
     }
 
     fn switch_to(&mut self, index: usize) -> Refresh {
@@ -154,17 +212,21 @@ impl TuiApp {
                 self.mode = UiMode::Searching {
                     previous_query: self.query.clone(),
                     previous_selected: self.selected,
+                    previous_result_offset: self.result_offset,
                     previous_tab: self.tab,
+                    edited: false,
                 };
                 if self.tab == DetailTab::GcDryRun {
-                    return self.switch_to(0);
+                    self.tab = DetailTab::Card;
+                    return Refresh::Detail;
                 }
             }
             KeyCode::Char('r') => return self.reset(Refresh::Reload),
-            KeyCode::Char('j') | KeyCode::Down => return self.select(self.selected + 1),
-            KeyCode::Char('k') | KeyCode::Up => {
-                return self.select(self.selected.saturating_sub(1));
-            }
+            KeyCode::Char('j') | KeyCode::Down => return self.move_case(true, false),
+            KeyCode::Char('k') | KeyCode::Up => return self.move_case(false, false),
+            KeyCode::Char('J') => return self.move_case(true, true),
+            KeyCode::Char('K') => return self.move_case(false, true),
+            KeyCode::Char('f') if self.tab != DetailTab::GcDryRun => return self.toggle_repo(),
             KeyCode::Tab | KeyCode::Char(']') => return self.switch_to(self.tab.index() + 1),
             KeyCode::BackTab | KeyCode::Char('[') => {
                 return self.switch_to(self.tab.index() + DetailTab::ALL.len() - 1);

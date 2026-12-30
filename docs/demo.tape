@@ -1,4 +1,5 @@
-# Run from the repository root with tracevault on PATH.
+# Run from the repository root. Add the absolute target/debug directory to PATH
+# so this checkout's tracevault remains available after changing directories.
 Output dist/demo.gif
 Require tracevault
 

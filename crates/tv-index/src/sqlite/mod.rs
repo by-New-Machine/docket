@@ -84,10 +84,19 @@ impl MigrationState {
     }
 }
 
+/// An opaque cache invalidation hint. Only compare tokens within the current process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexChangeToken {
+    connection: u64,
+    data_version: i64,
+    local_changes: u64,
+}
+
 /// Read-only handle to the SQLite index. Cannot mutate the database at compile time.
 pub struct ReadOnlySqliteIndex {
     path: PathBuf,
     conn: Mutex<Connection>,
+    connection_id: u64,
 }
 
 impl std::fmt::Debug for ReadOnlySqliteIndex {
@@ -98,6 +107,39 @@ impl std::fmt::Debug for ReadOnlySqliteIndex {
 }
 
 impl ReadOnlySqliteIndex {
+    fn from_connection(path: PathBuf, conn: Connection) -> Self {
+        static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(0);
+        Self {
+            path,
+            conn: Mutex::new(conn),
+            connection_id: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Detect changes between reads without rescanning cases. SQLite's `data_version`
+    /// is connection-local and only observes commits made by other connections.
+    pub fn change_token(&self) -> Result<IndexChangeToken, IndexError> {
+        let conn = self.lock_conn()?;
+        // A replaced file can leave data_version unchanged on the old connection.
+        // Ask SQLite about its open file without disturbing its POSIX locks.
+        #[cfg(unix)]
+        {
+            let mut moved = -1;
+            conn.file_control(
+                rusqlite::DEFAULT_NAME,
+                rusqlite::FileControl::HasMoved(&mut moved),
+            )?;
+            if moved != 0 {
+                return Err(IndexError::Storage("index file moved or replaced".into()));
+            }
+        }
+        Ok(IndexChangeToken {
+            connection: self.connection_id,
+            data_version: conn.pragma_query_value(None, "data_version", |row| row.get(0))?,
+            local_changes: conn.total_changes(),
+        })
+    }
+
     pub(super) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, IndexError> {
         self.conn
             .lock()
@@ -695,10 +737,7 @@ impl ReadOnlySqliteIndex {
         }
         prepare_legacy_reader(&conn)?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
-        Ok(Self {
-            path,
-            conn: Mutex::new(conn),
-        })
+        Ok(Self::from_connection(path, conn))
     }
 }
 
@@ -714,10 +753,7 @@ impl SqliteIndex {
         }
         init_schema(&conn)?;
         Ok(Self {
-            inner: ReadOnlySqliteIndex {
-                path,
-                conn: Mutex::new(conn),
-            },
+            inner: ReadOnlySqliteIndex::from_connection(path, conn),
         })
     }
 

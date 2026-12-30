@@ -5,38 +5,147 @@ use tv_spec::{Actor, CaseCard, CaseId, EventSpan, EventType, SpecError};
 
 use super::TestResult;
 
+fn distill_events(case_id: &CaseId, events: &[EventSpan]) -> CaseCard {
+    DeterministicCardDistiller.distill(&DistillInput {
+        case_id,
+        title: "Test session",
+        repo_id: None,
+        parent_session_id: None,
+        outcome: "success",
+        models: &[],
+        events,
+    })
+}
+
+fn metric_event(
+    case_id: &CaseId,
+    seq: NonZeroU64,
+    source: &str,
+    actor: Actor,
+    event_type: EventType,
+    tool_name: Option<&str>,
+) -> EventSpan {
+    EventSpan {
+        case_id: case_id.clone(),
+        seq,
+        span_id: format!("{source}:{seq}"),
+        parent_span_id: None,
+        ts: String::new(),
+        source: source.into(),
+        actor,
+        event_type,
+        tool_name: tool_name.map(str::to_owned),
+        exit_code: None,
+        tokens: None,
+        duration_ms: None,
+        content: String::new(),
+        blob_ref: None,
+        reasoning: None,
+    }
+}
+
+#[test]
+fn tool_call_metric_counts_codex_requests_across_a_failed_attempt_and_retry() -> TestResult {
+    let case_id = CaseId::parse("2026-12-03_t3_00112233")?;
+    let events = [
+        (Actor::Assistant, EventType::ToolCall, Some("shell"), None),
+        (Actor::Tool, EventType::Error, None, Some(1)),
+        (Actor::Assistant, EventType::ToolCall, Some("shell"), None),
+        (Actor::Tool, EventType::ToolResult, None, Some(0)),
+    ]
+    .into_iter()
+    .zip(0_u64..)
+    .map(|((actor, kind, name, exit), seq)| {
+        let mut event = metric_event(
+            &case_id,
+            NonZeroU64::MIN.saturating_add(seq),
+            "codex",
+            actor,
+            kind,
+            name,
+        );
+        event.exit_code = exit;
+        if kind == EventType::ToolCall {
+            event.content = r#"{"command":"cargo test"}"#.into();
+        } else {
+            event.parent_span_id = Some(format!("codex:{seq}"));
+        }
+        event
+    })
+    .collect::<Vec<_>>();
+    let card = distill_events(&case_id, &events);
+    assert_eq!(card.metrics.tool_calls, 2);
+    Ok(())
+}
+
+#[test]
+fn tool_call_metric_uses_only_typed_invocation_records() -> TestResult {
+    use Actor::{Assistant, System, Tool};
+    use EventType::{Error, Message, ToolCall, ToolResult};
+
+    let case_id = CaseId::parse("2026-12-03_t3_00112233")?;
+    for (source, actor, kind, name, expected) in [
+        ("codex", Assistant, ToolCall, None, 1),
+        ("codex", Tool, ToolResult, None, 0),
+        ("codex", Tool, Error, Some("shell"), 0),
+        ("codex", Tool, ToolResult, Some("command_execution"), 0),
+        ("codex", Tool, Error, Some("command_execution"), 0),
+        ("t3", Tool, ToolResult, Some("command_execution"), 1),
+        ("t3", Tool, Error, Some("command_execution"), 1),
+        (
+            "t3",
+            Tool,
+            ToolResult,
+            Some("command_[REDACTED:CUSTOM_SECRET]"),
+            1,
+        ),
+        ("t3", Tool, Error, Some("[REDACTED:CUSTOM_SECRET]"), 1),
+        ("t3", Tool, ToolResult, None, 0),
+        ("t3", System, Error, Some("[REDACTED:CUSTOM_SECRET]"), 0),
+        (
+            "codex",
+            Tool,
+            ToolResult,
+            Some("[REDACTED:CUSTOM_SECRET]"),
+            0,
+        ),
+        ("t3", Tool, ToolCall, Some("web_search"), 1),
+        ("t3", Tool, ToolResult, Some("web_search"), 0),
+        ("t3", Assistant, ToolResult, Some("command_execution"), 0),
+        ("t3", System, Error, Some("command_execution"), 0),
+        ("t3", Tool, Message, Some("command_execution"), 0),
+    ] {
+        let mut event = metric_event(&case_id, NonZeroU64::MIN, source, actor, kind, name);
+        event.content = "$ cargo test\nexit code: 0".into();
+        if name.is_some_and(|n| n.contains("[REDACTED:")) {
+            assert!(!event.is_inline_t3_command());
+        }
+        let card = distill_events(&case_id, &[event]);
+        assert_eq!(
+            card.metrics.tool_calls, expected,
+            "{source} {actor:?} {kind:?} {name:?}"
+        );
+    }
+    Ok(())
+}
+
 fn distill_with_type(
     content: &str,
     event_type: EventType,
     exit_code: Option<i32>,
 ) -> Result<CaseCard, SpecError> {
     let case_id = CaseId::parse("2026-12-03_t3_00112233")?;
-    let event = EventSpan {
-        case_id: case_id.clone(),
-        seq: NonZeroU64::MIN,
-        span_id: "one".into(),
-        parent_span_id: None,
-        ts: String::new(),
-        source: "t3".into(),
-        actor: Actor::Tool,
+    let mut event = metric_event(
+        &case_id,
+        NonZeroU64::MIN,
+        "t3",
+        Actor::Tool,
         event_type,
-        tool_name: None,
-        exit_code,
-        tokens: None,
-        duration_ms: None,
-        content: content.into(),
-        blob_ref: None,
-        reasoning: None,
-    };
-    Ok(DeterministicCardDistiller.distill(&DistillInput {
-        case_id: &case_id,
-        title: "Test session",
-        repo_id: None,
-        parent_session_id: None,
-        outcome: "success",
-        models: &[],
-        events: &[event],
-    }))
+        None,
+    );
+    event.content = content.into();
+    event.exit_code = exit_code;
+    Ok(distill_events(&case_id, &[event]))
 }
 
 #[test]

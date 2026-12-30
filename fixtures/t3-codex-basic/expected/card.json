@@ -23,7 +23,7 @@
   ],
   "metrics": {
     "event_count": 7,
-    "tool_calls": 3,
+    "tool_calls": 2,
     "duration_sec": 605,
     "models": [
       "gpt-example-codex"

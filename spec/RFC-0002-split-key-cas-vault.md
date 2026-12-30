@@ -1,92 +1,61 @@
-# RFC-0002: Split-Key Content-Addressed Vault (CAS) & Two-Binary Topology
+# RFC-0002: Split-key content-addressed vault and two-binary topology
 
 - **Status:** Draft (Checkpoint 2 review)
-- **Version:** `0.2.0`
+- **Draft version:** `0.2.0`
 - **Crates:** `tv-vault`, `tv-gateway`, `tv-cli`, `tv-daemon`
 - **License:** Apache-2.0
 
-## 1. Security Goal
+This draft describes the separation between archived source bytes and agent-readable data. See [architecture](../docs/architecture.md) for the current layout and [security](../SECURITY.md) for required custody and release checks.
 
-Eliminate trust-by-policy alone between `raw/` archives and agent-accessible `sanitized/`/`distilled/` data. Even if `Agent Read Gateway`, an MCP server, or a self-hosted read-only `tracevaultd` instance is compromised, it **physically lacks the cryptographic key required to decrypt `raw/` objects**.
+## 1. Security goal
 
-No custom cryptography is permitted. All encryption uses audited standard primitives (`age` X25519 / scrypt recipients or audited AEAD envelopes via the official Rust `age` crate) and `BLAKE3` for content addressing.
+The read interface must have no operation that decrypts raw objects. The workstation owner must keep the raw identity and plaintext staging away from agents and storage servers. The application boundary depends on deployment. A process with the owner's filesystem access may read the key files directly.
 
-## 2. Cryptographic Key Separation (Split-Key Model)
+No custom cryptography is permitted. The current [implementation](../crates/tv-vault/src/crypto.rs) uses separate `age::pq` identities and BLAKE3 content addresses.
 
-Every vault maintains two independent key domains:
+## 2. Key separation
 
-| Domain | Encrypts | Key Custody | Holders |
-| :--- | :--- | :--- | :--- |
-| **`raw` keypair** (`raw_recipient` / `raw_identity`) | `raw/*` client artifacts & raw manifest pointers | OS Keychain (`keyring`) / offline recovery backup / SSH or `age` identity | Local owner ingest & disaster-recovery restore **only** |
-| **`sanitized` keypair** (`sanitized_recipient` / `sanitized_identity`) | `manifest.json`, `sanitized/events.jsonl`, `sanitized/blobs/*`, `distilled/card.json` | OS Keychain (`keyring`) or read-only server keyfile (`0600`) | Local CLI/TUI, `tv-gateway`, and `tracevaultd` HTTP MCP |
+| Identity | Encrypted content | Required custody |
+| --- | --- | --- |
+| `keys/raw.agekey` | Objects for `raw/*` adapter artifacts | Trusted ingest workstation and offline recovery backup only |
+| `keys/sanitized.agekey` | Sanitized events and blobs, distilled cards, the **entire** revision manifest and the optional local evidence projection | Trusted workstation and offline recovery backup. A server may receive this key for replication or read-only MCP. |
 
-### Key Invariants
-1. `tv-gateway` and `tracevaultd` receive **only** `SanitizedKeyRing` (never `RawKeyRing`). Attempting to decrypt a `raw` object fails cryptographically.
-2. Secret material (`rclone.conf`, Keychain passwords, `age` private identities) is wrapped in `secrecy` (`ZeroizeOnDrop`), **never** logged, printed to `stdout`/`stderr`, serialized into `manifest.json`, or exposed to agent tools.
-3. Local cache (`~/.local/share/tracevault/cache/` or `~/.local/share/case-vault/cache/`) stores only `sanitized/` and `distilled/` plaintext with `0700` directories and `0600` files, rejecting symlinks component-wise.
+The manifest contains the mapping for **both** domains, including raw digests and source paths. Anyone with the sanitized identity and the objects can decrypt sanitized data outside the index permissions. Treat that key as sensitive. Never put private identities or credentials in an application log, manifest field or agent response.
 
-## 3. Content-Addressed Storage (CAS) Layout
+The local read cache accepts `sanitized/` and `distilled/` plaintext only. The index and cache need separate OS protection. Keychain storage remains a proposal. Current identities are files.
 
-Every backend (local filesystem/ZFS, SFTP, S3/R2/B2/MinIO/Garage, WebDAV, Google Drive) exposes the same key-value namespace via `opendal::Operator` wrapped with `RetryLayer` and `ConcurrencyLimitLayer`. For high-latency / quota-limited backends (such as Google Drive's ~1,000 req/100s quota), `tv-vault` also supports packed-revision bundles (`packs/<domain>/<case_id>_rev-<N>.tvpack.zst.age`) so a revision uploads in 2–3 HTTP requests while keeping the exact same split-key encryption and BLAKE3 verification invariants:
+## 3. Storage and reads
 
-```text
-<vault-root>/
-├── vault.meta.json                              # Public vault metadata (format version, public recipients, hash alg)
-├── objects/
-│   ├── raw/<b3[0..2]>/<blake3>.zst.age          # zstd-compressed, encrypted with raw_recipient
-│   └── sanitized/<b3[0..2]>/<blake3>.zst.age    # zstd-compressed, encrypted with sanitized_recipient
-├── refs/
-│   └── <case_id>/rev-<N>.json.age               # Revision pointer (encrypted with sanitized_recipient)
-└── proofs/
-    └── <case_id>/rev-<N>.proof.json             # Optional scrub/verification audit records
-```
+The [vault layout](../docs/architecture.md#vault-layout) defines the object, reference, proof and recipient metadata paths. The [case format](RFC-0001-open-trajectory-format.md) defines the logical plaintext files.
 
-### Object Framing & Integrity
-1. Compute `plaintext_blake3 = blake3(plaintext_bytes)` (and `sha256` where needed for v0.1 interoperability).
-2. Compress with `zstd` (deterministic level, bounded decompression cap on read to prevent zip-bomb OOM).
-3. Encrypt with the domain's `age` recipient (`raw_recipient` for `objects/raw/...`, `sanitized_recipient` for `objects/sanitized/...`).
-4. Write atomically (write temp + rename or single-PUT object store upload). CAS writes are naturally idempotent and deduplicated across revisions.
+1. Address a file by the BLAKE3 digest of its plaintext within its key domain. The manifest also stores SHA-256 for file verification.
+2. Compress the plaintext with Zstandard and encrypt it to the domain's recipient. Objects and refs are ciphertext. Recipient metadata and verification proofs are visible to the store.
+3. Reuse an existing object only after verification. Repeating an HTTP write with different ciphertext at the same object or reference path can return a conflict. Encryption of equal plaintext does not guarantee byte-identical ciphertext.
 
-### O(1) Cache-Miss Read Path (`read_case`)
-1. `tv-gateway` verifies `data_rights != client_nda` and `sensitivity != secret` on **both** `cases` and `revisions`.
-2. Checks local LRU cache (`0700`/`0600`, symlink-free). On hit, verifies expected digest if applicable.
-3. On miss, fetches **only the single target CAS object** `objects/sanitized/<prefix>/<blake3>.zst.age` via `SanitizedVaultReader::get_sanitized_object` in O(1) network round-trips (no full snapshot restore).
-4. Decrypts with `SanitizedKeyRing`, decompresses with bounded `zstd`, verifies `blake3(plaintext) == expected_blake3` **before** atomically writing to cache, and wraps in `<untrusted_case_data>`.
+### Reading a case
 
-## 4. Verification (`scrub` / Round-Trip) & Replication
+The [gateway](../crates/tv-gateway/src/gateway.rs) checks case and revision access before using the cache. It verifies the payload against the indexed digest. On a cache miss the requested view needs a single sanitized object. An outline or event page still uses the events object for that revision. Pagination bounds the response and does not imply a range read from storage.
 
-- **Primary verification (`RestoredVerified`):** After uploading a revision's objects and ref, re-fetch every referenced object from the primary `VaultBackend`, decrypt, decompress, and assert 100% hash equality against `manifest.json`. Zero symlinks permitted on any local materialize/restore path.
-- **Secondary replication (`ReplicatedSecondary`):** Replicate raw ciphertext objects (`objects/raw/...`, `objects/sanitized/...`, `refs/...`) directly to a second independent `VaultBackend` (e.g., own Linux NAS/ZFS <-> R2/B2/Google Drive) without needing the `raw` decryption key on the replication server, then verify ciphertext & ref digests.
-- **Optional legacy/restic interop:** An optional `rustic_core` adapter behind a Cargo feature flag allows reading or migrating existing v0.1 `restic` repositories (`vault-restic`).
+The gateway frames agent-facing results as untrusted data. A read that passes a digest check does not by itself establish the revision's `RestoredVerified` state. The [exporter](../crates/tv-export/src/exporter.rs) separately requires verified state, timestamp and export authorization.
 
-## 5. Storage-Agnostic `SanitizedVaultReader` & `VaultBackend` Traits
+## 4. Verification and replication
 
-Defined in `tv-vault` (with `RawKeyRing` gated behind non-default Cargo feature `raw-custody`, never enabled by `tv-gateway` or `tv-daemon`):
+The [primary workflow](../crates/tv-vault/src/workflow.rs) checks existing objects before reuse and reads back newly uploaded objects before publishing the reference. It decrypts and checks the restored bytes against the manifest. It then writes the encrypted manifest reference, checks it on read-back and writes the proof. Only after successful verification does the workstation record `RestoredVerified`. A later `scrub` checks the stored reference and objects again.
 
-- Read-only `SanitizedVaultReader` (used by `tv-gateway` & `tv-daemon`; cannot access `KeyDomain::Raw` or write):
-  - `backend_id(&self) -> &str`
-  - `get_sanitized_object(digest: &Blake3Digest) -> BoxFuture<Result<Bytes, VaultError>>`
-  - `head_sanitized_object(digest: &Blake3Digest) -> BoxFuture<Result<Option<u64>, VaultError>>`
-  - `get_ref(case_id: &CaseId, revision: RevisionNumber) -> BoxFuture<Result<Bytes, VaultError>>`
-  - `list_refs(case_id: Option<&CaseId>) -> BoxFuture<Result<Vec<RefKey>, VaultError>>`
-  - `get_vault_meta() -> BoxFuture<Result<VaultMeta, VaultError>>`
-  - `health_check() -> BoxFuture<Result<BackendHealth, VaultError>>`
-- Full `VaultBackend: SanitizedVaultReader` (used by `tv-cli` ingest, scrub, and replication):
-  - `put_vault_meta(meta: &VaultMeta) -> BoxFuture<Result<(), VaultError>>`
-  - `put_object(domain: KeyDomain, digest: &Blake3Digest, ciphertext: Bytes) -> BoxFuture<Result<(), VaultError>>`
-  - `get_object(domain: KeyDomain, digest: &Blake3Digest) -> BoxFuture<Result<Bytes, VaultError>>`
-  - `head_object(domain: KeyDomain, digest: &Blake3Digest) -> BoxFuture<Result<Option<u64>, VaultError>>`
-  - `put_ref(case_id: &CaseId, revision: RevisionNumber, ciphertext: Bytes) -> BoxFuture<Result<(), VaultError>>`
-  - `put_proof(case_id: &CaseId, revision: RevisionNumber, proof_json: Bytes) -> BoxFuture<Result<(), VaultError>>`
+[Secondary replication](../docs/self-hosting.md#replicate-a-revision) uses the sanitized identity to read the manifest. The copier transfers ciphertext for both domains and the encrypted reference, then checks the copy. It needs no raw identity. Only the workstation replication command advances its own index to `ReplicatedSecondary`. A server-side report leaves the workstation index unchanged.
 
-`OpenDalBackend` implements `VaultBackend` across `fs`, `sftp`, `s3` (AWS/R2/B2/MinIO/Garage), `webdav`, and `gdrive` with exponential backoff via `opendal::layers::RetryLayer`.
+This checks the captured artifacts. There is no CLI command to recreate an entire client database. A secondary store cannot replace recovery copies of the keys and a consistent index snapshot.
 
-## 6. Two-Binary Topology
+## 5. Storage interfaces
 
-1. **`tracevault` (`tv-cli`):** Single static binary for developer laptops/workstations.
-   - Zero-config local mode: discovers local clients read-only, indexes into local SQLite+FTS5, opens `ratatui` TUI immediately with zero cloud setup.
-   - Full ingest/vault mode: collects sessions, encrypts split-key CAS objects, verifies round-trip, runs `doctor`, `gc --dry-run`, and local `stdio` MCP (`rmcp`).
-2. **`tracevaultd` (`tv-daemon`):** Lightweight server daemon for self-hosted hardware (NVMe/ZFS/NAS).
-   - Accepts authenticated CAS pushes (`objects/raw/*` stored opaque as ciphertext; server never receives `raw_identity`).
-   - Replicates ciphertext to a secondary cloud backend (`ReplicatedSecondary`).
-   - Serves read-only `rmcp` Streamable HTTP MCP using **only** `SanitizedKeyRing`.
+Use the [Rust traits](../crates/tv-vault/src/lib.rs) for signatures and return types.
+
+- `SanitizedVaultReader` exposes sanitized object reads, references, metadata and backend health. It cannot fetch raw objects or write.
+- `VaultBackend` extends it with writes, access to ciphertext in both domains and storage identity checks. Ciphertext access alone does not grant decryption.
+- `RawKeyRing` and raw encryption and decryption are gated by `tv-vault/raw-custody`. Only `tv-cli` enables this feature. [Build each binary separately](../SECURITY.md#release-isolation).
+
+## 6. Deployment and deferred work
+
+The `tracevault` CLI supports local filesystem storage, a remote HTTP receiver and [configured cloud backends](../crates/tv-cli/src/backend/config.rs) for S3, WebDAV and Google Drive. The `tracevaultd` daemon uses a filesystem primary and can copy to a distinct filesystem secondary. It can serve HTTP MCP with a sanitized key, an authorized read token and a separately supplied SQLite snapshot.
+
+Packed revision uploads, an SFTP backend in the CLI and restic migration are draft proposals. They are unavailable as storage selections in this checkout.

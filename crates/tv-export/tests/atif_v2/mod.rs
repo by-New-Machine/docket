@@ -169,6 +169,8 @@ async fn atif_v2_jsonl_writes_meta_header_and_unified_colocated_actions() -> Res
     assert_eq!(traj["trajectory"]["schema_version"], ATIF_V2_SCHEMA_VERSION);
     assert_eq!(traj["trajectory"]["agent"]["name"], "codex");
     assert_eq!(traj["trajectory"]["final_metrics"]["total_events"], 6);
+    // The archived fixture card has a stale tool_calls value of zero.
+    assert_eq!(traj["trajectory"]["final_metrics"]["total_tool_calls"], 2);
 
     let steps = traj["trajectory"]["steps"]
         .as_array()
@@ -214,9 +216,27 @@ async fn atif_v2_tar_zst_is_deterministic_valid_ustar_and_handles_max_len_case_i
     let long_digest = sha256_hex(long_id.as_bytes());
     let lookalike_id = format!("{}_{}", &long_id[..72], &long_digest[..16]);
     assert_eq!(lookalike_id.len(), 89);
+    let mut events = tool_pair_events(OPEN);
+    for (seq, source, actor, kind, exit_code) in [
+        (7, "t3", "tool", "error", Some(1)),
+        (8, "t3", "tool", "tool_result", Some(0)),
+        (9, "codex", "tool", "tool_result", Some(0)),
+        (10, "t3", "system", "error", Some(1)),
+        (11, "t3", "tool", "message", None),
+    ] {
+        let event = json!({
+            "case_id": OPEN, "seq": seq, "span_id": format!("{source}:{seq}"),
+            "parent_span_id": null, "ts": "2026-12-29T10:00:06Z",
+            "source": source, "actor": actor, "type": kind, "tool_name": "command_execution",
+            "exit_code": exit_code, "tokens": null, "duration_ms": null,
+            "content": "$ cargo test", "blob_ref": null
+        });
+        events.push_str(&event.to_string());
+        events.push('\n');
+    }
     fixture
         .seed(Seed {
-            events: tool_pair_events(OPEN),
+            events,
             ..Seed::open(OPEN)
         })
         .await?;
@@ -236,7 +256,7 @@ async fn atif_v2_tar_zst_is_deterministic_valid_ustar_and_handles_max_len_case_i
         let report = exporter.export_report(&req).await?;
         assert_eq!(report.format, ExportFormat::AtifV2TarZst);
         assert_eq!(report.exported_cases, 3);
-        assert_eq!(report.exported_events, 10);
+        assert_eq!(report.exported_events, 15);
     }
 
     #[cfg(unix)]
@@ -264,7 +284,7 @@ async fn atif_v2_tar_zst_is_deterministic_valid_ustar_and_handles_max_len_case_i
     )?;
     assert_eq!(manifest["schema_version"], ATIF_V2_SCHEMA_VERSION);
     assert_eq!(manifest["exported_cases"], 3);
-    assert_eq!(manifest["exported_events"], 10);
+    assert_eq!(manifest["exported_events"], 15);
 
     let entries = manifest["entries"].as_array().ok_or("entries array")?;
     assert_eq!(entries.len(), 3);
@@ -281,6 +301,11 @@ async fn atif_v2_tar_zst_is_deterministic_valid_ustar_and_handles_max_len_case_i
         assert_eq!(lines[0]["type"], "meta");
         assert_eq!(lines[1]["type"], "trajectory");
         assert_eq!(lines[1]["trajectory"]["session_id"], entry["case_id"]);
+        let expected_calls = if entry["case_id"] == OPEN { 4 } else { 0 };
+        assert_eq!(
+            lines[1]["trajectory"]["final_metrics"]["total_tool_calls"],
+            expected_calls
+        );
     }
     Ok(())
 }
@@ -350,6 +375,10 @@ async fn atif_v2_handles_duplicate_span_ids_and_preserves_call_exit_code() -> Re
         .lines()
         .map(serde_json::from_str)
         .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(
+        lines[1]["trajectory"]["final_metrics"]["total_tool_calls"],
+        3
+    );
     let steps = lines[1]["trajectory"]["steps"]
         .as_array()
         .ok_or("steps array")?;
