@@ -155,6 +155,7 @@ pub(crate) fn adapter_error(error: AdapterError) -> String {
         // Plugin stderr and malformed payloads can contain the entire input.
         AdapterError::PluginProtocol(_) => "adapter plugin failed or returned invalid data".into(),
         AdapterError::MalformedRecord(_) => "malformed source record".into(),
+        AdapterError::OversizedRecord(_) => "source record exceeds size limit".into(),
         AdapterError::NotFound(_) => "session not found".into(),
         other => other.to_string(),
     }

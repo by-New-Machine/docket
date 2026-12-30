@@ -4,20 +4,36 @@ pub mod schema;
 pub mod sqlite;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tv_spec::{
-    ArtifactState, Blake3Digest, CaseCard, CaseId, CaseManifest, Classification, DataRights,
-    HexDigest64, LinkConfidence, RevisionNumber, SafeRelPath, SnapshotId, SpecError,
-    TransitionGuards,
+    Actor, ArtifactState, Blake3Digest, CaseCard, CaseId, CaseManifest, Classification, DataRights,
+    EventSpan, EventType, HexDigest64, LinkConfidence, RevisionNumber, SafeRelPath, SnapshotId,
+    SpecError, TransitionGuards,
 };
 
 pub use cache::{DEFAULT_CACHE_MAX_BYTES, SecureCache};
 pub use sqlite::{
-    IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, MigrationState, ReadOnlySqliteIndex,
-    SqliteIndex,
+    IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, LatestArtifactWatermark,
+    MigrationState, ReadOnlySqliteIndex, SqliteIndex,
 };
+
+/// Maximum number of sanitized events indexed per case in `events_fts`.
+pub const MAX_INDEXED_EVENTS_PER_CASE: usize = 500;
+/// Maximum Unicode scalar values indexed from a single sanitized event body.
+pub const MAX_INDEXED_EVENT_CHARS: usize = 4_096;
+/// Maximum Unicode scalar values indexed from a single event `tool_name`.
+pub const MAX_INDEXED_TOOL_NAME_CHARS: usize = 256;
+/// Maximum cumulative UTF-8 bytes indexed per case in `events_fts`.
+pub const MAX_INDEXED_EVENT_BYTES_PER_CASE: usize = 256 * 1024;
+/// Maximum UTF-8 byte length accepted for an FTS5 search query string.
+pub const MAX_FTS_QUERY_BYTES: usize = 4_096;
+/// Maximum unique search terms accepted in an FTS5 query.
+pub const MAX_FTS_QUERY_TERMS: usize = 64;
+/// Maximum pagination offset for event-level FTS5 queries.
+pub const MAX_EVENT_SEARCH_OFFSET: u32 = 10_000;
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -83,6 +99,68 @@ pub struct SearchHit {
     pub error_tags: Vec<String>,
     pub snippet: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct EventSearchQuery {
+    pub query: String,
+    pub case_id: Option<CaseId>,
+    pub repo_id: Option<String>,
+    pub actor: Option<Actor>,
+    pub event_type: Option<EventType>,
+    pub tool_name: Option<String>,
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
+}
+
+impl Default for EventSearchQuery {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            case_id: None,
+            repo_id: None,
+            actor: None,
+            event_type: None,
+            tool_name: None,
+            limit: 20,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventSearchHit {
+    pub case_id: CaseId,
+    pub revision: RevisionNumber,
+    pub seq: NonZeroU64,
+    pub actor: Actor,
+    pub event_type: EventType,
+    pub tool_name: Option<String>,
+    pub snippet: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedEventInput {
+    pub seq: NonZeroU64,
+    pub actor: Actor,
+    pub event_type: EventType,
+    pub tool_name: Option<String>,
+    pub content: String,
+}
+
+impl From<&EventSpan> for IndexedEventInput {
+    fn from(span: &EventSpan) -> Self {
+        Self {
+            seq: span.seq,
+            actor: span.actor,
+            event_type: span.event_type,
+            tool_name: span.tool_name.clone(),
+            content: span.content.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +232,8 @@ pub trait SearchableCardSource {
 
 pub trait IndexReader: Send + Sync {
     fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError>;
+
+    fn search_events(&self, query: &EventSearchQuery) -> Result<Vec<EventSearchHit>, IndexError>;
 
     fn get_case(&self, case_id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError>;
 

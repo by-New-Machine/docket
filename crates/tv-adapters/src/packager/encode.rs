@@ -9,11 +9,21 @@ use crate::{AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES};
 
 pub(super) fn check_size(kind: &str, bytes: usize) -> Result<(), AdapterError> {
     if bytes as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
-        return Err(AdapterError::MalformedRecord(format!(
+        return Err(AdapterError::OversizedRecord(format!(
             "{kind} exceeded the 128 MiB per-file staging limit"
         )));
     }
     Ok(())
+}
+
+fn map_serde_encode_error(context: &str, error: &serde_json::Error) -> AdapterError {
+    if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+        AdapterError::OversizedRecord(format!(
+            "{context}: serialized file exceeded the 128 MiB per-file staging limit"
+        ))
+    } else {
+        AdapterError::MalformedRecord(format!("{context}: {error}"))
+    }
 }
 
 pub(super) struct FileBuffer {
@@ -35,15 +45,18 @@ impl FileBuffer {
         } else {
             serde_json::to_writer(&mut *self, event)
         }
-        .map_err(|e| {
-            AdapterError::MalformedRecord(format!("encode sanitized/events.jsonl: {e}"))
-        })?;
+        .map_err(|e| map_serde_encode_error("encode sanitized/events.jsonl", &e))?;
         self.newline()
     }
 
     fn newline(&mut self) -> Result<(), AdapterError> {
-        self.write_all(b"\n")
-            .map_err(|e| AdapterError::MalformedRecord(e.to_string()))
+        self.write_all(b"\n").map_err(|e| {
+            if e.kind() == io::ErrorKind::FileTooLarge {
+                AdapterError::OversizedRecord(e.to_string())
+            } else {
+                AdapterError::MalformedRecord(e.to_string())
+            }
+        })
     }
 
     pub(super) fn finish(self) -> Bytes {
@@ -71,7 +84,7 @@ impl Write for FileBuffer {
 pub(super) fn pretty_json(value: &impl Serialize) -> Result<Bytes, AdapterError> {
     let mut buffer = FileBuffer::new();
     serde_json::to_writer_pretty(&mut buffer, value)
-        .map_err(|e| AdapterError::MalformedRecord(format!("serialize staged JSON failed: {e}")))?;
+        .map_err(|e| map_serde_encode_error("serialize staged JSON failed", &e))?;
     buffer.newline()?;
     Ok(buffer.finish())
 }
@@ -119,10 +132,16 @@ mod tests {
         buffer.event(&event)?;
         buffer.event(&event)?;
         assert_eq!(buffer.bytes.len() as u64, buffer.limit);
-        assert!(buffer.event(&event).is_err());
+        assert!(matches!(
+            buffer.event(&event),
+            Err(AdapterError::OversizedRecord(_))
+        ));
         let mut short = FileBuffer::new();
         short.limit = length - 1;
-        assert!(short.event(&event).is_err());
+        assert!(matches!(
+            short.event(&event),
+            Err(AdapterError::OversizedRecord(_))
+        ));
         Ok(())
     }
 }

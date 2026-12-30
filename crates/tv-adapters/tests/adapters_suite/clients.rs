@@ -30,7 +30,7 @@ fn claude_discovery_reads_head_and_tail_but_does_not_scan_the_middle() -> TestRe
     assert_eq!(sessions[0].cwd.as_deref(), Some(Path::new("/work")));
     assert_eq!(sessions[0].updated_at, "2026-03-01T00:00:00Z");
     assert!(
-        matches!(adapter.load_session("large"), Err(AdapterError::MalformedRecord(ref reason))
+        matches!(adapter.load_session("large"), Err(AdapterError::OversizedRecord(ref reason))
         if reason.contains("128 MiB"))
     );
     Ok(())
@@ -139,7 +139,10 @@ fn codex_probes_numeric_versions_and_preserves_compressed_rollouts() -> TestResu
     assert_eq!(session.events[2].exit_code, Some(7));
     assert_eq!(session.events[2].parent_span_id.as_deref(), Some("codex:c"));
     assert_eq!(session.outcome, "failed");
-    assert_eq!(&session.raw_artifact.raw_bytes[..], &compressed);
+    assert_eq!(
+        session.raw_artifact.raw_bytes().map(AsRef::as_ref),
+        Some(compressed.as_slice())
+    );
     assert_eq!(
         session.raw_artifact.raw_sha256,
         tv_adapters::hash::sha256_digest(&compressed)?
@@ -152,7 +155,8 @@ fn codex_probes_numeric_versions_and_preserves_compressed_rollouts() -> TestResu
 }
 
 #[test]
-fn codex_rejects_malformed_interior_records_and_capped_decompression() -> TestResult {
+fn codex_rejects_malformed_interior_records_and_enforces_streaming_and_chunking_limits()
+-> TestResult {
     let tmp = TempDir::new()?;
     let path = tmp.path().join("session.jsonl.zst");
     write_codex_db(&tmp.path().join("state_5.sqlite"), &path)?;
@@ -162,19 +166,181 @@ fn codex_rejects_malformed_interior_records_and_capped_decompression() -> TestRe
         adapter.load_session("test"),
         Err(AdapterError::MalformedRecord(_))
     ));
+
+    // A compressed rollout whose decompressed stream exceeds 128 MiB succeeds when disk size <= 128 MiB.
     let mut encoder = zstd::stream::write::Encoder::new(File::create(&path)?, 1)?;
+    let first = br#"{"type":"response_item","payload":{"type":"message","role":"user","content":"Big session"}}
+"#;
+    encoder.write_all(first)?;
     let mut block = vec![b' '; 64 * 1024];
     block[0] = b'{';
     block[1] = b'}';
     block[65_535] = b'\n';
-    for _ in 0..2048 {
+    for _ in 0..2050 {
         encoder.write_all(&block)?;
     }
-    encoder.write_all(b"\n")?;
     encoder.finish()?;
+    let big = adapter.load_session("test")?;
+    assert_eq!(big.first_user_text, "Big session");
+    assert!(!big.raw_artifact.raw_data.is_chunked());
+    assert_eq!(
+        big.raw_artifact.raw_sha256,
+        tv_adapters::hash::sha256_digest(&fs::read(&path)?)?
+    );
+
+    // Enforcing stream, line, extracted-content, and raw limits via RolloutLimits.
+    let stream_capped = adapter
+        .clone()
+        .with_rollout_limits(tv_adapters::RolloutLimits {
+            max_stream_bytes: 64 * 1024,
+            ..tv_adapters::RolloutLimits::default()
+        });
+    assert!(matches!(
+        stream_capped.load_session("test"),
+        Err(AdapterError::OversizedRecord(ref msg)) if msg.contains("decompression stream cap")
+    ));
+
+    let plain_path = tmp.path().join("large.jsonl");
+    let line_a = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"alpha\"}}\n";
+    let line_b = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"beta\"}}\n";
+    let body = format!("{line_a}{line_b}");
+    fs::write(&plain_path, &body)?;
+    write_codex_db(&tmp.path().join("state_6.sqlite"), &plain_path)?;
+
+    // Chunked raw artifact: file > single_object_bytes splits cleanly into deterministic chunks with whole-file SHA-256.
+    let chunked_adapter = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
+        tv_adapters::RolloutLimits {
+            single_object_bytes: 64,
+            chunk_bytes: 50,
+            max_raw_bytes: 1024,
+            max_stream_bytes: 1024,
+            max_line_bytes: 512,
+            max_extracted_events_bytes: 1024,
+        },
+    );
+    let chunked = chunked_adapter.load_session("test")?;
+    assert!(chunked.raw_artifact.raw_data.is_chunked());
+    assert!(chunked.raw_artifact.chunks().len() >= 3);
+    let reassembled: Vec<u8> = chunked
+        .raw_artifact
+        .chunks()
+        .iter()
+        .flat_map(|c| c.iter().copied())
+        .collect();
+    assert_eq!(reassembled, body.as_bytes());
+    assert_eq!(chunked.raw_artifact.total_bytes(), body.len() as u64);
+    assert_eq!(
+        chunked.raw_artifact.raw_sha256,
+        tv_adapters::hash::sha256_digest(body.as_bytes())?
+    );
+
+    // Per-line cap rejects a single oversized line without newline.
+    let line_capped = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
+        tv_adapters::RolloutLimits {
+            max_line_bytes: 32,
+            ..tv_adapters::RolloutLimits::default()
+        },
+    );
+    assert!(matches!(
+        line_capped.load_session("test"),
+        Err(AdapterError::OversizedRecord(ref msg)) if msg.contains("rollout line exceeds")
+    ));
+
+    // Extracted events cap rejects dense event streams cleanly.
+    let extracted_capped = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
+        tv_adapters::RolloutLimits {
+            max_extracted_events_bytes: 4,
+            ..tv_adapters::RolloutLimits::default()
+        },
+    );
+    assert!(matches!(
+        extracted_capped.load_session("test"),
+        Err(AdapterError::OversizedRecord(ref msg)) if msg.contains("extracted events exceed")
+    ));
+
+    // Raw file cap rejects files larger than max_raw_bytes immediately.
+    let raw_capped = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
+        tv_adapters::RolloutLimits {
+            max_raw_bytes: 32,
+            ..tv_adapters::RolloutLimits::default()
+        },
+    );
+    assert!(matches!(
+        raw_capped.load_session("test"),
+        Err(AdapterError::OversizedRecord(ref msg)) if msg.contains("raw rollout exceeds")
+    ));
+    Ok(())
+}
+
+#[test]
+fn codex_bounds_extracted_metadata_chunk_edges_and_long_rollout_filenames() -> TestResult {
+    let tmp = TempDir::new()?;
+    let line_a = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"alpha\"}}\n";
+    let line_b = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"beta\"}}\n";
+    let body = format!("{line_a}{line_b}");
+    let plain_path = tmp.path().join("edge.jsonl");
+    fs::write(&plain_path, &body)?;
+    write_codex_db(&tmp.path().join("state_6.sqlite"), &plain_path)?;
+
+    // Exact boundary: file == single_object_bytes stays Single, and exact multiple of chunk_bytes splits cleanly without empty trailing chunk.
+    let exact_single = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
+        tv_adapters::RolloutLimits {
+            single_object_bytes: body.len() as u64,
+            chunk_bytes: 50,
+            ..tv_adapters::RolloutLimits::default()
+        },
+    );
     assert!(
-        matches!(adapter.load_session("test"), Err(AdapterError::MalformedRecord(ref msg))
-        if msg.contains("128 MiB"))
+        !exact_single
+            .load_session("test")?
+            .raw_artifact
+            .raw_data
+            .is_chunked()
+    );
+
+    let half = body.len() / 2;
+    let exact_two_chunks = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
+        tv_adapters::RolloutLimits {
+            single_object_bytes: half as u64,
+            chunk_bytes: half,
+            ..tv_adapters::RolloutLimits::default()
+        },
+    );
+    let split = exact_two_chunks.load_session("test")?;
+    assert!(split.raw_artifact.raw_data.is_chunked());
+    assert!(split.raw_artifact.chunks().iter().all(|c| !c.is_empty()));
+
+    // Empty-content function_call with large call_id / call_spans is counted against max_extracted_events_bytes.
+    let call_path = tmp.path().join("call_id_oom.jsonl");
+    let big_id = "x".repeat(512);
+    let call_line = format!(
+        r#"{{"type":"response_item","payload":{{"type":"function_call","call_id":"{big_id}","name":"run","arguments":""}}}}"#
+    );
+    fs::write(&call_path, format!("{call_line}\n"))?;
+    write_codex_db(&tmp.path().join("state_7.sqlite"), &call_path)?;
+    let meta_capped = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
+        tv_adapters::RolloutLimits {
+            max_extracted_events_bytes: 1024,
+            ..tv_adapters::RolloutLimits::default()
+        },
+    );
+    assert!(matches!(
+        meta_capped.load_session("test"),
+        Err(AdapterError::OversizedRecord(ref msg)) if msg.contains("extracted events exceed")
+    ));
+
+    // Long (>220 byte) rollout filename is deterministically shortened so chunked .part-0001 fits filesystem limits.
+    let long_name = format!("{}.jsonl", "a".repeat(235));
+    let long_path = tmp.path().join(&long_name);
+    fs::write(&long_path, line_a)?;
+    write_codex_db(&tmp.path().join("state_8.sqlite"), &long_path)?;
+    let long_sess = CodexAdapter::new(tmp.path().to_path_buf()).load_session("test")?;
+    let raw_name = long_sess.raw_artifact.raw_filename.as_str();
+    assert!(raw_name.len() <= 226);
+    assert!(
+        Path::new(raw_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
     );
     Ok(())
 }
@@ -288,7 +454,10 @@ fn codex_reads_session_cwd_across_compressed_frames_without_a_database_column() 
     let session = adapter.load_session("test")?;
     assert_eq!(session.cwd.as_deref(), Some(Path::new("/work/restricted")));
     assert_eq!(session.first_user_text, "Request");
-    assert_eq!(&session.raw_artifact.raw_bytes[..], &compressed);
+    assert_eq!(
+        session.raw_artifact.raw_bytes().map(AsRef::as_ref),
+        Some(compressed.as_slice())
+    );
     Ok(())
 }
 

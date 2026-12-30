@@ -299,9 +299,8 @@ fn discover_file(path: &Path, stem: &str) -> io::Result<DiscoveredSession> {
 
 fn load_transcript(path: &Path) -> Result<Bytes, AdapterError> {
     let source_error = |e| AdapterError::SourceIo(format!("read claude session failed: {e}"));
-    let too_large = || AdapterError::MalformedRecord("Claude session exceeds 128 MiB".to_owned());
-    let file = File::open(path).map_err(source_error)?;
-    let len = file.metadata().map_err(source_error)?.len();
+    let too_large = || AdapterError::OversizedRecord("Claude session exceeds 128 MiB".to_owned());
+    let (file, len) = crate::open_regular_source_file(path).map_err(source_error)?;
     if len > MAX_CLAUDE_FILE_BYTES {
         return Err(too_large());
     }
@@ -478,7 +477,7 @@ impl SourceAdapter for ClaudeAdapter {
                 storage_kind: "file".to_owned(),
                 source_path: path,
                 raw_filename,
-                raw_bytes,
+                raw_data: crate::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
             events,

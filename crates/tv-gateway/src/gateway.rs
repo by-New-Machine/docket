@@ -1,5 +1,8 @@
 use bytes::Bytes;
-use tv_index::{IndexReader, IndexedRevisionRecord, SearchHit, SearchQuery, SecureCache};
+use tv_index::{
+    EventSearchHit, EventSearchQuery, IndexReader, IndexedRevisionRecord, SearchHit, SearchQuery,
+    SecureCache,
+};
 use tv_spec::{
     CaseId, Classification, EventSpan, HexDigest64, ReadView, RevisionNumber, SafeRelPath,
     UntrustedFramePage, wrap_untrusted_case_data, wrap_untrusted_case_data_paged,
@@ -263,6 +266,10 @@ where
 {
     fn search_cases(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, GatewayError> {
         Ok(self.deps.index.search_fts(query)?)
+    }
+
+    fn search_events(&self, query: &EventSearchQuery) -> Result<Vec<EventSearchHit>, GatewayError> {
+        Ok(self.deps.index.search_events(query)?)
     }
 
     fn read_case<'a>(

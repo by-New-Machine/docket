@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -38,21 +39,31 @@ pub(super) fn discover(conn: &Connection) -> Result<Vec<DiscoveredSession>, Adap
         "SELECT t.thread_id, {title}, {root}, {updated}, {payload} FROM {THREADS} t \
          {project_join} WHERE {deleted} IS NULL ORDER BY {updated} DESC, t.thread_id ASC"
     ))?;
+    let mut repo_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
     let sessions = stmt
         .query_map([], |r| {
             let workspace_root: Option<String> = r.get(2)?;
             let payload_raw = text(r, 4)?;
-            let worktree_cwd = serde_json::from_str::<serde_json::Value>(&payload_raw)
-                .ok()
-                .and_then(|v| {
-                    v.get("worktreePath")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                });
+            let worktree_cwd = if payload_raw.contains("worktreePath") {
+                serde_json::from_str::<serde_json::Value>(&payload_raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("worktreePath")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                    })
+            } else {
+                None
+            };
             let workspace_path = workspace_root.filter(|s| !s.is_empty()).map(PathBuf::from);
-            let cwd = worktree_cwd.or_else(|| workspace_path.clone());
-            let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+            let cwd = worktree_cwd.or(workspace_path);
+            let repo_id = cwd.as_ref().and_then(|path| {
+                repo_cache
+                    .entry(path.clone())
+                    .or_insert_with(|| crate::infer_repo_id_from_cwd(path))
+                    .clone()
+            });
             Ok(DiscoveredSession {
                 source: "t3".to_owned(),
                 native_id: r.get(0)?,

@@ -208,6 +208,13 @@ impl tv_index::IndexReader for SplitIndex {
         self.index.search_fts(query)
     }
 
+    fn search_events(
+        &self,
+        query: &tv_index::EventSearchQuery,
+    ) -> std::result::Result<Vec<tv_index::EventSearchHit>, tv_index::IndexError> {
+        self.index.search_events(query)
+    }
+
     fn get_case(
         &self,
         id: &CaseId,

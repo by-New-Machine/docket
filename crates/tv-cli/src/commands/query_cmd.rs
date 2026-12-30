@@ -1,11 +1,11 @@
 mod title;
 
 use crate::backend::Backend;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde_json::json;
 use tv_gateway::{FetchSource, Gateway, ReadCaseRequest};
-use tv_index::{IndexReader, SearchQuery, SqliteIndex};
-use tv_spec::{CaseId, HexDigest64, RevisionNumber};
+use tv_index::{EventSearchQuery, IndexReader, SearchQuery, SqliteIndex};
+use tv_spec::{Actor, CaseId, EventType, HexDigest64, RevisionNumber};
 use tv_vault::SanitizedVaultReader;
 
 use super::{
@@ -15,28 +15,85 @@ use crate::gc::evaluate_gc_dry_run;
 use crate::paths::VaultPaths;
 use crate::terminal_field;
 
+/// Event actor filter for `search --events`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliActor {
+    User,
+    Assistant,
+    Tool,
+    System,
+}
+
+impl From<CliActor> for Actor {
+    fn from(value: CliActor) -> Self {
+        match value {
+            CliActor::User => Self::User,
+            CliActor::Assistant => Self::Assistant,
+            CliActor::Tool => Self::Tool,
+            CliActor::System => Self::System,
+        }
+    }
+}
+
+/// Event type filter for `search --events`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliEventType {
+    Message,
+    ToolCall,
+    ToolResult,
+    Error,
+    Compaction,
+}
+
+impl From<CliEventType> for EventType {
+    fn from(value: CliEventType) -> Self {
+        match value {
+            CliEventType::Message => Self::Message,
+            CliEventType::ToolCall => Self::ToolCall,
+            CliEventType::ToolResult => Self::ToolResult,
+            CliEventType::Error => Self::Error,
+            CliEventType::Compaction => Self::Compaction,
+        }
+    }
+}
+
 /// Full-text search and structured filters.
 #[derive(Debug, Args)]
 pub struct SearchArgs {
     /// Full-text query. Leave empty to browse searchable cases.
     #[arg(default_value = "")]
     pub query: String,
+    /// Search sanitized event bodies (`events_fts`) instead of case summaries.
+    #[arg(long)]
+    pub events: bool,
+    /// Restrict `--events` search to one case ID.
+    #[arg(long, value_name = "ID")]
+    pub case: Option<String>,
     /// Match this repository ID exactly.
     #[arg(long)]
     pub repo: Option<String>,
-    /// Select a recorded outcome, such as success or failed.
+    /// Select a recorded outcome, such as success or failed (case search).
     #[arg(long)]
     pub outcome: Option<String>,
-    /// Match a failure tag.
+    /// Match a failure tag (case search).
     #[arg(long)]
     pub error_tag: Option<String>,
-    /// Start of the indexed update interval (inclusive).
+    /// Start of the indexed update interval (inclusive, case search).
     #[arg(long)]
     pub date_from: Option<String>,
-    /// End of the indexed update interval (inclusive).
+    /// End of the indexed update interval (inclusive, case search).
     #[arg(long)]
     pub date_to: Option<String>,
-    /// Maximum number of matching cases.
+    /// Filter `--events` by actor.
+    #[arg(long, value_enum)]
+    pub actor: Option<CliActor>,
+    /// Filter `--events` by event type.
+    #[arg(long, value_enum)]
+    pub event_type: Option<CliEventType>,
+    /// Filter `--events` by exact tool name.
+    #[arg(long)]
+    pub tool: Option<String>,
+    /// Maximum number of matching cases or events.
     #[arg(long, default_value_t = 20)]
     pub limit: u32,
     /// Skip this many matches before returning results.
@@ -159,11 +216,97 @@ pub(super) async fn cmd_list(
     }
 }
 
+fn cmd_search_events(
+    paths: &VaultPaths,
+    args: SearchArgs,
+    as_json: bool,
+) -> Result<String, (u8, String)> {
+    if args.outcome.is_some()
+        || args.error_tag.is_some()
+        || args.date_from.is_some()
+        || args.date_to.is_some()
+    {
+        return Err(invalid_argument(
+            "--outcome, --error-tag, --date-from, and --date-to apply to case search, not --events",
+        ));
+    }
+    let case_id = args
+        .case
+        .map(CaseId::parse)
+        .transpose()
+        .map_err(invalid_argument)?;
+    let idx = SqliteIndex::open_readonly(&paths.index_db).map_err(|e| (1, e.to_string()))?;
+    let hits = idx
+        .search_events(&EventSearchQuery {
+            query: args.query,
+            case_id,
+            repo_id: args.repo,
+            actor: args.actor.map(Into::into),
+            event_type: args.event_type.map(Into::into),
+            tool_name: args.tool,
+            limit: args.limit,
+            offset: args.offset,
+        })
+        .map_err(|e| (1, e.to_string()))?;
+    if as_json {
+        let items: Vec<_> = hits
+            .iter()
+            .map(|h| {
+                json!({
+                    "case_id": h.case_id.as_str(),
+                    "revision": h.revision.get(),
+                    "seq": h.seq.get(),
+                    "actor": h.actor,
+                    "event_type": h.event_type,
+                    "tool_name": h.tool_name,
+                    "snippet": h.snippet,
+                    "updated_at": h.updated_at,
+                })
+            })
+            .collect();
+        json_output(&items)
+    } else if hits.is_empty() {
+        Ok("No matching events.".to_owned())
+    } else {
+        Ok(hits
+            .iter()
+            .map(|h| {
+                let tool = h
+                    .tool_name
+                    .as_deref()
+                    .map_or_else(String::new, |t| format!("  tool={}", terminal_field(t)));
+                format!(
+                    "{}  r{}  #{}  {:?}/{:?}{tool}  {}",
+                    h.case_id.as_str(),
+                    h.revision.get(),
+                    h.seq.get(),
+                    h.actor,
+                    h.event_type,
+                    terminal_field(&h.snippet)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+}
+
 pub(super) fn cmd_search(
     paths: &VaultPaths,
     args: SearchArgs,
     as_json: bool,
 ) -> Result<String, (u8, String)> {
+    if args.events {
+        return cmd_search_events(paths, args, as_json);
+    }
+    if args.case.is_some()
+        || args.actor.is_some()
+        || args.event_type.is_some()
+        || args.tool.is_some()
+    {
+        return Err(invalid_argument(
+            "--case, --actor, --event-type, and --tool require --events",
+        ));
+    }
     let idx = SqliteIndex::open_readonly(&paths.index_db).map_err(|e| (1, e.to_string()))?;
     let hits = idx
         .search_fts(&SearchQuery {

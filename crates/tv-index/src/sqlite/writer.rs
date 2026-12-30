@@ -13,7 +13,7 @@ use super::{
     str_to_link_conf, str_to_state,
 };
 use crate::schema::EFFECTIVE_POLICY;
-use crate::{DistilledRevisionWrite, IndexError, IndexWriter};
+use crate::{DistilledRevisionWrite, IndexError, IndexWriter, IndexedEventInput};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Policy {
@@ -102,6 +102,7 @@ fn save_latest(
     tx: &Transaction<'_>,
     write: &DistilledRevisionWrite,
     policy: Policy,
+    events: &[IndexedEventInput],
 ) -> Result<(), IndexError> {
     let manifest = &write.manifest;
     let id = manifest.case_id();
@@ -140,6 +141,7 @@ fn save_latest(
     if !policy.class.is_vault_only() {
         fts::remove_search_data(tx, id)?;
         fts::insert_search_data(tx, write)?;
+        let _ = fts::insert_event_search_data(tx, id, events)?;
     }
     Ok(())
 }
@@ -470,12 +472,55 @@ impl SqliteIndex {
         })
     }
 
+    /// Records a distilled revision along with bounded sanitized events for `events_fts`.
+    /// Vault-only (`client_nda` or `secret`) cases never store event text in the index.
+    pub fn record_distilled_revision_with_events(
+        &self,
+        write: &DistilledRevisionWrite,
+        events: &[IndexedEventInput],
+    ) -> Result<Classification, IndexError> {
+        let manifest = &write.manifest;
+        self.update_policy(
+            manifest.case_id(),
+            manifest.classification(),
+            manifest.allow_export(),
+            Some(write),
+            events,
+        )
+    }
+
+    /// Replaces the bounded `events_fts` entries for an existing searchable case.
+    /// Fails closed (purges any stale event rows and returns `0`) if the case is vault-only.
+    pub fn replace_case_events(
+        &self,
+        case_id: &CaseId,
+        events: &[IndexedEventInput],
+    ) -> Result<usize, IndexError> {
+        let (indexed, purged) = self.write(|tx| {
+            let Some(existing) = ExistingCase::load(tx, case_id)? else {
+                return Err(IndexError::NotFound(case_id.to_string()));
+            };
+            fts::remove_event_search_data(tx, case_id)?;
+            if existing.effective.class.is_vault_only() {
+                tx.execute("INSERT INTO pending_purges DEFAULT VALUES", [])?;
+                return Ok((0, true));
+            }
+            let count = fts::insert_event_search_data(tx, case_id, events)?;
+            Ok((count, false))
+        })?;
+        if purged {
+            super::checkpoint_purge(&*self.lock_conn()?, false)?;
+        }
+        Ok(indexed)
+    }
+
     fn update_policy(
         &self,
         id: &CaseId,
         class: Classification,
         allow_export: bool,
         write: Option<&DistilledRevisionWrite>,
+        events: &[IndexedEventInput],
     ) -> Result<Classification, IndexError> {
         let (effective, purged) = self.write(|tx| {
             let previous = ExistingCase::load(tx, id)?;
@@ -495,12 +540,11 @@ impl SqliteIndex {
             };
             if let Some(record) = write {
                 if previous.is_none_or(|prior| record.manifest.revision().get() > prior.latest) {
-                    save_latest(tx, record, policy)?;
+                    save_latest(tx, record, policy, events)?;
                 }
                 insert_revision(tx, record, policy)?;
             }
-            let purged = policy.class.is_vault_only()
-                && previous.is_some_and(|prior| prior.stored != policy || write.is_none());
+            let purged = policy.class.is_vault_only();
             Ok((policy.class, purged))
         })?;
         if purged {
@@ -515,13 +559,7 @@ impl IndexWriter for SqliteIndex {
         &self,
         write: &DistilledRevisionWrite,
     ) -> Result<Classification, IndexError> {
-        let manifest = &write.manifest;
-        self.update_policy(
-            manifest.case_id(),
-            manifest.classification(),
-            manifest.allow_export(),
-            Some(write),
-        )
+        self.record_distilled_revision_with_events(write, &[])
     }
 
     fn ratchet_classification(
@@ -529,7 +567,7 @@ impl IndexWriter for SqliteIndex {
         case_id: &CaseId,
         incoming: Classification,
     ) -> Result<Classification, IndexError> {
-        self.update_policy(case_id, incoming, true, None)
+        self.update_policy(case_id, incoming, true, None, &[])
     }
 
     fn transition_revision_state(

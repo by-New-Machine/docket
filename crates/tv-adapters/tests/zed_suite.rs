@@ -121,7 +121,7 @@ fn zstd_bomb_is_rejected_at_the_first_excess_byte() -> TestResult {
     for id in ["bomb", "tail"] {
         assert!(matches!(
             adapter.load_session(id),
-            Err(AdapterError::MalformedRecord(reason)) if reason.contains("128 MiB")
+            Err(AdapterError::OversizedRecord(reason)) if reason.contains("128 MiB")
         ));
     }
     Ok(())
@@ -164,7 +164,7 @@ fn discovery_does_not_read_data_and_load_checks_plain_json_size() -> TestResult 
     for oversized in ["big", "big-zstd"] {
         assert!(matches!(
             adapter.load_session(oversized),
-            Err(AdapterError::MalformedRecord(reason)) if reason.contains("128 MiB")
+            Err(AdapterError::OversizedRecord(reason)) if reason.contains("128 MiB")
         ));
     }
     Ok(())
@@ -196,7 +196,7 @@ fn sql_null_thread_data_is_not_reported_as_oversized() -> TestResult {
     }
     assert!(matches!(
         adapter.load_session("big-json"),
-        Err(AdapterError::MalformedRecord(reason)) if reason.contains("128 MiB")
+        Err(AdapterError::OversizedRecord(reason)) if reason.contains("128 MiB")
     ));
     Ok(())
 }
@@ -407,7 +407,8 @@ fn zstd_thread_restores_paths_and_events_and_exports_sorted_json() -> TestResult
     assert_eq!(raw.source, "zed");
     assert_eq!(raw.storage_kind, "sqlite_export");
     assert_eq!(raw.source_path, adapter.db_path());
-    assert_eq!(raw.raw_sha256, sha256_digest(&raw.raw_bytes)?);
+    let raw_bytes = raw.raw_bytes().ok_or("single raw payload")?;
+    assert_eq!(raw.raw_sha256, sha256_digest(raw_bytes)?);
     let mut expected = json!({
         "schema":"zed_export_v0.1", "thread":thread,
         "metadata":{"id":"t", "summary":"From row", "parent_id":"db-parent",
@@ -415,10 +416,7 @@ fn zstd_thread_restores_paths_and_events_and_exports_sorted_json() -> TestResult
             "folder_paths":"/a\n/b\n/c", "folder_paths_order":"2,0,1"}
     });
     expected.sort_all_objects();
-    assert_eq!(
-        std::str::from_utf8(&raw.raw_bytes)?,
-        format!("{expected:#}\n")
-    );
+    assert_eq!(std::str::from_utf8(raw_bytes)?, format!("{expected:#}\n"));
     Ok(())
 }
 
@@ -549,7 +547,11 @@ proptest! {
         for id in ["bytes", "thread"] {
             match adapter.load_session(id) {
                 Ok(session) => {
-                    let raw: Value = serde_json::from_slice(&session.raw_artifact.raw_bytes)?;
+                    let raw_bytes = session
+                        .raw_artifact
+                        .raw_bytes()
+                        .ok_or_else(|| TestCaseError::fail("expected single raw payload"))?;
+                    let raw: Value = serde_json::from_slice(raw_bytes)?;
                     prop_assert!(raw["thread"]["messages"].is_array());
                     prop_assert_eq!(session.native_id, id);
                 }

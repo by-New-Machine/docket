@@ -49,7 +49,7 @@ impl ZedAdapter {
             source_path: self.db_path.clone(),
             raw_filename: SafeFilename::parse(format!("zed_{}.json", safe_id_part(id)))?,
             raw_sha256: sha256_digest(&raw_bytes)?,
-            raw_bytes,
+            raw_data: crate::RawArtifactData::Single(raw_bytes),
         })
     }
 }
@@ -187,20 +187,26 @@ fn query_thread(conn: &Connection, id: &str) -> Result<(ThreadRow, Value), Adapt
 }
 
 fn too_large() -> AdapterError {
-    malformed("thread exceeds the 128 MiB limit")
+    AdapterError::OversizedRecord("Zed: thread exceeds the 128 MiB limit".to_owned())
 }
 
 fn decompress(data: &[u8]) -> Result<Vec<u8>, AdapterError> {
-    let invalid = |_| malformed("invalid zstd stream");
-    let mut decoder = zstd::stream::read::Decoder::new(data).map_err(invalid)?;
+    let decode_err = |e: std::io::Error| {
+        if crate::is_zstd_window_too_large(&e) {
+            too_large()
+        } else {
+            malformed("invalid zstd stream")
+        }
+    };
+    let mut decoder = zstd::stream::read::Decoder::new(data).map_err(decode_err)?;
     decoder
         .window_log_max(DEFAULT_MAX_DECOMPRESSED_BYTES.ilog2())
-        .map_err(invalid)?;
+        .map_err(decode_err)?;
     let mut buffer = Vec::new();
     decoder
         .take(DEFAULT_MAX_DECOMPRESSED_BYTES + 1)
         .read_to_end(&mut buffer)
-        .map_err(invalid)?;
+        .map_err(decode_err)?;
     if buffer.len() as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
         return Err(too_large());
     }

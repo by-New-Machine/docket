@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -7,49 +8,195 @@ use std::sync::OnceLock;
 use bytes::Bytes;
 use regex::Regex;
 use serde_json::{Map, Value};
-use tv_spec::{Actor, EventType};
+use sha2::{Digest, Sha256};
+use tv_spec::{Actor, EventType, HexDigest64};
 
-use crate::{AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, RawAdapterEvent, numeric_exit_code};
+use crate::{
+    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_EXTRACTED_EVENTS_BYTES,
+    DEFAULT_MAX_RAW_ARTIFACT_BYTES, DEFAULT_MAX_ROLLOUT_STREAM_BYTES, RAW_ARTIFACT_CHUNK_BYTES,
+    RawAdapterEvent, RawArtifactData, is_zstd_window_too_large, numeric_exit_code,
+    open_regular_source_file,
+};
+
+/// Bounded memory and size limits for reading and streaming Codex rollout files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RolloutLimits {
+    /// Files up to this raw size stay a single CAS object; larger files split into chunks.
+    pub single_object_bytes: u64,
+    /// Size of each chunk when splitting raw files larger than `single_object_bytes`.
+    pub chunk_bytes: usize,
+    /// Maximum total raw rollout file size accepted (compressed size for `.jsonl.zst`).
+    pub max_raw_bytes: u64,
+    /// Maximum total decompressed JSONL bytes streamed while extracting events.
+    pub max_stream_bytes: u64,
+    /// Maximum size of a single JSONL line before rejecting without allocating unbounded memory.
+    pub max_line_bytes: usize,
+    /// Maximum cumulative extracted event memory (structs, metadata, content, reasoning, call spans) retained per session.
+    pub max_extracted_events_bytes: u64,
+}
+
+impl Default for RolloutLimits {
+    fn default() -> Self {
+        Self {
+            single_object_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            chunk_bytes: RAW_ARTIFACT_CHUNK_BYTES,
+            max_raw_bytes: DEFAULT_MAX_RAW_ARTIFACT_BYTES,
+            max_stream_bytes: DEFAULT_MAX_ROLLOUT_STREAM_BYTES,
+            max_line_bytes: usize::try_from(DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap_or(usize::MAX),
+            max_extracted_events_bytes: DEFAULT_MAX_EXTRACTED_EVENTS_BYTES,
+        }
+    }
+}
 
 struct Capture {
     file: File,
-    raw: Vec<u8>,
+    limits: RolloutLimits,
+    chunk_cap: usize,
+    chunked: bool,
+    chunks: Vec<Bytes>,
+    current: Vec<u8>,
+    total_bytes: u64,
+    hasher: Sha256,
+    oversized: bool,
+}
+
+impl Capture {
+    fn new(file: File, initial_len: u64, limits: RolloutLimits) -> Self {
+        let single_cap = usize::try_from(limits.single_object_bytes).unwrap_or(usize::MAX);
+        let chunk_cap = limits.chunk_bytes.max(1).min(single_cap.max(1));
+        let initial_cap = usize::try_from(initial_len)
+            .unwrap_or(chunk_cap)
+            .min(chunk_cap);
+        Self {
+            file,
+            limits,
+            chunk_cap,
+            chunked: false,
+            chunks: Vec::new(),
+            current: Vec::with_capacity(initial_cap),
+            total_bytes: 0,
+            hasher: Sha256::new(),
+            oversized: false,
+        }
+    }
+
+    fn switch_to_chunked(&mut self) {
+        self.chunked = true;
+        if self.current.len() < self.chunk_cap {
+            return;
+        }
+        let existing = std::mem::take(&mut self.current);
+        let mut rest = existing.as_slice();
+        while rest.len() >= self.chunk_cap {
+            let (head, tail) = rest.split_at(self.chunk_cap);
+            self.chunks.push(Bytes::copy_from_slice(head));
+            rest = tail;
+        }
+        self.current = Vec::with_capacity(self.chunk_cap);
+        self.current.extend_from_slice(rest);
+    }
+
+    fn push_chunked(&mut self, mut slice: &[u8]) {
+        while !slice.is_empty() {
+            let space = self.chunk_cap.saturating_sub(self.current.len());
+            let take = slice.len().min(space);
+            self.current.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if self.current.len() == self.chunk_cap {
+                let cap = if slice.is_empty() { 0 } else { self.chunk_cap };
+                let finished = std::mem::replace(&mut self.current, Vec::with_capacity(cap));
+                self.chunks.push(Bytes::from(finished));
+            }
+        }
+    }
+
+    fn drain_remaining(&mut self) -> Result<(), AdapterError> {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match self.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if self.oversized || e.kind() == io::ErrorKind::FileTooLarge => {
+                    return Err(AdapterError::OversizedRecord(format!(
+                        "raw rollout exceeds {} byte limit",
+                        self.limits.max_raw_bytes
+                    )));
+                }
+                Err(e) => return Err(AdapterError::SourceIo(format!("read rollout failed: {e}"))),
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<(RawArtifactData, HexDigest64), AdapterError> {
+        let digest_bytes = self.hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for byte in digest_bytes {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        let raw_sha256 = HexDigest64::parse("sha256", hex)?;
+        let raw_data = if self.chunked {
+            if !self.current.is_empty() {
+                self.chunks.push(Bytes::from(self.current));
+            }
+            RawArtifactData::Chunked(self.chunks)
+        } else {
+            RawArtifactData::Single(Bytes::from(self.current))
+        };
+        Ok((raw_data, raw_sha256))
+    }
 }
 
 impl Read for Capture {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(buf)?;
-        if self.raw.len() as u64 + n as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
+        if n == 0 {
+            return Ok(0);
+        }
+        let next_total = self.total_bytes.saturating_add(n as u64);
+        if next_total > self.limits.max_raw_bytes {
+            self.oversized = true;
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "raw rollout exceeds 128 MiB",
+                io::ErrorKind::FileTooLarge,
+                format!(
+                    "raw rollout exceeds {} byte limit",
+                    self.limits.max_raw_bytes
+                ),
             ));
         }
-        self.raw.extend_from_slice(&buf[..n]);
+        self.total_bytes = next_total;
+        let data = &buf[..n];
+        self.hasher.update(data);
+        if !self.chunked && self.total_bytes > self.limits.single_object_bytes {
+            self.switch_to_chunked();
+        }
+        if self.chunked {
+            self.push_chunked(data);
+        } else {
+            self.current.extend_from_slice(data);
+        }
         Ok(n)
     }
 }
 
 pub(super) struct Rollout {
-    pub(super) raw_bytes: Bytes,
+    pub(super) raw_data: RawArtifactData,
+    pub(super) raw_sha256: HexDigest64,
     pub(super) events: Vec<RawAdapterEvent>,
     pub(super) cwd: Option<PathBuf>,
 }
 
-pub(super) fn load(path: &Path) -> Result<Rollout, AdapterError> {
+pub(super) fn load(path: &Path, limits: RolloutLimits) -> Result<Rollout, AdapterError> {
     let source_error = |e| AdapterError::SourceIo(format!("open rollout failed: {e}"));
-    let file = File::open(path).map_err(source_error)?;
-    let len = file.metadata().map_err(source_error)?.len();
-    if len > DEFAULT_MAX_DECOMPRESSED_BYTES {
-        return Err(AdapterError::MalformedRecord(
-            "raw rollout exceeds 128 MiB".to_owned(),
-        ));
+    let (file, len) = open_regular_source_file(path).map_err(source_error)?;
+    if len > limits.max_raw_bytes {
+        return Err(AdapterError::OversizedRecord(format!(
+            "raw rollout exceeds {} byte limit",
+            limits.max_raw_bytes
+        )));
     }
-    let mut source = Capture {
-        file,
-        raw: Vec::with_capacity(usize::try_from(len).unwrap_or_default()),
-    };
-    let (events, cwd) = if path
+    let mut source = Capture::new(file, len, limits);
+    let parse_result = if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
     {
@@ -58,41 +205,138 @@ pub(super) fn load(path: &Path) -> Result<Rollout, AdapterError> {
         decoder
             .window_log_max(DEFAULT_MAX_DECOMPRESSED_BYTES.ilog2())
             .map_err(init_error)?;
-        parse_events(decoder)?
+        parse_events(decoder, limits)
     } else {
-        parse_events(&mut source)?
+        parse_events(&mut source, limits)
     };
+    let (events, cwd) = match parse_result {
+        Ok(parsed) => parsed,
+        Err(_) if source.oversized => {
+            return Err(AdapterError::OversizedRecord(format!(
+                "raw rollout exceeds {} byte limit",
+                limits.max_raw_bytes
+            )));
+        }
+        Err(err) => return Err(err),
+    };
+    source.drain_remaining()?;
+    let (raw_data, raw_sha256) = source.finish()?;
     Ok(Rollout {
-        raw_bytes: Bytes::from(source.raw),
+        raw_data,
+        raw_sha256,
         events,
         cwd,
     })
 }
 
+fn read_line_bounded(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> Result<usize, AdapterError> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_zstd_window_too_large(&e) => {
+                return Err(AdapterError::OversizedRecord(format!(
+                    "rollout exceeds decompression memory limit: {e}"
+                )));
+            }
+            Err(e) => {
+                return Err(AdapterError::MalformedRecord(format!(
+                    "rollout read failed: {e}"
+                )));
+            }
+        };
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let (consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+        if total.saturating_add(consume) > max_line_bytes {
+            return Err(AdapterError::OversizedRecord(format!(
+                "rollout line exceeds {max_line_bytes} byte limit"
+            )));
+        }
+        out.extend_from_slice(&available[..consume]);
+        reader.consume(consume);
+        total += consume;
+        if found_newline {
+            return Ok(total);
+        }
+    }
+}
+
+fn event_memory_bytes(event: &RawAdapterEvent) -> u64 {
+    let heap = event
+        .span_id
+        .len()
+        .saturating_add(event.parent_span_id.as_deref().map_or(0, str::len))
+        .saturating_add(event.ts.len())
+        .saturating_add(event.source.len())
+        .saturating_add(event.tool_name.as_deref().map_or(0, str::len))
+        .saturating_add(event.raw_content.len())
+        .saturating_add(event.reasoning.as_deref().map_or(0, str::len));
+    std::mem::size_of::<RawAdapterEvent>().saturating_add(heap) as u64
+}
+
+const CALL_SPAN_NODE_OVERHEAD: u64 = 64;
+
+#[derive(Default)]
+struct CallSpans {
+    map: BTreeMap<String, String>,
+    bytes: u64,
+}
+
+impl CallSpans {
+    fn insert(&mut self, call_id: String, span_id: String) {
+        let key_len = call_id.len() as u64;
+        let added = key_len
+            .saturating_add(span_id.len() as u64)
+            .saturating_add(CALL_SPAN_NODE_OVERHEAD);
+        if let Some(prev) = self.map.insert(call_id, span_id) {
+            let replaced = key_len
+                .saturating_add(prev.len() as u64)
+                .saturating_add(CALL_SPAN_NODE_OVERHEAD);
+            self.bytes = self.bytes.saturating_sub(replaced);
+        }
+        self.bytes = self.bytes.saturating_add(added);
+    }
+
+    fn get(&self, call_id: &str) -> Option<&String> {
+        self.map.get(call_id)
+    }
+}
+
 fn parse_events(
     reader: impl Read,
+    limits: RolloutLimits,
 ) -> Result<(Vec<RawAdapterEvent>, Option<PathBuf>), AdapterError> {
-    let mut reader = BufReader::new(reader.take(DEFAULT_MAX_DECOMPRESSED_BYTES + 1));
+    let mut reader = BufReader::new(reader.take(limits.max_stream_bytes.saturating_add(1)));
     let mut events = Vec::new();
-    let mut call_spans = BTreeMap::new();
+    let mut call_spans = CallSpans::default();
     let mut cwd = None;
-    let mut bytes = 0u64;
+    let mut stream_bytes = 0u64;
+    let mut extracted_bytes = 0u64;
     let mut line = Vec::new();
     let mut line_number = 0;
     let mut invalid = None;
     loop {
-        line.clear();
-        let n = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|e| AdapterError::MalformedRecord(format!("rollout read failed: {e}")))?;
+        let n = read_line_bounded(&mut reader, &mut line, limits.max_line_bytes)?;
         if n == 0 {
             break;
         }
-        bytes += n as u64;
-        if bytes > DEFAULT_MAX_DECOMPRESSED_BYTES {
-            return Err(AdapterError::MalformedRecord(
-                "rollout exceeds 128 MiB decompression cap".to_owned(),
-            ));
+        stream_bytes = stream_bytes.saturating_add(n as u64);
+        if stream_bytes > limits.max_stream_bytes {
+            return Err(AdapterError::OversizedRecord(format!(
+                "rollout exceeds {} byte decompression stream cap",
+                limits.max_stream_bytes
+            )));
         }
         line_number += 1;
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -116,6 +360,15 @@ fn parse_events(
                         .map(PathBuf::from);
                 }
                 if let Some(event) = parse_record(&record, events.len() + 1, &mut call_spans) {
+                    extracted_bytes = extracted_bytes.saturating_add(event_memory_bytes(&event));
+                    if extracted_bytes.saturating_add(call_spans.bytes)
+                        > limits.max_extracted_events_bytes
+                    {
+                        return Err(AdapterError::OversizedRecord(format!(
+                            "rollout extracted events exceed {} byte limit",
+                            limits.max_extracted_events_bytes
+                        )));
+                    }
                     events.push(event);
                 }
             }
@@ -129,7 +382,7 @@ fn parse_events(
 fn parse_record(
     record: &Map<String, Value>,
     seq: usize,
-    call_spans: &mut BTreeMap<String, String>,
+    call_spans: &mut CallSpans,
 ) -> Option<RawAdapterEvent> {
     let payload = record.get("payload")?.as_object()?;
     match record.get("type")?.as_str()? {
@@ -247,7 +500,7 @@ fn parse_tool_output_item(
     payload: &Map<String, Value>,
     seq: usize,
     ts: String,
-    call_spans: &BTreeMap<String, String>,
+    call_spans: &CallSpans,
 ) -> RawAdapterEvent {
     let call_id = payload.get("call_id").and_then(Value::as_str).unwrap_or("");
     let out_val = payload.get("output");
@@ -286,7 +539,7 @@ fn parse_response_item(
     rec: &Map<String, Value>,
     payload: &Map<String, Value>,
     seq: usize,
-    call_spans: &mut BTreeMap<String, String>,
+    call_spans: &mut CallSpans,
 ) -> Option<RawAdapterEvent> {
     let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
     let ts = rec

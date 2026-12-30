@@ -2,7 +2,7 @@ pub mod gateway;
 pub mod mcp;
 
 use thiserror::Error;
-use tv_index::{IndexError, IndexReader, SearchHit, SearchQuery};
+use tv_index::{EventSearchHit, EventSearchQuery, IndexError, IndexReader, SearchHit, SearchQuery};
 use tv_spec::{CaseId, HexDigest64, ReadView, RevisionNumber, SpecError, UntrustedFramePage};
 use tv_vault::{BoxFuture, SanitizedKeyRing, SanitizedVaultReader, VaultError};
 
@@ -87,6 +87,8 @@ where
 
 pub trait Gateway: Send + Sync {
     fn search_cases(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, GatewayError>;
+
+    fn search_events(&self, query: &EventSearchQuery) -> Result<Vec<EventSearchHit>, GatewayError>;
 
     /// Returns sanitized data framed for agent consumption.
     fn read_case<'a>(

@@ -74,6 +74,16 @@ CREATE TABLE IF NOT EXISTS case_fts_map (
     case_id TEXT NOT NULL UNIQUE REFERENCES cases(case_id)
 );
 
+CREATE TABLE IF NOT EXISTS event_fts_map (
+    fts_rowid INTEGER PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases(case_id),
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    actor TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    tool_name TEXT,
+    UNIQUE (case_id, seq)
+);
+
 CREATE TABLE IF NOT EXISTS pending_purges (
     generation INTEGER PRIMARY KEY AUTOINCREMENT
 );
@@ -86,6 +96,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS cases_fts USING fts5(
     dead_ends,
     error_tags,
     sanitized_excerpt,
+    tokenize='unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    case_id UNINDEXED,
+    seq UNINDEXED,
+    tool_name,
+    content,
     tokenize='unicode61'
 );
 
@@ -176,6 +194,15 @@ FROM history AS h WHERE c.case_id = h.case_id;
 UPDATE cases SET allow_export = 0, title = '[vault_only]', card_json = '{{}}',
     error_tags_json = '[]', sanitized_excerpt = '', parent_session_id = NULL
 WHERE data_rights = 'client_nda' OR sensitivity = 'secret';
+
+DELETE FROM events_fts WHERE rowid IN (
+    SELECT fts_rowid FROM event_fts_map WHERE case_id IN (
+        SELECT case_id FROM cases WHERE data_rights = 'client_nda' OR sensitivity = 'secret'
+    )
+) OR rowid NOT IN (SELECT fts_rowid FROM event_fts_map);
+DELETE FROM event_fts_map WHERE case_id IN (
+    SELECT case_id FROM cases WHERE data_rights = 'client_nda' OR sensitivity = 'secret'
+);
 
 UPDATE revisions AS r SET data_rights = c.data_rights, sensitivity = c.sensitivity,
     allow_export = c.allow_export FROM cases AS c WHERE r.case_id = c.case_id;

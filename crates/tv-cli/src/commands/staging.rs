@@ -299,6 +299,18 @@ pub(super) fn rollback(
     Ok(())
 }
 
+fn remove_empty_case_dir(paths: &VaultPaths, id: &CaseId) -> CommandResult<()> {
+    let case_dir = paths.staging_dir.join("cases").join(id.as_str());
+    let Some(valid) = directory(&case_dir)? else {
+        return Ok(());
+    };
+    match fs::remove_dir(&valid) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => Ok(()),
+        Err(e) => Err(failure(e)),
+    }
+}
+
 pub(super) fn purge_one(
     paths: &VaultPaths,
     index: &ReadOnlySqliteIndex,
@@ -317,7 +329,42 @@ pub(super) fn purge_one(
         remove_bundle(&dir, &manifest)?;
         purged = true;
     }
+    if purged {
+        remove_empty_case_dir(paths, id)?;
+    }
     Ok(purged)
+}
+
+pub(super) fn staged_case_ids(paths: &VaultPaths) -> CommandResult<BTreeSet<String>> {
+    let Some(cases_dir) = directory(&paths.staging_dir.join("cases"))? else {
+        return Ok(BTreeSet::new());
+    };
+    let mut ids = BTreeSet::new();
+    for entry in fs::read_dir(&cases_dir).map_err(failure)? {
+        let entry = entry.map_err(failure)?;
+        let file_type = entry.file_type().map_err(failure)?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            return Err(failure(
+                "refusing symlink or non-directory entry in staging/cases",
+            ));
+        }
+        let Some(entry_dir) = directory(&entry.path())? else {
+            continue;
+        };
+        if fs::read_dir(&entry_dir)
+            .map_err(failure)?
+            .next()
+            .transpose()
+            .map_err(failure)?
+            .is_none()
+        {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            ids.insert(name.to_ascii_lowercase());
+        }
+    }
+    Ok(ids)
 }
 
 pub(super) fn purge(paths: &VaultPaths, case: Option<String>, as_json: bool) -> CommandResult {
@@ -326,12 +373,20 @@ pub(super) fn purge(paths: &VaultPaths, case: Option<String>, as_json: bool) -> 
         .transpose()
         .map_err(invalid_argument)?;
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
+    let staged_cases = staged_case_ids(paths)?;
     let mut purged = 0usize;
-    for row in index.list_all_revisions().map_err(failure)? {
-        if id.as_ref().is_none_or(|selected| selected == &row.case_id)
-            && purge_one(paths, &index, &row.case_id, row.revision)?
-        {
-            purged += 1;
+    if !staged_cases.is_empty() {
+        for row in index.list_all_revisions().map_err(failure)? {
+            if !verified(row.state)
+                || !staged_cases.contains(&row.case_id.as_str().to_ascii_lowercase())
+            {
+                continue;
+            }
+            if id.as_ref().is_none_or(|selected| selected == &row.case_id)
+                && purge_one(paths, &index, &row.case_id, row.revision)?
+            {
+                purged += 1;
+            }
         }
     }
     if as_json {

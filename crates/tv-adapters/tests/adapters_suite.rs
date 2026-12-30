@@ -339,7 +339,7 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
             storage_kind: "sqlite_export".to_owned(),
             source_path: PathBuf::from("/tmp/none"),
             raw_filename: SafeFilename::parse("t3_utf8.json")?,
-            raw_bytes: bytes::Bytes::from_static(b"{}"),
+            raw_data: tv_adapters::RawArtifactData::Single(bytes::Bytes::from_static(b"{}")),
             raw_sha256: HexDigest64::parse("sha256", "a".repeat(64))?,
         },
         events: Vec::new(),
@@ -483,7 +483,7 @@ fn sample_session() -> Result<SourceSession, tv_spec::SpecError> {
             storage_kind: "file".into(),
             source_path: PathBuf::from("sample.json"),
             raw_filename: SafeFilename::parse("sample.json")?,
-            raw_bytes: bytes::Bytes::from_static(b"{}"),
+            raw_data: tv_adapters::RawArtifactData::Single(bytes::Bytes::from_static(b"{}")),
             raw_sha256: tv_adapters::hash::sha256_digest(b"{}")?,
         },
         events: Vec::new(),
@@ -737,7 +737,8 @@ fn metadata_is_redacted_before_distillation_and_publication() -> TestResult {
 #[test]
 fn oversized_raw_data_is_refused_before_staging() -> TestResult {
     let mut sample = sample_session()?;
-    sample.raw_artifact.raw_bytes = bytes::Bytes::from(vec![0; 128 * 1024 * 1024 + 1]);
+    sample.raw_artifact.raw_data =
+        tv_adapters::RawArtifactData::Single(bytes::Bytes::from(vec![0; 128 * 1024 * 1024 + 1]));
     let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
     let tmp = TempDir::new()?;
     let result = stage_case(
@@ -747,9 +748,105 @@ fn oversized_raw_data_is_refused_before_staging() -> TestResult {
         &StageOptions::new(tmp.path(), RevisionNumber::new(1)?),
     );
     assert!(
-        matches!(result, Err(AdapterError::MalformedRecord(ref reason)) if reason.contains("128 MiB"))
+        matches!(result, Err(AdapterError::OversizedRecord(ref reason)) if reason.contains("128 MiB"))
     );
     assert!(!tmp.path().join("cases").exists());
+    Ok(())
+}
+
+#[test]
+fn chunked_raw_artifact_stages_as_ordered_parts_and_validates_bounds() -> TestResult {
+    let mut sample = sample_session()?;
+    let part1 = bytes::Bytes::from_static(b"chunk-one-");
+    let part2 = bytes::Bytes::from_static(b"chunk-two");
+    let full = [part1.as_ref(), part2.as_ref()].concat();
+    sample.raw_artifact.raw_data =
+        tv_adapters::RawArtifactData::Chunked(vec![part1.clone(), part2.clone()]);
+    sample.raw_artifact.raw_sha256 = tv_adapters::hash::sha256_digest(&full)?;
+    let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
+    let tmp = TempDir::new()?;
+    let staged = stage_case(
+        &linked,
+        &RedactionEngine::default_engine()?,
+        None,
+        &StageOptions::new(tmp.path(), RevisionNumber::new(1)?),
+    )?;
+    assert_eq!(staged.manifest.artifacts()[0].size_bytes, full.len() as u64);
+    assert_eq!(
+        staged.manifest.artifacts()[0].raw_sha256,
+        tv_adapters::hash::sha256_digest(&full)?
+    );
+    assert_eq!(
+        fs::read(staged.stage_dir.join("raw/sample.json.part-0001"))?,
+        part1.as_ref()
+    );
+    assert_eq!(
+        fs::read(staged.stage_dir.join("raw/sample.json.part-0002"))?,
+        part2.as_ref()
+    );
+    assert!(!staged.stage_dir.join("raw/sample.json").exists());
+
+    let mut empty_chunk = sample_session()?;
+    empty_chunk.raw_artifact.raw_data =
+        tv_adapters::RawArtifactData::Chunked(vec![bytes::Bytes::new()]);
+    let empty_linked = link_sessions(empty_chunk, vec![], LinkConfidence::Exact)?;
+    assert!(matches!(
+        stage_case(
+            &empty_linked,
+            &RedactionEngine::default_engine()?,
+            None,
+            &StageOptions::new(tmp.path(), RevisionNumber::new(2)?),
+        ),
+        Err(AdapterError::MalformedRecord(_))
+    ));
+
+    // Reserved .part-<digits> filename on source artifact is rejected (prevents chunk splicing).
+    let mut part_named = sample_session()?;
+    part_named.raw_artifact.raw_filename = SafeFilename::parse("sample.json.PART-0004")?;
+    let part_linked = link_sessions(part_named, vec![], LinkConfidence::Exact)?;
+    assert!(matches!(
+        stage_case(
+            &part_linked,
+            &RedactionEngine::default_engine()?,
+            None,
+            &StageOptions::new(tmp.path(), RevisionNumber::new(2)?),
+        ),
+        Err(AdapterError::MalformedRecord(_))
+    ));
+
+    // Coexisting Single raw/<name> and Chunked raw/<name>.part-0001 in one linked case is rejected.
+    let single_session = sample_session()?;
+    let mut chunked_dup = sample_session()?;
+    chunked_dup.native_id = "sample-2".into();
+    chunked_dup.raw_artifact.artifact_id = "demo:sample-2".into();
+    chunked_dup.raw_artifact.raw_filename = SafeFilename::parse("SAMPLE.json")?;
+    chunked_dup.raw_artifact.raw_data = tv_adapters::RawArtifactData::Chunked(vec![part1, part2]);
+    let dup_linked = link_sessions(single_session, vec![chunked_dup], LinkConfidence::Exact)?;
+    assert!(matches!(
+        stage_case(
+            &dup_linked,
+            &RedactionEngine::default_engine()?,
+            None,
+            &StageOptions::new(tmp.path(), RevisionNumber::new(2)?),
+        ),
+        Err(AdapterError::MalformedRecord(ref msg)) if msg.contains("duplicate raw artifact filename")
+    ));
+
+    // Individual chunk > 128 MiB is rejected as OversizedRecord.
+    let mut huge_chunk = sample_session()?;
+    huge_chunk.raw_artifact.raw_data = tv_adapters::RawArtifactData::Chunked(vec![
+        bytes::Bytes::from(vec![0; 128 * 1024 * 1024 + 1]),
+    ]);
+    let huge_linked = link_sessions(huge_chunk, vec![], LinkConfidence::Exact)?;
+    assert!(matches!(
+        stage_case(
+            &huge_linked,
+            &RedactionEngine::default_engine()?,
+            None,
+            &StageOptions::new(tmp.path(), RevisionNumber::new(2)?),
+        ),
+        Err(AdapterError::OversizedRecord(ref msg)) if msg.contains("128 MiB")
+    ));
     Ok(())
 }
 

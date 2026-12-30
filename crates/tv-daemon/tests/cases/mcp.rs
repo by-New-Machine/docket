@@ -54,6 +54,34 @@ async fn authenticated_streamable_mcp_excludes_nda_and_wraps_open_case() -> Resu
     let tmp = TempDir::new()?;
     let cfg = config(&tmp)?;
     seed(&cfg)?;
+    {
+        let idx = tv_index::SqliteIndex::open(&cfg.index_db)?;
+        let ok_id = tv_spec::CaseId::parse(CASE)?;
+        let nda_id = tv_spec::CaseId::parse(NDA)?;
+        idx.replace_case_events(
+            &ok_id,
+            &[tv_index::IndexedEventInput {
+                seq: std::num::NonZeroU64::new(3).ok_or("nonzero")?,
+                actor: tv_spec::Actor::Tool,
+                event_type: tv_spec::EventType::ToolResult,
+                tool_name: Some("cargo".into()),
+                content: "Fix provenance daemon_event_hit".into(),
+            }],
+        )?;
+        assert_eq!(
+            idx.replace_case_events(
+                &nda_id,
+                &[tv_index::IndexedEventInput {
+                    seq: std::num::NonZeroU64::new(1).ok_or("nonzero")?,
+                    actor: tv_spec::Actor::User,
+                    event_type: tv_spec::EventType::Message,
+                    tool_name: None,
+                    content: "daemon_event_hit secret_nda_body".into(),
+                }],
+            )?,
+            0
+        );
+    }
     let server = Server::start(&cfg).await?;
     assert_eq!(
         server.request("GET", "/healthz", b"").await?.json()?["mcp_enabled"],
@@ -62,13 +90,14 @@ async fn authenticated_streamable_mcp_excludes_nda_and_wraps_open_case() -> Resu
     let headers = mcp_session(&server).await?;
     let list = rpc(&server, &headers, 2, "tools/list", json!({})).await?;
     let tools = list["result"]["tools"].as_array().ok_or("missing tools")?;
-    assert_eq!(tools.len(), 2);
-    for name in ["search_cases", "read_case"] {
+    assert_eq!(tools.len(), 3);
+    for name in ["search_cases", "search_events", "read_case"] {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }
     for (id, name, args) in [
         (3, "search_cases", json!({"query":"provenance"})),
-        (4, "read_case", json!({"case_id":CASE,"view":"card"})),
+        (4, "search_events", json!({"query":"daemon_event_hit"})),
+        (5, "read_case", json!({"case_id":CASE,"view":"card"})),
     ] {
         let result = rpc(
             &server,
@@ -86,11 +115,12 @@ async fn authenticated_streamable_mcp_excludes_nda_and_wraps_open_case() -> Resu
         assert!(text.contains(CASE));
         assert!(text.contains("Fix provenance"));
         assert!(!text.contains(NDA));
+        assert!(!text.contains("secret_nda_body"));
     }
     let denied = rpc(
         &server,
         &headers,
-        5,
+        6,
         "tools/call",
         json!({"name":"read_case","arguments":{"case_id":NDA,"view":"card"}}),
     )
@@ -115,8 +145,14 @@ async fn invalid_index_replacement_blocks_cached_reads_until_a_valid_snapshot_re
     let broken = cfg.vault_home.join("broken.sqlite");
     fs::write(&broken, b"not a database")?;
     fs::rename(&broken, &cfg.index_db)?;
-    for request_id in [3, 4] {
-        let result = rpc(&server, &headers, request_id, "tools/call", read.clone()).await?;
+    for (request_id, call) in [
+        (3, read.clone()),
+        (
+            4,
+            json!({"name":"search_events","arguments":{"query":"provenance"}}),
+        ),
+    ] {
+        let result = rpc(&server, &headers, request_id, "tools/call", call).await?;
         assert_eq!(result["error"]["message"], "gateway read failed");
         assert!(result.get("result").is_none());
     }

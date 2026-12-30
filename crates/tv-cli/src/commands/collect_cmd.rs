@@ -11,8 +11,8 @@ use tv_adapters::{
     find_heuristic_codex_match, link_sessions, stage_case,
 };
 use tv_index::{
-    DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexWriter, SecureCache,
-    SqliteIndex,
+    DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexedEventInput,
+    MAX_INDEXED_EVENTS_PER_CASE, SecureCache, SqliteIndex,
 };
 use tv_spec::{ArchivePolicy, LinkConfidence, RevisionNumber};
 
@@ -205,6 +205,9 @@ pub(super) fn load_linked_case(
 ) -> Result<tv_adapters::LinkedCase, LoadCaseError> {
     let session = source.load_session(id).map_err(|err| match err {
         AdapterError::MalformedRecord(_) => LoadCaseError::Skippable("malformed source record"),
+        AdapterError::OversizedRecord(_) => {
+            LoadCaseError::Skippable("source record exceeds size limit")
+        }
         AdapterError::NotFound(_) => LoadCaseError::Skippable("session not found"),
         AdapterError::ExcludedPath(_) => LoadCaseError::ExcludedPath,
         other => LoadCaseError::Fatal(super::discover_cmd::adapter_error(other)),
@@ -221,7 +224,8 @@ pub(super) fn load_linked_case(
             match codex.load_session(cid) {
                 Ok(cs) => linked_sessions.push(cs),
                 Err(AdapterError::NotFound(_)) => {}
-                Err(AdapterError::MalformedRecord(_)) if skip_malformed_linked => {}
+                Err(AdapterError::MalformedRecord(_) | AdapterError::OversizedRecord(_))
+                    if skip_malformed_linked => {}
                 Err(e) => {
                     return Err(LoadCaseError::Fatal(format!(
                         "failed to load linked codex session: {}",
@@ -341,27 +345,49 @@ pub(super) fn collect_linked(
         AdapterError::InvalidPolicy(msg) => CollectError::Command(2, msg),
         AdapterError::ExcludedPath(_) => CollectError::ExcludedPath,
         AdapterError::MalformedRecord(_) => CollectError::Skippable("malformed source record"),
+        AdapterError::OversizedRecord(_) => {
+            CollectError::Skippable("source record exceeds size limit")
+        }
         other => CollectError::Command(1, other.to_string()),
     })?;
 
-    let effective = record_staged(index, linked, &staged)
-        .map_err(|original| {
-            if let Err((_, cleanup)) = staging::rollback(paths, index, &staged) {
+    let purge_cache = || -> Result<(), CollectError> {
+        let cache = SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES)
+            .map_err(|e| CollectError::Command(1, e.to_string()))?;
+        cache
+            .purge_case(&linked.case_id)
+            .map_err(|e| CollectError::Command(1, e.to_string()))
+    };
+    let should_purge_before_err = staged.manifest.classification().is_vault_only()
+        || existing
+            .as_ref()
+            .is_some_and(|c| c.classification.is_vault_only());
+
+    let effective = match record_staged(index, linked, &staged) {
+        Ok(effective) => effective,
+        Err(original) => {
+            let committed_vault_only = should_purge_before_err
+                || index
+                    .get_case(&linked.case_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.classification.is_vault_only());
+            if committed_vault_only {
+                let _ = purge_cache();
+            }
+            let err = if let Err((_, cleanup)) = staging::rollback(paths, index, &staged) {
                 failure(format!(
                     "{}; staging rollback failed: {cleanup}",
                     original.1
                 ))
             } else {
                 original
-            }
-        })
-        .map_err(|(code, msg)| CollectError::Command(code, msg))?;
+            };
+            return Err(CollectError::Command(err.0, err.1));
+        }
+    };
     if effective.is_vault_only() {
-        let cache = SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES)
-            .map_err(|e| CollectError::Command(1, e.to_string()))?;
-        cache
-            .purge_case(&linked.case_id)
-            .map_err(|e| CollectError::Command(1, e.to_string()))?;
+        purge_cache()?;
     }
     Ok((staged, effective))
 }
@@ -400,15 +426,30 @@ fn record_staged(
         primary.updated_at.clone()
     };
 
+    let indexed_events: Vec<IndexedEventInput> = if staged.manifest.classification().is_vault_only()
+    {
+        Vec::new()
+    } else {
+        staged
+            .events
+            .iter()
+            .take(MAX_INDEXED_EVENTS_PER_CASE)
+            .map(IndexedEventInput::from)
+            .collect()
+    };
+
     index
-        .record_distilled_revision(&DistilledRevisionWrite {
-            manifest: staged.manifest.clone(),
-            manifest_sha256,
-            card: staged.card.clone(),
-            sanitized_excerpt: excerpt,
-            created_at,
-            updated_at,
-        })
+        .record_distilled_revision_with_events(
+            &DistilledRevisionWrite {
+                manifest: staged.manifest.clone(),
+                manifest_sha256,
+                card: staged.card.clone(),
+                sanitized_excerpt: excerpt,
+                created_at,
+                updated_at,
+            },
+            &indexed_events,
+        )
         .map_err(failure)
 }
 
