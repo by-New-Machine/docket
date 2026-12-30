@@ -108,3 +108,13 @@ impl Cards<'_> {
         Ok(cards)
     }
 }
+
+/// Lists all authorized searchable cards matching `filter`, sorted deterministically by `case_id`.
+pub fn authorized_cards(
+    source: &dyn SearchableCardSource,
+    filter: &ImproveFilter,
+) -> Result<Vec<CaseCard>, ImproveError> {
+    let mut cards = filter.cards(source)?.all()?;
+    cards.sort_unstable_by(|a, b| a.case_id.cmp(&b.case_id));
+    Ok(cards)
+}

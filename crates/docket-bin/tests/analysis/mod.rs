@@ -512,3 +512,338 @@ fn export_split_defaults_and_empty_output() -> TestResult {
     assert_eq!(custom["split"]["eval_ratio"], "0.000001");
     Ok(())
 }
+
+fn create_git_repo(
+    cli: &CliFixture,
+    rel: &str,
+    remote_url: &str,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let repo = cli.path(rel);
+    fs::create_dir_all(repo.join(".git"))?;
+    fs::write(
+        repo.join(".git/config"),
+        format!("[remote \"origin\"]\n\turl = {remote_url}\n"),
+    )?;
+    Ok(repo)
+}
+
+fn write_and_collect_claude(
+    cli: &CliFixture,
+    name: &str,
+    repo: &std::path::Path,
+    lines: &[Value],
+    rights: &str,
+    sensitivity: &str,
+    upload: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let dir = cli.path("claude/proj");
+    fs::create_dir_all(&dir)?;
+    let cwd = repo.display().to_string();
+    let mut body = String::new();
+    for line in lines {
+        let mut entry = line.clone();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("cwd".into(), Value::from(cwd.clone()));
+        }
+        body.push_str(&serde_json::to_string(&entry)?);
+        body.push('\n');
+    }
+    fs::write(dir.join(format!("{name}.jsonl")), body)?;
+    let collected = cli.json(&[
+        "collect",
+        "--claude-session",
+        name,
+        "--claude-dir",
+        "claude",
+        "--data-rights",
+        rights,
+        "--sensitivity",
+        sensitivity,
+    ])?;
+    let case_id = collected["case_id"]
+        .as_str()
+        .ok_or("missing case_id")?
+        .to_owned();
+    if upload {
+        cli.json(&["upload-and-verify", &case_id])?;
+    }
+    Ok(case_id)
+}
+
+fn waste_and_skill_session_lines(skill_name: &str, fail_cmd: &str) -> Vec<Value> {
+    vec![
+        serde_json::json!({
+            "type": "user", "uuid": "u0", "timestamp": "2026-12-03T10:00:00Z",
+            "message": { "role": "user", "content": "Fix build and check guide" }
+        }),
+        // Skill load via SKILL.md read
+        serde_json::json!({
+            "type": "assistant", "uuid": "a0", "timestamp": "2026-12-03T10:00:01Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "sk1", "name": "Read", "input": { "file_path": format!("skills/{skill_name}/SKILL.md") } }
+            ] }
+        }),
+        // 3 failing identical Bash calls -> 1 rework loop (2 wasted calls)
+        serde_json::json!({
+            "type": "assistant", "uuid": "a1", "timestamp": "2026-12-03T10:00:02Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "b1", "name": "Bash", "input": { "command": fail_cmd } }
+            ] }
+        }),
+        serde_json::json!({
+            "type": "user", "uuid": "tr1", "timestamp": "2026-12-03T10:00:03Z",
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "b1", "is_error": true, "content": "failed" }
+            ] }
+        }),
+        serde_json::json!({
+            "type": "assistant", "uuid": "a2", "timestamp": "2026-12-03T10:00:04Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "b2", "name": "Bash", "input": { "command": fail_cmd } }
+            ] }
+        }),
+        serde_json::json!({
+            "type": "user", "uuid": "tr2", "timestamp": "2026-12-03T10:00:05Z",
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "b2", "is_error": true, "content": "failed" }
+            ] }
+        }),
+        serde_json::json!({
+            "type": "assistant", "uuid": "a3", "timestamp": "2026-12-03T10:00:06Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "b3", "name": "Bash", "input": { "command": fail_cmd } }
+            ] }
+        }),
+        serde_json::json!({
+            "type": "user", "uuid": "tr3", "timestamp": "2026-12-03T10:00:07Z",
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "b3", "is_error": true, "content": "failed" }
+            ] }
+        }),
+        // 3 consecutive reads of src/lib.rs -> 1 redundant read (2 wasted calls)
+        serde_json::json!({
+            "type": "assistant", "uuid": "a4", "timestamp": "2026-12-03T10:00:08Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "rd1", "name": "Read", "input": { "file_path": "src/lib.rs" } },
+                { "type": "tool_use", "id": "rd2", "name": "Read", "input": { "file_path": "./src/lib.rs" } },
+                { "type": "tool_use", "id": "rd3", "name": "Read", "input": { "file_path": "src/lib.rs" } }
+            ] }
+        }),
+        // Edit -> User turn -> Re-edit same path -> 1 steering rework (1 wasted call)
+        serde_json::json!({
+            "type": "assistant", "uuid": "a5", "timestamp": "2026-12-03T10:00:09Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "ed1", "name": "Edit", "input": { "file_path": "src/app.rs" } }
+            ] }
+        }),
+        serde_json::json!({
+            "type": "user", "uuid": "u1", "timestamp": "2026-12-03T10:00:10Z",
+            "message": { "role": "user", "content": "Please change the return type" }
+        }),
+        serde_json::json!({
+            "type": "assistant", "uuid": "a6", "timestamp": "2026-12-03T10:00:11Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "ed2", "name": "Edit", "input": { "file_path": "src/app.rs" } }
+            ] }
+        }),
+    ]
+}
+
+#[test]
+fn improve_waste_and_skill_coverage_enforce_vault_sanitization_and_policy_vetoes() -> TestResult {
+    let cli = CliFixture::new()?;
+    let open_repo = create_git_repo(&cli, "repos/open", "https://github.com/acme/open.git")?;
+    let vetoed_repo =
+        create_git_repo(&cli, "repos/vetoed", "https://github.com/secret/vetoed.git")?;
+
+    // 1. Authorized uploaded session with rework loop + redundant reads + steering rework + skill.
+    let open_id = write_and_collect_claude(
+        &cli,
+        "open-waste",
+        &open_repo,
+        &waste_and_skill_session_lines("rust-check", "cargo test --locked"),
+        "own-open",
+        "normal",
+        true,
+    )?;
+
+    // 2. Authorized unuploaded session (must be gracefully skipped, not crash).
+    let _unuploaded_id = write_and_collect_claude(
+        &cli,
+        "open-unuploaded",
+        &open_repo,
+        &[serde_json::json!({
+            "type": "user", "uuid": "u0", "timestamp": "2026-12-03T11:00:00Z",
+            "message": { "role": "user", "content": "Clean unuploaded session" }
+        })],
+        "own-open",
+        "normal",
+        false,
+    )?;
+
+    // 3. Restricted / policy-vetoed sessions that MUST NEVER leak into waste or skill-coverage.
+    let nda_id = write_and_collect_claude(
+        &cli,
+        "nda-waste",
+        &open_repo,
+        &waste_and_skill_session_lines("nda-only-skill", "cargo check --nda"),
+        "client-nda",
+        "secret",
+        true,
+    )?;
+    let secret_id = write_and_collect_claude(
+        &cli,
+        "secret-waste",
+        &open_repo,
+        &waste_and_skill_session_lines("secret-only-skill", "cargo check --secret"),
+        "own-open",
+        "secret",
+        true,
+    )?;
+    let vetoed_id = write_and_collect_claude(
+        &cli,
+        "vetoed-waste",
+        &vetoed_repo,
+        &waste_and_skill_session_lines("vetoed-only-skill", "cargo check --vetoed"),
+        "own-open",
+        "normal",
+        true,
+    )?;
+
+    // Add policy.toml vetoing github.com/secret/* as client_nda.
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\n\n[[repo_rules]]\npattern = \"github.com/secret/*\"\ndata_rights = \"client_nda\"\n",
+    )?;
+
+    // Move raw.agekey offline to prove neither command ever touches raw-custody.
+    fs::rename(
+        cli.path("home/keys/raw.agekey"),
+        cli.path("offline-raw-key"),
+    )?;
+
+    let waste_json = cli.json(&["improve", "waste"])?;
+    assert_eq!(waste_json["total_cases"], 2);
+    assert_eq!(waste_json["analyzed_cases"], 1);
+    assert_eq!(waste_json["skipped_cases"], 1);
+    assert_eq!(waste_json["cases_with_waste"], 1);
+    assert_eq!(waste_json["rework_loop_count"], 1);
+    assert_eq!(waste_json["redundant_read_count"], 1);
+    assert_eq!(waste_json["steering_rework_count"], 1);
+    assert_eq!(waste_json["total_wasted_calls"], 5);
+    assert_eq!(waste_json["cases"][0]["case_id"], open_id);
+
+    let waste_text = cli.run(&["improve", "waste"], 0)?;
+    assert!(waste_text.contains("1/2 cases analyzed (1 skipped)"));
+    assert!(waste_text.contains(&open_id));
+
+    let skill_json = cli.json(&["improve", "skill-coverage"])?;
+    assert_eq!(skill_json["total_cases"], 2);
+    assert_eq!(skill_json["analyzed_cases"], 1);
+    assert_eq!(skill_json["skipped_cases"], 1);
+    assert_eq!(skill_json["cases_with_any_skill"], 1);
+    assert_eq!(skill_json["coverage_bps"], 5_000);
+    assert_eq!(skill_json["skills"].as_array().map(Vec::len), Some(1));
+    assert_eq!(skill_json["skills"][0]["skill_name"], "rust-check");
+    assert_eq!(skill_json["skills"][0]["waste_case_count"], 1);
+
+    let skill_filtered = cli.json(&[
+        "improve",
+        "skill-coverage",
+        "--skill",
+        "rust-check",
+        "--skill",
+        "missing-skill",
+    ])?;
+    assert_eq!(skill_filtered["skills"].as_array().map(Vec::len), Some(2));
+    assert_eq!(skill_filtered["skills"][1]["skill_name"], "missing-skill");
+    assert_eq!(skill_filtered["skills"][1]["case_count"], 0);
+
+    let skill_text = cli.run(&["improve", "skill-coverage"], 0)?;
+    assert!(skill_text.contains("rust-check"));
+
+    // Verify ZERO leakage of client_nda, secret, or policy-vetoed cases/skills.
+    for output in [
+        waste_json.to_string(),
+        waste_text,
+        skill_json.to_string(),
+        skill_text,
+    ] {
+        for forbidden in [
+            nda_id.as_str(),
+            secret_id.as_str(),
+            vetoed_id.as_str(),
+            "nda-only-skill",
+            "secret-only-skill",
+            "vetoed-only-skill",
+            "github.com/secret/vetoed",
+        ] {
+            assert!(
+                !output.contains(forbidden),
+                "leaked {forbidden} in {output}"
+            );
+        }
+    }
+
+    // Invalid flags & client-nda rejected upfront with exit code 2.
+    cli.run(&["improve", "--allow-rights", "client-nda", "waste"], 2)?;
+    cli.run(
+        &["improve", "--allow-rights", "client-nda", "skill-coverage"],
+        2,
+    )?;
+    cli.run(&["improve", "waste", "--min-rework-repeats", "1"], 2)?;
+    cli.run(&["improve", "waste", "--min-redundant-reads", "1"], 2)?;
+    cli.run(&["improve", "waste", "--limit-cases", "0"], 2)?;
+    cli.run(&["improve", "skill-coverage", "--skill", "   "], 2)?;
+    Ok(())
+}
+
+#[test]
+fn improve_propose_skips_no_change_justified_without_writing_junk_files() -> TestResult {
+    let cli = CliFixture::new()?;
+    let id1 = collect_failure(&cli, "noise-one", "own-open", "normal")?;
+    let id2 = collect_failure(&cli, "noise-two", "own-open", "normal")?;
+
+    // Rewrite both indexed cards to have a tag but zero actionable signal
+    // (success outcome, empty dead_ends, empty verification_commands).
+    let conn = rusqlite::Connection::open(cli.path("home/index.sqlite"))?;
+    for id in [&id1, &id2] {
+        let raw: String = conn.query_row(
+            "SELECT card_json FROM cases WHERE case_id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        let mut card: Value = serde_json::from_str(&raw)?;
+        card["outcome"] = Value::from("success");
+        card["dead_ends"] = serde_json::json!([]);
+        card["verification_commands"] = serde_json::json!([]);
+        card["error_tags"] = serde_json::json!(["noisy_tag"]);
+        let updated = conn.execute(
+            "UPDATE cases SET outcome = 'success', card_json = ?1 WHERE case_id = ?2",
+            [serde_json::to_string(&card)?.as_str(), id.as_str()],
+        )?;
+        assert_eq!(updated, 1);
+    }
+    drop(conn);
+
+    // Output directory must not receive any junk .md file.
+    let gate = cli.json(&[
+        "improve",
+        "propose",
+        "--gate-report",
+        "--output-dir",
+        "gate-drafts",
+    ])?;
+    assert_eq!(gate["proposals"].as_array().map(Vec::len), Some(0));
+    assert_eq!(gate["skipped"].as_array().map(Vec::len), Some(1));
+    assert_eq!(gate["skipped"][0]["error_tag"], "noisy_tag");
+    assert_eq!(gate["skipped"][0]["reason"], "no_actionable_signal");
+    assert!(!cli.path("gate-drafts").exists());
+
+    // Text mode explicitly reports skipped no_change_justified clusters.
+    let text = cli.run(&["improve", "propose"], 0)?;
+    assert!(text.contains("no_change_justified"), "{text}");
+    assert!(text.contains("noisy_tag"), "{text}");
+    assert!(text.contains("no_actionable_signal"), "{text}");
+    Ok(())
+}

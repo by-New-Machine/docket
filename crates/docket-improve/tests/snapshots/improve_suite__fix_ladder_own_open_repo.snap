@@ -10,6 +10,12 @@ expression: draft.markdown
 - Fix Ladder level: `TestLinterHook`
 - Target repo: `github.com/acme/demo`
 
+## Signal Summary
+
+- Evidence cases: 2
+- Unique repos: 1
+- Recorded verification commands: 1
+
 ## Evidence case IDs
 
 - `abc`
@@ -26,6 +32,13 @@ Confirm the cause of `lint` against the evidence before changing the repository.
 ## Proposed Change
 
 Add a regression test or lint check that reproduces the failure.
+
+## Replace or Retire First
+
+Before appending a new rule or hint, review existing rules for `github.com/acme/demo`:
+- [ ] Check whether an existing rule, linter, or skill already covers `lint` and can be tightened in place.
+- [ ] Retire or delete obsolete, conflicting, or duplicate guidance instead of stacking an extra rule on top.
+- [ ] Confirm the change belongs at `TestLinterHook` rather than a lower-maintenance layer on the Fix Ladder.
 
 ## What worked
 

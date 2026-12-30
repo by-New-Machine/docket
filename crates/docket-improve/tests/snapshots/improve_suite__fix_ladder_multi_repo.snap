@@ -10,6 +10,12 @@ expression: draft.markdown
 - Fix Ladder level: `ToolOrCliGuard`
 - Target repo: `alpha`
 
+## Signal Summary
+
+- Evidence cases: 2
+- Unique repos: 2
+- Recorded verification commands: 1
+
 ## Evidence case IDs
 
 - `case-01`
@@ -26,6 +32,13 @@ Confirm the cause of `tls-timeout` against the evidence before changing the repo
 ## Proposed Change
 
 Check the failing prerequisite before invoking the tool and report how to correct it.
+
+## Replace or Retire First
+
+Before appending a new rule or hint, review existing rules for `alpha`:
+- [ ] Check whether an existing rule, linter, or skill already covers `tls-timeout` and can be tightened in place.
+- [ ] Retire or delete obsolete, conflicting, or duplicate guidance instead of stacking an extra rule on top.
+- [ ] Confirm the change belongs at `ToolOrCliGuard` rather than a lower-maintenance layer on the Fix Ladder.
 
 ## What worked
 
