@@ -31,7 +31,7 @@ Always test manually against a fresh temporary `DOCKET_HOME` and synthetic input
 | **File size cap** | Keep every Rust source file under `crates/*/src/` at `<= 1000` lines (enforced by CI hygiene). Split modules cleanly along responsibilities. |
 | **Purposeful comments only** | Concise `///` doc comments on public items and brief `//` comments explaining non-obvious security invariants or design constraints are welcome; omit filler or line-by-line narration. |
 | **Deterministic tests** | Cover failure paths cleanly without flaky timing assumptions or real user state. Assemble synthetic secret patterns with `concat!` so CI hygiene and static secret scanners stay clean. |
-| **Raw-custody isolation** | Keep raw key operations behind `tv-vault`'s non-default `raw-custody` feature. Only `tv-cli` enables it; agent-facing crates use `SanitizedVaultReader`. |
+| **Raw-custody isolation** | Keep raw key operations behind `docket-vault`'s non-default `raw-custody` feature. Only `docket-bin` enables it; agent-facing crates use `SanitizedVaultReader`. |
 
 ---
 
@@ -41,15 +41,15 @@ Run [`./scripts/check`](scripts/check) from the repository root before a pull re
 
 For deep local assurance, `./scripts/check --deep` adds available checks such as mutation testing, coverage and a container smoke test. Review the script before running it. Some steps need network access and a local container engine.
 
-To reproduce the core Rust steps individually, use the commands below. The second Clippy and test passes explicitly exercise `tv-vault` with `raw-custody`.
+To reproduce the core Rust steps individually, use the commands below. The second Clippy and test passes explicitly exercise `docket-vault` with `raw-custody`.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
-cargo run --locked -p tv-spec --bin emit-schemas -- --check
+cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
+cargo run --locked -p docket-spec --bin emit-schemas -- --check
 cargo test --locked --workspace
-cargo test --locked -p tv-vault --features raw-custody
+cargo test --locked -p docket-vault --features raw-custody
 cargo test --locked --workspace --doc
 ```
 
@@ -58,24 +58,24 @@ cargo test --locked --workspace --doc
 Use the help text from a standalone build of the CLI in this checkout. Matching version strings alone do not prove that two binaries expose the same commands. Keep release history in the [changelog](CHANGELOG.md), user procedures in the [data guide](docs/working-with-data.md), policy in [privacy and data rights](docs/privacy-and-data-rights.md) and proposals in the [roadmap](docs/roadmap.md).
 
 ```sh
-cargo test --locked -p tv-cli --test cli_suite -- documentation:: skills::skills_get
+cargo test --locked -p docket-bin --test cli_suite -- documentation:: skills::skills_get
 ```
 
-The [documentation tests](crates/tv-cli/tests/documentation/mod.rs) compare the guide's source and export tables to CLI choices. They run fixed arguments from the test on the [synthetic session](fixtures/t3-codex-basic/README.md) and compare the command sequence with the README. No shell code is executed from Markdown. The [skill test](crates/tv-cli/tests/skills/mod.rs) checks the embedded agent guide. Rehearse the [whole shell example](README.md#try-a-synthetic-session) separately after changes to quoting, paths or setup. Check that selecting a new vault never silently redirects a test to real client inputs.
+The [documentation tests](crates/docket-bin/tests/documentation/mod.rs) compare the guide's source and export tables to CLI choices. They run fixed arguments from the test on the [synthetic session](fixtures/t3-codex-basic/README.md) and compare the command sequence with the README. No shell code is executed from Markdown. The [skill test](crates/docket-bin/tests/skills/mod.rs) checks the embedded agent guide. Rehearse the [whole shell example](README.md#try-a-synthetic-session) separately after changes to quoting, paths or setup. Check that selecting a new vault never silently redirects a test to real client inputs.
 
 ### Supply-chain, formal verification, mutation, and snapshot checks
 
-Run these additional checks locally whenever you touch dependencies, `tv-spec`, redaction/gateway logic, or formatted CLI/TUI/export/proposal output:
+Run these additional checks locally whenever you touch dependencies, `docket-spec`, redaction/gateway logic, or formatted CLI/TUI/export/proposal output:
 
 ```sh
 # Advisories, bans, licenses, and sources (configured in deny.toml)
 cargo deny --locked --all-features check advisories bans licenses sources
 
 # Formal verification of classification ratchet, export veto, and GC transition invariants
-cargo kani -p tv-spec
+cargo kani -p docket-spec
 
 # Mutation testing on core policy, redaction, and gateway crates
-cargo mutants -p tv-spec -p tv-redact -p tv-gateway
+cargo mutants -p docket-spec -p docket-redact -p docket-gateway
 ```
 
 ### Snapshot testing (`insta`)
@@ -91,7 +91,7 @@ Rerun the affected tests with `INSTA_UPDATE=no` after review.
 
 ### Updating JSON Schemas
 
-[`emit-schemas`](crates/tv-spec/src/bin/emit_schemas.rs) verifies that committed schemas match the Rust types in `tv-spec`:
+[`emit-schemas`](crates/docket-spec/src/bin/emit_schemas.rs) verifies that committed schemas match the Rust types in `docket-spec`:
 
 - [`spec/schemas/case-manifest.schema.json`](spec/schemas/case-manifest.schema.json)
 - [`spec/schemas/case-card.schema.json`](spec/schemas/case-card.schema.json)
@@ -101,24 +101,24 @@ Rerun the affected tests with `INSTA_UPDATE=no` after review.
 When making an intentional schema change, regenerate them, review the diff, and re-run the full verification suite:
 
 ```sh
-cargo run --locked -p tv-spec --bin emit-schemas
+cargo run --locked -p docket-spec --bin emit-schemas
 ```
 
 ---
 
 ## Verify release isolation
 
-Check that none of the four non-raw crates depend on `raw-custody`, and that `tv-daemon` never pulls in cloud or SSH transport crates (every invocation must print a non-empty tree with zero forbidden matches):
+Check that none of the four non-raw crates depend on `raw-custody`, and that `docket-daemon` never pulls in cloud or SSH transport crates (every invocation must print a non-empty tree with zero forbidden matches):
 
 ```bash
 (
   set -euo pipefail
-  for package in tv-gateway tv-export tv-improve tv-daemon; do
+  for package in docket-gateway docket-export docket-improve docket-daemon; do
     echo "Checking $package"
     cargo tree --locked -p "$package" -e features -f '{p} {f}' |
       awk -v package="$package" '
         /raw-custody/ { print; bad = 1 }
-        package == "tv-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
+        package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
         END { exit bad || !NR }
       '
   done
@@ -126,11 +126,11 @@ Check that none of the four non-raw crates depend on `raw-custody`, and that `tv
 ```
 
 > [!IMPORTANT]
-> **Build `tv-cli` and `tv-daemon` in separate Cargo invocations.** A combined workspace or multi-package release build can unify `tv-vault` features and link `raw-custody` into `docketd`. Workspace checks and tests are fine for development, but their build artifacts are unsuitable for distribution. Keep this separation in [`.github/workflows/release.yml`](.github/workflows/release.yml) and any downstream packaging.
+> **Build `docket-bin` and `docket-daemon` in separate Cargo invocations.** A combined workspace or multi-package release build can unify `docket-vault` features and link `raw-custody` into `docketd`. Workspace checks and tests are fine for development, but their build artifacts are unsuitable for distribution. Keep this separation in [`.github/workflows/release.yml`](.github/workflows/release.yml) and any downstream packaging.
 
 ```sh
-cargo build --release --locked -p tv-cli
-cargo build --release --locked -p tv-daemon
+cargo build --release --locked -p docket-bin
+cargo build --release --locked -p docket-daemon
 ```
 
 Then run the [`nm -C` and `strings` checks](SECURITY.md#release-isolation) on the unstripped `target/release/docketd` binary before any `strip` step — a dependency tree check alone cannot verify what was compiled into a binary artifact.
@@ -142,7 +142,7 @@ Then run the [`nm -C` and `strings` checks](SECURITY.md#release-isolation) on th
 - [ ] Describe a reproducible input, expected result, and observed behavior.
 - [ ] Add focused regression tests (and review any `insta` snapshot diffs) for behavior changes, noting platform limits.
 - [ ] Run `./scripts/check` and record any skipped checks. Include the documentation tests when changing commands, examples or the bundled guide.
-- [ ] Run `cargo kani -p tv-spec` and/or `cargo mutants -p tv-spec -p tv-redact -p tv-gateway` when modifying policy, state transitions, redaction, or gateway code.
+- [ ] Run `cargo kani -p docket-spec` and/or `cargo mutants -p docket-spec -p docket-redact -p docket-gateway` when modifying policy, state transitions, redaction, or gateway code.
 - [ ] Verify `0 unsafe`, `0 #[allow]`/`#[expect]`, `0` `.unwrap()`/`.expect()`/`panic!`/`dbg!`, and `<= 1000` LOC per source file under `crates/*/src/`.
 - [ ] Verify all four non-raw dependency trees and inspect the separately built unstripped `docketd` binary.
 - [ ] Confirm fixtures, tests, and diagnostics contain only synthetic, non-identifying data (assemble synthetic token patterns with `concat!`).

@@ -2,7 +2,7 @@
 
 - **Status:** Draft (Checkpoint 2 review)
 - **Draft version:** `0.2.0`. [Portable fixtures](../fixtures/t3-codex-basic/README.md) include a normalized `0.1` manifest.
-- **Crate:** `tv-spec`
+- **Crate:** `docket-spec`
 - **License:** Apache-2.0
 
 ## 1. Motivation
@@ -47,7 +47,7 @@ Each line in `sanitized/events.jsonl` is a JSON object. The required column foll
 | `seq` | `u64` (`>= 1`) | yes | 1-based monotonic sequence within revision |
 | `span_id` | `string` | yes | Source span identifier. Use case, revision and `seq` for an event reference |
 | `parent_span_id` | `string \| null` | yes | Parent span (e.g., `tool_result` -> `tool_call`) |
-| `ts` | `string` | yes | Source time string. Emit RFC 3339 UTC when possible. The [packager](../crates/tv-adapters/src/packager.rs) uses parsed time for ordering but preserves the original string, including empty or unparseable values |
+| `ts` | `string` | yes | Source time string. Emit RFC 3339 UTC when possible. The [packager](../crates/docket-adapters/src/packager.rs) uses parsed time for ordering but preserves the original string, including empty or unparseable values |
 | `source` | `string` | yes | Built-in adapter or plugin name. See [sources](../docs/working-with-data.md#choose-a-source) |
 | `actor` | `user \| assistant \| tool \| system` | yes | Event emitter role |
 | `type` | `message \| tool_call \| tool_result \| error \| compaction` | yes | Canonical event kind |
@@ -75,7 +75,7 @@ Every Case and Revision carries two orthogonal classifications:
 4. **Vault-only enforcement:** Any Case or Revision with `data_rights = client_nda` OR `sensitivity = secret` is `vault_only`:
    - Excluded from both search tables (`cases_fts` and `events_fts`). Indexed metadata and prior snapshots can remain.
    - Refused by `read_case` before any cache or vault read.
-   - Refused by `tv-export` across all formats, regardless of CLI flags.
+   - Refused by `docket-export` across all formats, regardless of CLI flags.
    - Immediate local cache purge is a design goal. The CLI purges separately from the index transaction. The gateway denies reads regardless of whether its best-effort cleanup succeeds.
 
 ## 6. Project Archive Policy (`.archive-policy.toml`)
@@ -95,7 +95,7 @@ Each axis takes the strictest explicit classification across CLI flags, reposito
 
 ## 7. Typestate Artifact Lifecycle (`ArtifactState`)
 
-[Rust typestate markers](../crates/tv-spec/src/state.rs) describe the proposed lifecycle. The [current CLI](../docs/architecture.md#artifact-lifecycle) records states from `Distilled` through `ReplicatedSecondary`. Later states describe future cleanup gates.
+[Rust typestate markers](../crates/docket-spec/src/state.rs) describe the proposed lifecycle. The [current CLI](../docs/architecture.md#artifact-lifecycle) records states from `Distilled` through `ReplicatedSecondary`. Later states describe future cleanup gates.
 
 ```text
 Discovered -> Collected -> Sanitized -> Distilled
@@ -123,14 +123,14 @@ Every `read_case` response wraps `sanitized/` and `distilled/` content inside an
 </untrusted_case_data>
 ```
 
-The [framing implementation](../crates/tv-spec/src/trajectory.rs) neutralizes embedded opening and closing tags, including case and whitespace variants. All returned strings remain untrusted. MCP search results are framed too. CLI search returns plain text or an unframed JSON array.
+The [framing implementation](../crates/docket-spec/src/trajectory.rs) neutralizes embedded opening and closing tags, including case and whitespace variants. All returned strings remain untrusted. MCP search results are framed too. CLI search returns plain text or an unframed JSON array.
 
 ## 9. JSON Schema Generation
 
-Authoritative JSON Schemas live under `spec/schemas/` and are generated directly from `tv-spec` Rust structs using `schemars`:
+Authoritative JSON Schemas live under `spec/schemas/` and are generated directly from `docket-spec` Rust structs using `schemars`:
 - `spec/schemas/case-manifest.schema.json`
 - `spec/schemas/event-span.schema.json`
 - `spec/schemas/case-card.schema.json`
 - `spec/schemas/archive-policy.schema.json`
 
-CI checks that committed schemas match `cargo run --locked -p tv-spec --bin emit-schemas -- --check`.
+CI checks that committed schemas match `cargo run --locked -p docket-spec --bin emit-schemas -- --check`.

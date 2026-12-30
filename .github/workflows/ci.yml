@@ -65,7 +65,7 @@ jobs:
           else
             echo "code_changed=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^deploy/|^\.dive-ci$|^Cargo\.(toml|lock)$|^crates/tv-(daemon|spec|index|vault|gateway)/|^scripts/container-smoke\.sh$|^\.github/workflows/ci\.yml$' <<<"$changed"; then
+          if grep -Eq '^deploy/|^\.dive-ci$|^Cargo\.(toml|lock)$|^crates/docket-(daemon|spec|index|vault|gateway)/|^scripts/container-smoke\.sh$|^\.github/workflows/ci\.yml$' <<<"$changed"; then
             echo "deploy_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "deploy_changed=false" >> "$GITHUB_OUTPUT"
@@ -100,16 +100,16 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
+      - run: cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
       - if: matrix.os == 'ubuntu-latest'
-        run: cargo run --locked -p tv-spec --bin emit-schemas -- --check
+        run: cargo run --locked -p docket-spec --bin emit-schemas -- --check
       - if: matrix.os != 'windows-latest'
         env:
           INSTA_UPDATE: "no"
         run: |
           cargo nextest run --profile ci --locked --workspace
           cargo test --locked --workspace --doc
-          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+          cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
       - if: matrix.os == 'windows-latest'
         shell: pwsh
         env:
@@ -121,7 +121,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --workspace --doc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+          cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -c @'
           import glob, shutil, subprocess
@@ -202,7 +202,7 @@ jobs:
         run: |
           cargo nextest run --profile ci --locked --workspace
           cargo test --locked --workspace --doc
-          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+          cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
 
   cargo-deny:
     needs: changes
@@ -373,24 +373,24 @@ jobs:
           tool: mold
       - name: Check each dependency tree in isolation
         run: |
-          for package in tv-gateway tv-export tv-improve tv-daemon; do
+          for package in docket-gateway docket-export docket-improve docket-daemon; do
             echo "Checking $package"
             cargo tree --locked -p "$package" -e features -f '{p} {f}' |
               awk -v package="$package" '
                 /raw-custody/ { print; bad = 1 }
-                package == "tv-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
+                package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
                 END { exit bad || !NR }
               '
           done
-      - run: cargo build --release --locked -p tv-cli
-      - run: cargo build --release --locked -p tv-daemon
+      - run: cargo build --release --locked -p docket-bin
+      - run: cargo build --release --locked -p docket-daemon
       - name: Verify the CLI control and inspect the unstripped daemon
         run: |
           export LC_ALL=C
           nm -C target/release/docket | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
           strings target/release/docket | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
           nm -C target/release/docketd | awk '
-            /tv_daemon|docketd/ { found = 1 }
+            /docket_daemon|docketd/ { found = 1 }
             /RawKeyRing|raw\.agekey/ { bad = 1 }
             END { exit bad || !found }
           '

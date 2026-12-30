@@ -75,33 +75,33 @@ jobs:
           Remove-Item Env:HOME -ErrorAction SilentlyContinue
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings
+          cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --profile ci --locked --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --workspace --doc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --profile ci --locked -p tv-vault --features raw-custody
+          cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check each dependency tree in isolation
         run: |
-          for package in tv-gateway tv-export tv-improve tv-daemon; do
+          for package in docket-gateway docket-export docket-improve docket-daemon; do
             echo "Checking $package"
             cargo tree --locked -p "$package" --target "$TARGET" -e features -f '{p} {f}' |
               awk -v package="$package" '
                 /raw-custody/ { print; bad = 1 }
-                package == "tv-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
+                package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
                 END { exit bad || !NR }
               '
           done
       - if: matrix.os != 'windows-latest'
         env:
           CARGO_PROFILE_RELEASE_TRIM_PATHS: "object"
-        run: cargo build --release --locked -p tv-cli --target "$TARGET"
+        run: cargo build --release --locked -p docket-bin --target "$TARGET"
       - if: matrix.os != 'windows-latest'
         env:
           CARGO_PROFILE_RELEASE_TRIM_PATHS: "object"
-        run: cargo build --release --locked -p tv-daemon --target "$TARGET"
+        run: cargo build --release --locked -p docket-daemon --target "$TARGET"
       - if: matrix.os == 'windows-latest'
         shell: pwsh
         env:
@@ -110,9 +110,9 @@ jobs:
           RUSTFLAGS: "-C link-arg=/PDBALTPATH:%_PDB%"
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --release --locked -p tv-cli --target $env:TARGET
+          cargo build --release --locked -p docket-bin --target $env:TARGET
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked -p tv-daemon --target $env:TARGET
+          cargo build --release --locked -p docket-daemon --target $env:TARGET
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the CLI control and inspect the unstripped Unix daemon
         if: matrix.os != 'windows-latest'
@@ -121,7 +121,7 @@ jobs:
           nm -C "target/$TARGET/release/docket" | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
           strings "target/$TARGET/release/docket" | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
           nm -C "target/$TARGET/release/docketd" | awk '
-            /tv_daemon|docketd/ { found = 1 }
+            /docket_daemon|docketd/ { found = 1 }
             /RawKeyRing|raw\.agekey/ { bad = 1 }
             END { exit bad || !found }
           '
@@ -184,8 +184,8 @@ jobs:
           daemon_syms = dump_pdb(daemon_pdb)
           daemon_exe_bytes = daemon_exe.read_bytes()
           daemon_pdb_bytes = daemon_pdb.read_bytes()
-          if "tv_daemon" not in daemon_syms and "docketd" not in daemon_syms:
-              raise SystemExit("Daemon check inconclusive: tv_daemon/docketd missing from docketd.pdb")
+          if "docket_daemon" not in daemon_syms and "docketd" not in daemon_syms:
+              raise SystemExit("Daemon check inconclusive: docket_daemon/docketd missing from docketd.pdb")
           if "RawKeyRing" in daemon_syms or "raw.agekey" in daemon_syms.lower():
               raise SystemExit("Isolation violation: raw-custody symbol found in docketd.pdb")
           for label, blob in (("docketd.exe", daemon_exe_bytes), ("docketd.pdb", daemon_pdb_bytes)):

@@ -34,16 +34,16 @@ flowchart TD
     pcas -.->|"--secondary-url"| http
 ```
 
-- **Local, HTTP, and cloud backends in the CLI.** The [CLI](../crates/tv-cli/src/commands/mod.rs) talks directly to a local `LocalFsVault` by default, to a remote `docketd` over HTTPS via [`HttpVaultBackend`](../crates/tv-vault/src/http_backend.rs) (`--vault-url`, `--secondary-url`, or `<vault_home>/config.toml`), or to feature-gated OpenDAL cloud stores (`s3`, `webdav`, `gdrive`) configured in [`<vault_home>/config.toml`](../crates/tv-cli/src/backend/config.rs).
+- **Local, HTTP, and cloud backends in the CLI.** The [CLI](../crates/docket-bin/src/commands/mod.rs) talks directly to a local `LocalFsVault` by default, to a remote `docketd` over HTTPS via [`HttpVaultBackend`](../crates/docket-vault/src/http_backend.rs) (`--vault-url`, `--secondary-url`, or `<vault_home>/config.toml`), or to feature-gated OpenDAL cloud stores (`s3`, `webdav`, `gdrive`) configured in [`<vault_home>/config.toml`](../crates/docket-bin/src/backend/config.rs).
 - **No server-side indexing.** Uploading ciphertext to `docketd` does not create or update a search index. Serving HTTP MCP still requires pushing a standalone `index.sqlite` snapshot to the server.
 - **Read path.** The gateway receives only the sanitized key. This limits its API. A process with direct filesystem access under the workstation account can still read plaintext files or keys. See [key custody](../SECURITY.md#split-key-custody).
 
 > [!IMPORTANT]
-> **Build `tv-cli` and `tv-daemon` in separate Cargo invocations.** Only `tv-cli` enables `tv-vault/raw-custody`. Building both workspace members in a single `cargo build` can pull raw-key code into `docketd` through Cargo feature unification.
+> **Build `docket-bin` and `docket-daemon` in separate Cargo invocations.** Only `docket-bin` enables `docket-vault/raw-custody`. Building both workspace members in a single `cargo build` can pull raw-key code into `docketd` through Cargo feature unification.
 >
 > ```sh
-> cargo build --release --locked -p tv-cli
-> cargo build --release --locked -p tv-daemon
+> cargo build --release --locked -p docket-bin
+> cargo build --release --locked -p docket-daemon
 > ```
 >
 > See [build isolation and key custody](../SECURITY.md) for binary verification steps.
@@ -52,16 +52,16 @@ flowchart TD
 
 | Crate | Entry point | Responsibility |
 | --- | --- | --- |
-| `tv-spec` | [`crates/tv-spec/src/lib.rs`](../crates/tv-spec/src/lib.rs) | Shared IDs, classifications, optional policy axes, validated relative paths, lifecycle transitions, trajectory records, `<untrusted_case_data>` framing, and JSON schemas. |
-| `tv-adapters` | [`crates/tv-adapters/src/lib.rs`](../crates/tv-adapters/src/lib.rs) | Converts client databases and [external plugin output](plugin-protocol.md) into source sessions; owns linking, `exclude_paths` glob enforcement, event ordering, blob offload, card distillation, and atomic staging. |
-| `tv-redact` | [`crates/tv-redact/src/engine.rs`](../crates/tv-redact/src/engine.rs) | Aho-Corasick prefiltered, `Cow`-backed redaction engine returning masked text, match counts by rule, and a flag that can escalate sensitivity. |
-| `tv-vault` | [`crates/tv-vault/src/lib.rs`](../crates/tv-vault/src/lib.rs) | Separates `SanitizedVaultReader` from `VaultBackend`. Ships `LocalFsVault`, feature-gated [`HttpVaultBackend`](../crates/tv-vault/src/http_backend.rs) (`remote-http`), and [`OpenDalVault`](../crates/tv-vault/src/backend.rs) (memory, filesystem, and `cloud-backends` for S3, WebDAV, and Google Drive). |
-| `tv-index` | [`crates/tv-index/src/sqlite/mod.rs`](../crates/tv-index/src/sqlite/mod.rs) | SQLite WAL database, FTS5 search, `SearchableCardSource`, revision state, monotonic policy ratchets, and rights checks. Its [cache](../crates/tv-index/src/cache.rs) accepts only validated paths under `sanitized/` and `distilled/`. |
-| `tv-gateway` | [`crates/tv-gateway/src/gateway.rs`](../crates/tv-gateway/src/gateway.rs) | Combines the index, read cache, sanitized reader, and key ring. Both stdio and HTTP transports share its [MCP tools](../crates/tv-gateway/src/mcp.rs). |
-| `tv-export` | [`crates/tv-export/src/exporter.rs`](../crates/tv-export/src/exporter.rs) | Selects eligible `RestoredVerified` (or later) revisions, reads cards and events with the sanitized key, and rechecks rights and digest bindings before publishing output. |
-| `tv-improve` | [`crates/tv-improve/src/lib.rs`](../crates/tv-improve/src/lib.rs) | Clusters failure tags and drafts proposals from searchable cards via `SearchableCardSource` alone — requires no CAS client or key. |
-| `tv-cli` | [`crates/tv-cli/src/main.rs`](../crates/tv-cli/src/main.rs) | Builds `docket`: discovery, sync, collection, verification, replication, staging cleanup, terminal UI, and stdio MCP across local, HTTP, and cloud backends. |
-| `tv-daemon` | [`crates/tv-daemon/src/main.rs`](../crates/tv-daemon/src/main.rs) | Builds `docketd`: scoped-auth write-once filesystem CAS receiver, secondary replication, hot-reloading Streamable HTTP MCP, and built-in `healthcheck`. |
+| `docket-spec` | [`crates/docket-spec/src/lib.rs`](../crates/docket-spec/src/lib.rs) | Shared IDs, classifications, optional policy axes, validated relative paths, lifecycle transitions, trajectory records, `<untrusted_case_data>` framing, and JSON schemas. |
+| `docket-adapters` | [`crates/docket-adapters/src/lib.rs`](../crates/docket-adapters/src/lib.rs) | Converts client databases and [external plugin output](plugin-protocol.md) into source sessions; owns linking, `exclude_paths` glob enforcement, event ordering, blob offload, card distillation, and atomic staging. |
+| `docket-redact` | [`crates/docket-redact/src/engine.rs`](../crates/docket-redact/src/engine.rs) | Aho-Corasick prefiltered, `Cow`-backed redaction engine returning masked text, match counts by rule, and a flag that can escalate sensitivity. |
+| `docket-vault` | [`crates/docket-vault/src/lib.rs`](../crates/docket-vault/src/lib.rs) | Separates `SanitizedVaultReader` from `VaultBackend`. Ships `LocalFsVault`, feature-gated [`HttpVaultBackend`](../crates/docket-vault/src/http_backend.rs) (`remote-http`), and [`OpenDalVault`](../crates/docket-vault/src/backend.rs) (memory, filesystem, and `cloud-backends` for S3, WebDAV, and Google Drive). |
+| `docket-index` | [`crates/docket-index/src/sqlite/mod.rs`](../crates/docket-index/src/sqlite/mod.rs) | SQLite WAL database, FTS5 search, `SearchableCardSource`, revision state, monotonic policy ratchets, and rights checks. Its [cache](../crates/docket-index/src/cache.rs) accepts only validated paths under `sanitized/` and `distilled/`. |
+| `docket-gateway` | [`crates/docket-gateway/src/gateway.rs`](../crates/docket-gateway/src/gateway.rs) | Combines the index, read cache, sanitized reader, and key ring. Both stdio and HTTP transports share its [MCP tools](../crates/docket-gateway/src/mcp.rs). |
+| `docket-export` | [`crates/docket-export/src/exporter.rs`](../crates/docket-export/src/exporter.rs) | Selects eligible `RestoredVerified` (or later) revisions, reads cards and events with the sanitized key, and rechecks rights and digest bindings before publishing output. |
+| `docket-improve` | [`crates/docket-improve/src/lib.rs`](../crates/docket-improve/src/lib.rs) | Clusters failure tags and drafts proposals from searchable cards via `SearchableCardSource` alone — requires no CAS client or key. |
+| `docket-bin` | [`crates/docket-bin/src/main.rs`](../crates/docket-bin/src/main.rs) | Builds `docket`: discovery, sync, collection, verification, replication, staging cleanup, terminal UI, and stdio MCP across local, HTTP, and cloud backends. |
+| `docket-daemon` | [`crates/docket-daemon/src/main.rs`](../crates/docket-daemon/src/main.rs) | Builds `docketd`: scoped-auth write-once filesystem CAS receiver, secondary replication, hot-reloading Streamable HTTP MCP, and built-in `healthcheck`. |
 
 ## From session to revision
 
@@ -69,23 +69,23 @@ The [source table](working-with-data.md#choose-a-source) identifies the six buil
 
 The CLI reserves all six source names when selecting [plugins](plugin-protocol.md#discovery-and-selection). By default, `doctor` checks for the Gemini CLI directory and the Zed database file without opening either source. Explicit `--gemini-dir` and `--zed-db` paths run discovery and report counts or errors.
 
-1. **Identify the case.** `collect` selects one native session. T3 can include linked Codex sessions by native reference. If no exact link loads, `--heuristic-link` opts into a match by directory, timing and text. The [linker](../crates/tv-adapters/src/linker.rs) uses a date prefix from the primary creation time (fallback `1970-01-01`), the source name and the first eight SHA-256 hex digits of `source:native_id`. Explicit collection increments the revision. [Sync](working-with-data.md#collect-and-verify) can skip known inputs.
-2. **Stage and index.** The [packager](../crates/tv-adapters/src/packager.rs) evaluates exclusions, keeps the source artifacts separate, orders events by parsed time, redacts text, offloads large values and distills a card. It keeps original time strings. The manifest binds logical file paths to SHA-256 and BLAKE3 digests and records the effective policy. The CLI publishes the staging directory and records the revision, effective rights and permitted search data in SQLite. Staging and SQLite are separate stores.
-3. **Upload and verify.** The [CLI](../crates/tv-cli/src/commands/revision.rs) checks the staging tree and manifest against the index. The [vault workflow](../crates/tv-vault/src/workflow.rs) enforces a 128 MiB plaintext cap per staged file, checks existing objects before reuse and reads back newly uploaded objects. A write-once backend can reject a conflicting existing object. The workflow publishes the encrypted reference only after verifying the objects, reads the reference back and writes the proof. The [index writer](../crates/tv-index/src/sqlite/writer.rs) then records verification in a transaction. An interrupted upload can leave objects without a published reference or a verified index entry.
+1. **Identify the case.** `collect` selects one native session. T3 can include linked Codex sessions by native reference. If no exact link loads, `--heuristic-link` opts into a match by directory, timing and text. The [linker](../crates/docket-adapters/src/linker.rs) uses a date prefix from the primary creation time (fallback `1970-01-01`), the source name and the first eight SHA-256 hex digits of `source:native_id`. Explicit collection increments the revision. [Sync](working-with-data.md#collect-and-verify) can skip known inputs.
+2. **Stage and index.** The [packager](../crates/docket-adapters/src/packager.rs) evaluates exclusions, keeps the source artifacts separate, orders events by parsed time, redacts text, offloads large values and distills a card. It keeps original time strings. The manifest binds logical file paths to SHA-256 and BLAKE3 digests and records the effective policy. The CLI publishes the staging directory and records the revision, effective rights and permitted search data in SQLite. Staging and SQLite are separate stores.
+3. **Upload and verify.** The [CLI](../crates/docket-bin/src/commands/revision.rs) checks the staging tree and manifest against the index. The [vault workflow](../crates/docket-vault/src/workflow.rs) enforces a 128 MiB plaintext cap per staged file, checks existing objects before reuse and reads back newly uploaded objects. A write-once backend can reject a conflicting existing object. The workflow publishes the encrypted reference only after verifying the objects, reads the reference back and writes the proof. The [index writer](../crates/docket-index/src/sqlite/writer.rs) then records verification in a transaction. An interrupted upload can leave objects without a published reference or a verified index entry.
 4. **Read or scrub.** A cache miss for an authorized view fetches one sanitized object. `scrub` checks the stored manifest reference against the indexed digest and verifies every referenced object in both domains. It cannot establish that the source application can import those artifacts or that the user's task succeeded.
-5. **Replicate.** The [CLI copier](../crates/tv-cli/src/commands/replicate_cmd.rs) accepts a verified revision, checks the reference against the indexed manifest digest, and copies both ciphertext domains and the encrypted reference to a separate directory or receiver. It verifies the copy on read-back. The [server copier](../crates/tv-daemon/src/replicator.rs) returns a report and proof without advancing the workstation index. Neither path replicates the workstation keys or index.
+5. **Replicate.** The [CLI copier](../crates/docket-bin/src/commands/replicate_cmd.rs) accepts a verified revision, checks the reference against the indexed manifest digest, and copies both ciphertext domains and the encrypted reference to a separate directory or receiver. It verifies the copy on read-back. The [server copier](../crates/docket-daemon/src/replicator.rs) returns a report and proof without advancing the workstation index. Neither path replicates the workstation keys or index.
 
-The [Codex reader](../crates/tv-adapters/src/codex/rollout.rs) can split large raw rollouts into chunks. The [limits](../crates/tv-adapters/src/lib.rs) apply separately to input bytes, decompressed stream, individual records, extracted events and the final staged files. Chunking the raw artifact does not remove the cap on the serialized `sanitized/events.jsonl`.
+The [Codex reader](../crates/docket-adapters/src/codex/rollout.rs) can split large raw rollouts into chunks. The [limits](../crates/docket-adapters/src/lib.rs) apply separately to input bytes, decompressed stream, individual records, extracted events and the final staged files. Chunking the raw artifact does not remove the cap on the serialized `sanitized/events.jsonl`.
 
 ## Search, reads, and improvement
 
-[Case and event searches](../crates/tv-index/src/sqlite/fts.rs) use SQLite. The index represents the latest collected case even if that revision has no objects in the vault yet. See [event limits and paging](working-with-data.md#find-a-case-and-open-the-right-revision). The [MCP tools](../crates/tv-gateway/src/mcp.rs) are `search_cases`, `search_events` and `read_case`.
+[Case and event searches](../crates/docket-index/src/sqlite/fts.rs) use SQLite. The index represents the latest collected case even if that revision has no objects in the vault yet. See [event limits and paging](working-with-data.md#find-a-case-and-open-the-right-revision). The [MCP tools](../crates/docket-gateway/src/mcp.rs) are `search_cases`, `search_events` and `read_case`.
 
 | Consumer | Revision selection | What the check establishes |
 | --- | --- | --- |
-| [CLI and MCP reads](../crates/tv-gateway/src/gateway.rs) | Requested revision, otherwise `latest_verified_revision`, then `latest_revision` if no verified pointer exists | Permitted case and revision, available object and matching digest. A staged object may be unavailable. |
-| [Terminal explorer](../crates/tv-cli/src/tui/detail.rs) | Current index preview while editing or when no verified revision exists. Otherwise details for the verified revision. | The preview can differ from an older verified card. |
-| [Dataset export](../crates/tv-export/src/exporter.rs) | Latest verified pointer only | Requires verified state, a nonempty verification timestamp, matching contents and [export permissions](privacy-and-data-rights.md#export-authorization). RLVR adds an independent verdict. |
+| [CLI and MCP reads](../crates/docket-gateway/src/gateway.rs) | Requested revision, otherwise `latest_verified_revision`, then `latest_revision` if no verified pointer exists | Permitted case and revision, available object and matching digest. A staged object may be unavailable. |
+| [Terminal explorer](../crates/docket-bin/src/tui/detail.rs) | Current index preview while editing or when no verified revision exists. Otherwise details for the verified revision. | The preview can differ from an older verified card. |
+| [Dataset export](../crates/docket-export/src/exporter.rs) | Latest verified pointer only | Requires verified state, a nonempty verification timestamp, matching contents and [export permissions](privacy-and-data-rights.md#export-authorization). RLVR adds an independent verdict. |
 
 | View | Source file | Pagination & limits | Notes |
 | --- | --- | --- | --- |
@@ -94,8 +94,8 @@ The [Codex reader](../crates/tv-adapters/src/codex/rollout.rs) can split large r
 | `events` | `sanitized/events.jsonl` | CLI/MCP default `--limit 50`, `--offset 0`; gateway clamps to `1–200` events | Full redacted event payloads (offloaded blobs remain previews + refs). |
 | `blob` | `sanitized/blobs/<sha256>.txt` | CLI default `--limit 8192`, MCP default `65,536`; gateway clamps to `1–65,536` characters from `--offset` | Honors `--limit`; requires `--blob-ref` with the full lowercase SHA-256 digest. |
 
-- **Prompt-injection framing and pagination attributes.** Agent-facing reads (`Gateway::read_case` and `docket read`) wrap returned payloads in `<untrusted_case_data ...>` ([`trajectory.rs`](../crates/tv-spec/src/trajectory.rs)). Paged views (`outline`, `events`, and `blob`) include `offset`, `returned`, `total`, and `has_more` attributes directly on the opening tag so agents can advance to `offset + returned`. Framing neutralizes **both opening and closing** `<untrusted_case_data` / `</untrusted_case_data` tags (case- and whitespace-insensitive) to `&lt;`.
-- **Unframed human TUI.** `docket tui` calls [`AgentReadGateway::read_case_unframed`](../crates/tv-gateway/src/gateway.rs) so terminal rendering parses clean JSON and event lines directly while keeping every `vault_only`, cache-verification, and sanitized-layer guard intact.
+- **Prompt-injection framing and pagination attributes.** Agent-facing reads (`Gateway::read_case` and `docket read`) wrap returned payloads in `<untrusted_case_data ...>` ([`trajectory.rs`](../crates/docket-spec/src/trajectory.rs)). Paged views (`outline`, `events`, and `blob`) include `offset`, `returned`, `total`, and `has_more` attributes directly on the opening tag so agents can advance to `offset + returned`. Framing neutralizes **both opening and closing** `<untrusted_case_data` / `</untrusted_case_data` tags (case- and whitespace-insensitive) to `&lt;`.
+- **Unframed human TUI.** `docket tui` calls [`AgentReadGateway::read_case_unframed`](../crates/docket-gateway/src/gateway.rs) so terminal rendering parses clean JSON and event lines directly while keeping every `vault_only`, cache-verification, and sanitized-layer guard intact.
 
 ### Task evidence
 
@@ -107,21 +107,21 @@ The [assessment file](task-evidence.md) is supplied explicitly to a command. An 
 
 ### Improvement pipeline
 
-The four [CLI operations](../crates/tv-cli/src/commands/improve_cmd.rs) use searchable cards via [`SearchableCardSource`](../crates/tv-index/src/lib.rs). They need no object-store connection or keys. `--allow-rights` can narrow analysis to `own-open` or `own-private`. `--repo` filters one repository. `client-nda` is rejected. Subagents are excluded by default. See [analysis limits](working-with-data.md#analyze-past-work).
+The four [CLI operations](../crates/docket-bin/src/commands/improve_cmd.rs) use searchable cards via [`SearchableCardSource`](../crates/docket-index/src/lib.rs). They need no object-store connection or keys. `--allow-rights` can narrow analysis to `own-open` or `own-private`. `--repo` filters one repository. `client-nda` is rejected. Subagents are excluded by default. See [analysis limits](working-with-data.md#analyze-past-work).
 
-- **Fix Ladder.** [`proposal.rs`](../crates/tv-improve/src/proposal.rs) maps a failure tag to one of five escalating intervention levels:
+- **Fix Ladder.** [`proposal.rs`](../crates/docket-improve/src/proposal.rs) maps a failure tag to one of five escalating intervention levels:
   1. **Test or lint check** (`TestLinterHook`)
   2. **Tool or CLI guard** (`ToolOrCliGuard`)
   3. **Project rule** (`ProjectRule`)
   4. **Shared policy change** (`SharedPolicy`)
   5. **Prompt hint** (`PromptHint`)
-- **Holdout evaluation.** [`eval.rs`](../crates/tv-improve/src/eval.rs) splits case IDs with a deterministic SHA-256 partition and measures the share of tagged holdout cases with at least one tag covered by a training cluster. No proposed change executes during evaluation.
+- **Holdout evaluation.** [`eval.rs`](../crates/docket-improve/src/eval.rs) splits case IDs with a deterministic SHA-256 partition and measures the share of tagged holdout cases with at least one tag covered by a training cluster. No proposed change executes during evaluation.
 
-- **Offline estimates.** `improve costs` uses the [embedded catalog](../crates/tv-improve/src/catalog.rs). The terminal card shows an estimate when one is available. Model prices and recorded token counts can be incomplete.
+- **Offline estimates.** `improve costs` uses the [embedded catalog](../crates/docket-improve/src/catalog.rs). The terminal card shows an estimate when one is available. Model prices and recorded token counts can be incomplete.
 
 ## Artifact lifecycle
 
-[`ArtifactLifecycle<S>`](../crates/tv-spec/src/state.rs) encodes the next allowed operation in the Rust type system, while persisted rows store `ArtifactState` with runtime transition guards.
+[`ArtifactLifecycle<S>`](../crates/docket-spec/src/state.rs) encodes the next allowed operation in the Rust type system, while persisted rows store `ArtifactState` with runtime transition guards.
 
 ```mermaid
 flowchart LR
@@ -140,11 +140,11 @@ flowchart LR
 - **Proof bindings:** `RestoreProof`, `SecondaryReplicationProof`, and `ExactLinkProof` bind to a `(case_id, revision)` pair. Cleanup transitions additionally require a `NativeDeleteProof` bound to the artifact ID.
 
 > [!WARNING]
-> **Native-session deletion is locked.** The CLI stops at `ReplicatedSecondary`. [Garbage collection](../crates/tv-cli/src/gc.rs) (`docket gc`) defaults to dry-run inspection (passing `--execute` exits with status `2`); no command performs `CleanupEligible`, `Quarantined`, or `Cleaned`. For [staging cleanup](working-with-data.md#manage-disk-space-and-recovery) alone use `docket purge-staging --case-id CASE_ID`.
+> **Native-session deletion is locked.** The CLI stops at `ReplicatedSecondary`. [Garbage collection](../crates/docket-bin/src/gc.rs) (`docket gc`) defaults to dry-run inspection (passing `--execute` exits with status `2`); no command performs `CleanupEligible`, `Quarantined`, or `Cleaned`. For [staging cleanup](working-with-data.md#manage-disk-space-and-recovery) alone use `docket purge-staging --case-id CASE_ID`.
 
 ## Workstation layout
 
-[Path resolution](../crates/tv-cli/src/paths.rs) selects `<vault_home>` in this order:
+[Path resolution](../crates/docket-bin/src/paths.rs) selects `<vault_home>` in this order:
 
 1. `--vault-home`
 2. `DOCKET_HOME`
@@ -178,12 +178,12 @@ User-wide defaults live at `<vault_home>/policy.toml`, and optional remote/cloud
 
 - **Staging** retains plaintext after verification by default so you can inspect or re-upload locally. T3, OpenCode, and Zed store session-specific SQLite exports. Codex, Claude Code, and Gemini CLI preserve original source file bytes. Plugins save their complete `load` response. Use `docket purge-staging --case-id CASE_ID` to remove verified staging copies for one case. Omitting `--case-id` selects all cases. To purge during upload, use `docket upload-and-verify CASE_ID --purge-staging`. [Sync](working-with-data.md#collect-and-verify) can also collect new work, run plugins and upload to the configured backend.
 - **Read cache** stores digest-checked `sanitized/` and `distilled/` plaintext. It targets 256 MiB and evicts older entries by modification time. That budget applies only to the cache.
-- **Index upgrades** on writable open can create a [pre-migration backup](../crates/tv-index/src/sqlite/mod.rs) from v1 or v2. Protect it like the original index. A schema upgrade adds event search tables without re-indexing old event bodies. `evidence migrate` is a separate operation and leaves the index schema unchanged.
+- **Index upgrades** on writable open can create a [pre-migration backup](../crates/docket-index/src/sqlite/mod.rs) from v1 or v2. Protect it like the original index. A schema upgrade adds event search tables without re-indexing old event bodies. `evidence migrate` is a separate operation and leaves the index schema unchanged.
 - **Digest split:** A blob filename is the **SHA-256** of its full redacted content; its CAS object path uses **BLAKE3**.
 
 ## Vault layout
 
-[Path helpers](../crates/tv-vault/src/cas.rs) and the [daemon metadata store](../crates/tv-daemon/src/cas_store.rs) address objects relative to `<vault_dir>`:
+[Path helpers](../crates/docket-vault/src/cas.rs) and the [daemon metadata store](../crates/docket-daemon/src/cas_store.rs) address objects relative to `<vault_dir>`:
 
 ```text
 <vault_dir>/
@@ -213,13 +213,13 @@ The two drafts distinguish implementation notes from proposals. Use this checkou
 
 ## Server interfaces
 
-The [`docketd` router](../crates/tv-daemon/src/server.rs) keeps public `/healthz` outside the request limit. During shutdown it returns `503` with `"draining": true`. The router checks bearer credentials and any supplied `Origin` on protected routes. See [HTTP controls](../SECURITY.md#http-authentication-and-daemon-controls).
+The [`docketd` router](../crates/docket-daemon/src/server.rs) keeps public `/healthz` outside the request limit. During shutdown it returns `503` with `"draining": true`. The router checks bearer credentials and any supplied `Origin` on protected routes. See [HTTP controls](../SECURITY.md#http-authentication-and-daemon-controls).
 
-**Three independent limits** use `MAX_CONCURRENCY = 32`. The authenticated routes `/v1/*` and `/mcp` share one request limit. The blocking worker pool has its own 32 permits. A separate pool permits 32 simultaneous [object downloads](../crates/tv-daemon/src/server/cas.rs). A transfer holds its permit until the response body is dropped.
+**Three independent limits** use `MAX_CONCURRENCY = 32`. The authenticated routes `/v1/*` and `/mcp` share one request limit. The blocking worker pool has its own 32 permits. A separate pool permits 32 simultaneous [object downloads](../crates/docket-daemon/src/server/cas.rs). A transfer holds its permit until the response body is dropped.
 
 - **Scoped tokens (recommended):** Configure `--write-token-file` / `--write-token-env` for `/v1/*` and `--mcp-read-token-file` / `--mcp-read-token-env` for `/mcp` (tokens must be distinct, `>= 32` bytes, with no whitespace or control characters). Presenting a valid token to the wrong route group (such as using an MCP read token against `/v1/*`) returns HTTP **`403 Forbidden`**; missing or unrecognized credentials return **`401 Unauthorized`**. Legacy combined `--auth-token-env` / `--auth-token-file` remains supported for single-token setups.
 - **Write-once CAS and age framing:** `OpaqueCasStore` enables no-clobber writes on objects and refs: replaying byte-for-byte identical ciphertext returns `204`, while different bytes for an existing digest or `(case_id, revision)` return **`409 Conflict`**. `PUT /v1/objects/...` and `PUT /v1/refs/...` also require non-empty payloads starting with the `age-encryption.org/v1\n` header.
-- **Hot-reloading `index.sqlite`:** When `/mcp` is enabled, [`ReloadingIndex`](../crates/tv-daemon/src/server/gateway.rs) tracks `(device, inode, mtime)` of `index.sqlite` on Unix. Atomically replacing `index.sqlite` with a standalone snapshot (`PRAGMA journal_mode=DELETE`) reloads the reader on the next call without restarting the daemon, rejecting any leftover non-empty `-wal` or `-journal` sidecars on inode change.
+- **Hot-reloading `index.sqlite`:** When `/mcp` is enabled, [`ReloadingIndex`](../crates/docket-daemon/src/server/gateway.rs) tracks `(device, inode, mtime)` of `index.sqlite` on Unix. Atomically replacing `index.sqlite` with a standalone snapshot (`PRAGMA journal_mode=DELETE`) reloads the reader on the next call without restarting the daemon, rejecting any leftover non-empty `-wal` or `-journal` sidecars on inode change.
 - **Built-in health probe:** Run `docketd healthcheck [--url http://127.0.0.1:8787/healthz] [--timeout-secs 5]` to probe `/healthz` and verify a `200 OK` JSON response with `"ok": true` without requiring `curl` in containers.
 
 | Method | Path | Auth scope | Max body | Purpose |

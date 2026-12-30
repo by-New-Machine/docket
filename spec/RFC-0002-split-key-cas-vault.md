@@ -2,7 +2,7 @@
 
 - **Status:** Draft (Checkpoint 2 review)
 - **Draft version:** `0.2.0`
-- **Crates:** `tv-vault`, `tv-gateway`, `tv-cli`, `tv-daemon`
+- **Crates:** `docket-vault`, `docket-gateway`, `docket-bin`, `docket-daemon`
 - **License:** Apache-2.0
 
 This draft describes the separation between archived source bytes and agent-readable data. See [architecture](../docs/architecture.md) for the current layout and [security](../SECURITY.md) for required custody and release checks.
@@ -11,7 +11,7 @@ This draft describes the separation between archived source bytes and agent-read
 
 The read interface must have no operation that decrypts raw objects. The workstation owner must keep the raw identity and plaintext staging away from agents and storage servers. The application boundary depends on deployment. A process with the owner's filesystem access may read the key files directly.
 
-No custom cryptography is permitted. The current [implementation](../crates/tv-vault/src/crypto.rs) uses separate `age::pq` identities and BLAKE3 content addresses.
+No custom cryptography is permitted. The current [implementation](../crates/docket-vault/src/crypto.rs) uses separate `age::pq` identities and BLAKE3 content addresses.
 
 ## 2. Key separation
 
@@ -34,13 +34,13 @@ The [vault layout](../docs/architecture.md#vault-layout) defines the object, ref
 
 ### Reading a case
 
-The [gateway](../crates/tv-gateway/src/gateway.rs) checks case and revision access before using the cache. It verifies the payload against the indexed digest. On a cache miss the requested view needs a single sanitized object. An outline or event page still uses the events object for that revision. Pagination bounds the response and does not imply a range read from storage.
+The [gateway](../crates/docket-gateway/src/gateway.rs) checks case and revision access before using the cache. It verifies the payload against the indexed digest. On a cache miss the requested view needs a single sanitized object. An outline or event page still uses the events object for that revision. Pagination bounds the response and does not imply a range read from storage.
 
-The gateway frames agent-facing results as untrusted data. A read that passes a digest check does not by itself establish the revision's `RestoredVerified` state. The [exporter](../crates/tv-export/src/exporter.rs) separately requires verified state, timestamp and export authorization.
+The gateway frames agent-facing results as untrusted data. A read that passes a digest check does not by itself establish the revision's `RestoredVerified` state. The [exporter](../crates/docket-export/src/exporter.rs) separately requires verified state, timestamp and export authorization.
 
 ## 4. Verification and replication
 
-The [primary workflow](../crates/tv-vault/src/workflow.rs) checks existing objects before reuse and reads back newly uploaded objects before publishing the reference. It decrypts and checks the restored bytes against the manifest. It then writes the encrypted manifest reference, checks it on read-back and writes the proof. Only after successful verification does the workstation record `RestoredVerified`. A later `scrub` checks the stored reference and objects again.
+The [primary workflow](../crates/docket-vault/src/workflow.rs) checks existing objects before reuse and reads back newly uploaded objects before publishing the reference. It decrypts and checks the restored bytes against the manifest. It then writes the encrypted manifest reference, checks it on read-back and writes the proof. Only after successful verification does the workstation record `RestoredVerified`. A later `scrub` checks the stored reference and objects again.
 
 [Secondary replication](../docs/self-hosting.md#replicate-a-revision) uses the sanitized identity to read the manifest. The copier transfers ciphertext for both domains and the encrypted reference, then checks the copy. It needs no raw identity. Only the workstation replication command advances its own index to `ReplicatedSecondary`. A server-side report leaves the workstation index unchanged.
 
@@ -48,14 +48,14 @@ This checks the captured artifacts. There is no CLI command to recreate an entir
 
 ## 5. Storage interfaces
 
-Use the [Rust traits](../crates/tv-vault/src/lib.rs) for signatures and return types.
+Use the [Rust traits](../crates/docket-vault/src/lib.rs) for signatures and return types.
 
 - `SanitizedVaultReader` exposes sanitized object reads, references, metadata and backend health. It cannot fetch raw objects or write.
 - `VaultBackend` extends it with writes, access to ciphertext in both domains and storage identity checks. Ciphertext access alone does not grant decryption.
-- `RawKeyRing` and raw encryption and decryption are gated by `tv-vault/raw-custody`. Only `tv-cli` enables this feature. [Build each binary separately](../SECURITY.md#release-isolation).
+- `RawKeyRing` and raw encryption and decryption are gated by `docket-vault/raw-custody`. Only `docket-bin` enables this feature. [Build each binary separately](../SECURITY.md#release-isolation).
 
 ## 6. Deployment and deferred work
 
-The `docket` CLI supports local filesystem storage, a remote HTTP receiver and [configured cloud backends](../crates/tv-cli/src/backend/config.rs) for S3, WebDAV and Google Drive. The `docketd` daemon uses a filesystem primary and can copy to a distinct filesystem secondary. It can serve HTTP MCP with a sanitized key, an authorized read token and a separately supplied SQLite snapshot.
+The `docket` CLI supports local filesystem storage, a remote HTTP receiver and [configured cloud backends](../crates/docket-bin/src/backend/config.rs) for S3, WebDAV and Google Drive. The `docketd` daemon uses a filesystem primary and can copy to a distinct filesystem secondary. It can serve HTTP MCP with a sanitized key, an authorized read token and a separately supplied SQLite snapshot.
 
 Packed revision uploads, an SFTP backend in the CLI and restic migration are draft proposals. They are unavailable as storage selections in this checkout.

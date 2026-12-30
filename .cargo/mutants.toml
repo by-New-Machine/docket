@@ -2,5 +2,5 @@
 # implies `is_absolute()`, so `has_relative_prefix_or_root` is identically `false` for all paths.
 # The Windows logic is factored into `is_relative_prefix_or_root` and fully mutation-tested on Unix.
 exclude_re = [
-    '^crates/tv-spec/src/local_path\.rs:\d+:\d+: replace has_relative_prefix_or_root -> bool with false$',
+    '^crates/docket-spec/src/local_path\.rs:\d+:\d+: replace has_relative_prefix_or_root -> bool with false$',
 ]

@@ -1,0 +1,23 @@
+[package]
+name = "docket-redact"
+description = "Linear-time O(n) Redaction Gate (regex + aho-corasick + entropy + TOML rules)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+docket-spec.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

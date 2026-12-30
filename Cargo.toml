@@ -1,20 +1,20 @@
 [workspace]
 resolver = "3"
 members = [
-  "crates/tv-spec",
-  "crates/tv-redact",
-  "crates/tv-adapters",
-  "crates/tv-vault",
-  "crates/tv-index",
-  "crates/tv-gateway",
-  "crates/tv-export",
-  "crates/tv-improve",
-  "crates/tv-cli",
-  "crates/tv-daemon",
+  "crates/docket-spec",
+  "crates/docket-redact",
+  "crates/docket-adapters",
+  "crates/docket-vault",
+  "crates/docket-index",
+  "crates/docket-gateway",
+  "crates/docket-export",
+  "crates/docket-improve",
+  "crates/docket-bin",
+  "crates/docket-daemon",
 ]
 
 [workspace.package]
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -63,14 +63,14 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 url = "2"
 zstd = "0.14"
 
-tv-spec = { version = "0.2.3", path = "crates/tv-spec" }
-tv-redact = { version = "0.2.3", path = "crates/tv-redact" }
-tv-adapters = { version = "0.2.3", path = "crates/tv-adapters" }
-tv-vault = { version = "0.2.3", path = "crates/tv-vault" }
-tv-index = { version = "0.2.3", path = "crates/tv-index" }
-tv-gateway = { version = "0.2.3", path = "crates/tv-gateway" }
-tv-export = { version = "0.2.3", path = "crates/tv-export" }
-tv-improve = { version = "0.2.3", path = "crates/tv-improve" }
+docket-spec = { version = "0.3.0", path = "crates/docket-spec" }
+docket-redact = { version = "0.3.0", path = "crates/docket-redact" }
+docket-adapters = { version = "0.3.0", path = "crates/docket-adapters" }
+docket-vault = { version = "0.3.0", path = "crates/docket-vault" }
+docket-index = { version = "0.3.0", path = "crates/docket-index" }
+docket-gateway = { version = "0.3.0", path = "crates/docket-gateway" }
+docket-export = { version = "0.3.0", path = "crates/docket-export" }
+docket-improve = { version = "0.3.0", path = "crates/docket-improve" }
 
 [profile.release]
 lto = "thin"

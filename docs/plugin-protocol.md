@@ -5,7 +5,7 @@ Write a standalone executable plugin to ingest coding-agent sessions from any cu
 > [!IMPORTANT]
 > Docket requires OS isolation for every plugin launch. A plugin that looked for sessions under the user's home directory now needs explicit input files. Windows can list plugin names with `docket doctor` but refuses execution. If a plugin is on `PATH`, even an unfiltered `discover` or `sync` can fail there. Select one built-in source, for example `docket discover --source codex`. There is no flag to bypass isolation.
 
-The [adapter](../crates/tv-adapters/src/plugin.rs) starts a separate process for each operation. The [sample plugin](../examples/plugins/docket-adapter-sample) emits synthetic data and needs no input files. Use Docket for both operations so that the isolation policy applies.
+The [adapter](../crates/docket-adapters/src/plugin.rs) starts a separate process for each operation. The [sample plugin](../examples/plugins/docket-adapter-sample) emits synthetic data and needs no input files. Use Docket for both operations so that the isolation policy applies.
 
 ## Protocol overview
 
@@ -16,13 +16,13 @@ The [adapter](../crates/tv-adapters/src/plugin.rs) starts a separate process for
 
 ## Discovery and selection
 
-Name the executable `docket-adapter-<name>`. Names match `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli` and `zed` for built-in adapters. Use a stable, distinct name and `native_id`, since both affect the [case ID](../crates/tv-adapters/src/linker.rs).
+Name the executable `docket-adapter-<name>`. Names match `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli` and `zed` for built-in adapters. Use a stable, distinct name and `native_id`, since both affect the [case ID](../crates/docket-adapters/src/linker.rs).
 
-- [Automatic discovery](../crates/tv-adapters/src/plugin.rs) searches absolute local `PATH` entries in order and keeps the first executable per name. It sorts results by name. Windows recognizes `.exe`, `.cmd` and `.bat` in that priority order within each directory.
-- [Doctor](../crates/tv-cli/src/doctor.rs) reports non-reserved plugin names. It checks files and execute access without invoking any plugin.
-- [Discover](../crates/tv-cli/src/commands/discover_cmd.rs) and [sync](../crates/tv-cli/src/commands/sync_cmd.rs) scan `PATH` unless a specific source or plugin was selected. Use `--source plugin` for all plugins. Automatically selected plugins receive **zero input files**. For eligible sessions, [sync](../crates/tv-cli/src/commands/sync_cmd.rs) can skip `load` when the artifact ID and nonempty `updated_at` match a known record. Change `updated_at` whenever the payload changes. If you omit the timestamp and no time filter excludes the session, sync loads the payload and compares artifact IDs and raw digests.
+- [Automatic discovery](../crates/docket-adapters/src/plugin.rs) searches absolute local `PATH` entries in order and keeps the first executable per name. It sorts results by name. Windows recognizes `.exe`, `.cmd` and `.bat` in that priority order within each directory.
+- [Doctor](../crates/docket-bin/src/doctor.rs) reports non-reserved plugin names. It checks files and execute access without invoking any plugin.
+- [Discover](../crates/docket-bin/src/commands/discover_cmd.rs) and [sync](../crates/docket-bin/src/commands/sync_cmd.rs) scan `PATH` unless a specific source or plugin was selected. Use `--source plugin` for all plugins. Automatically selected plugins receive **zero input files**. For eligible sessions, [sync](../crates/docket-bin/src/commands/sync_cmd.rs) can skip `load` when the artifact ID and nonempty `updated_at` match a known record. Change `updated_at` whenever the payload changes. If you omit the timestamp and no time filter excludes the session, sync loads the payload and compares artifact IDs and raw digests.
 - To select exactly one executable, pass `--plugin-bin` and `--plugin-name` together. An explicit name can differ from the filename. A bare program name resolves on `PATH` only without file grants. Do not mix a plugin selection with a built-in source.
-- [Collect](../crates/tv-cli/src/commands/collect_cmd.rs) also requires `--plugin-session`. It calls `load` directly.
+- [Collect](../crates/docket-bin/src/commands/collect_cmd.rs) also requires `--plugin-session`. It calls `load` directly.
 
 [Build the CLI](../README.md#try-a-synthetic-session) first. Run the entire sample from the repository root in Bash or Zsh on a supported host with the required [runtime and isolation](#execution-requirements). This uses a fresh temporary archive.
 
@@ -53,7 +53,7 @@ docket sync --plugin-bin ./my-adapter --plugin-name my-tool \
 
 The child receives `DOCKET_PLUGIN_INPUT_COUNT=2`, `DOCKET_PLUGIN_INPUT_0=./input-0` and `DOCKET_PLUGIN_INPUT_1=./input-1`. Read these paths relative to the initial working directory. The launcher passes no original filename, sibling directory or host working directory. All selected files are available to **every operation on this adapter**, including discovery. Use separate invocations to keep sets of files apart. A plugin can return anything it reads in its protocol output. Grant only data it may process and archive.
 
-The [snapshot code](../crates/tv-adapters/src/plugin/sandbox/snapshot.rs) accepts up to 16 regular inputs totaling at most 128 MiB. The executable has a separate 128 MiB limit. Discovery checks the caller's execute access. Staging checks the opened executable again. Linux uses `/proc/self/fd/0` in a trusted process. macOS checks the file descriptor and verifies the named file in a pinned working directory before asking the OS to evaluate access, including ACLs. An executable symlink is allowed only without input grants.
+The [snapshot code](../crates/docket-adapters/src/plugin/sandbox/snapshot.rs) accepts up to 16 regular inputs totaling at most 128 MiB. The executable has a separate 128 MiB limit. Discovery checks the caller's execute access. Staging checks the opened executable again. Linux uses `/proc/self/fd/0` in a trusted process. macOS checks the file descriptor and verifies the named file in a pinned working directory before asking the OS to evaluate access, including ACLs. An executable symlink is allowed only without input grants.
 
 The launcher rejects directories, final input symlinks, multiply linked files, parent traversal in inputs, virtual device paths, protected vault paths (both `docket` and legacy `tracevault` paths, such as `~/.local/share/docket` and `~/.local/share/tracevault`) and the two case-insensitive filenames `raw.agekey` and `sanitized.agekey`. It checks the identity of protected files and directories as well as their paths. The CLI excludes configured bearer token files and secondary paths supplied for this sync from input grants. Other credential filenames are not automatically recognized. Keep secrets outside the system runtime.
 
@@ -61,9 +61,9 @@ The first operation makes private plaintext copies under the system temporary di
 
 ## Execution requirements
 
-- **macOS** uses [Seatbelt](../crates/tv-adapters/src/plugin/sandbox/macos.sb) through `/usr/bin/sandbox-exec`. A fixed [system Perl launcher](../crates/tv-adapters/src/plugin/sandbox/macos.pl) closes inherited descriptors. A watcher stops the active process group if the CLI disappears during execution. Runtime access covers system binaries, libraries and the Command Line Tools Python runtime. The system loader must open `/`, so the plugin can see top-level names. This does not grant access to the contents of those entries.
-- **Linux** uses [bubblewrap, seccomp and Landlock](../crates/tv-adapters/src/plugin/sandbox/linux.rs) through a fixed [system Perl launcher](../crates/tv-adapters/src/plugin/sandbox/linux.pl) that closes inherited descriptors. It requires little-endian 64-bit x86 or ARM, a merged `/usr`, `/usr/bin/perl`, `/usr/bin/bwrap`, a `setpriv` supporting the required Landlock rules (including TCP), user and other namespaces, and a working executable `/tmp`. The launcher refuses nested mounts in the runtime trees and failed isolation probes. Only the staged files, `/usr/bin`, `/usr/lib` and optional `/usr/lib64` are bound read-only. Bubblewrap terminates the worker on parent death. Restrictive outer containers can prevent launch.
-- **macOS and Linux cleanup** uses a [fixed helper](../crates/tv-adapters/src/plugin/sandbox/cleanup.rs) with the system shell, `/bin/rm` and `/bin/rmdir`. It must signal readiness before copying starts. The helper owns one snapshot across calls and clones. When its private connection to the caller closes, it removes only generated names from its working directory and attempts to remove the empty directory. It never removes a directory tree recursively. This assumes other processes running as the same user do not race the final empty-directory removal.
+- **macOS** uses [Seatbelt](../crates/docket-adapters/src/plugin/sandbox/macos.sb) through `/usr/bin/sandbox-exec`. A fixed [system Perl launcher](../crates/docket-adapters/src/plugin/sandbox/macos.pl) closes inherited descriptors. A watcher stops the active process group if the CLI disappears during execution. Runtime access covers system binaries, libraries and the Command Line Tools Python runtime. The system loader must open `/`, so the plugin can see top-level names. This does not grant access to the contents of those entries.
+- **Linux** uses [bubblewrap, seccomp and Landlock](../crates/docket-adapters/src/plugin/sandbox/linux.rs) through a fixed [system Perl launcher](../crates/docket-adapters/src/plugin/sandbox/linux.pl) that closes inherited descriptors. It requires little-endian 64-bit x86 or ARM, a merged `/usr`, `/usr/bin/perl`, `/usr/bin/bwrap`, a `setpriv` supporting the required Landlock rules (including TCP), user and other namespaces, and a working executable `/tmp`. The launcher refuses nested mounts in the runtime trees and failed isolation probes. Only the staged files, `/usr/bin`, `/usr/lib` and optional `/usr/lib64` are bound read-only. Bubblewrap terminates the worker on parent death. Restrictive outer containers can prevent launch.
+- **macOS and Linux cleanup** uses a [fixed helper](../crates/docket-adapters/src/plugin/sandbox/cleanup.rs) with the system shell, `/bin/rm` and `/bin/rmdir`. It must signal readiness before copying starts. The helper owns one snapshot across calls and clones. When its private connection to the caller closes, it removes only generated names from its working directory and attempts to remove the empty directory. It never removes a directory tree recursively. This assumes other processes running as the same user do not race the final empty-directory removal.
 - **Windows and other targets** refuse execution. Built-in adapters remain independent of the plugin launcher.
 
 Standard input is empty. The launcher clears the parent environment and sets the runtime search path, locale, Python safety options and input variables. The OS policy denies network access, new child processes and writes to host files. Use a single-process plugin. Scripts must use an interpreter available in the runtime. An `exec` can replace the process. Commands that fork helpers or start worker threads may fail. Plugin arguments are passed as separate values, never interpolated into launcher code.
@@ -148,8 +148,8 @@ Return one UTF-8 JSON object (compact or pretty-printed) whose `native_id` exact
 | --- | --- | --- | --- |
 | `span_id` | `string` | Required | Span identifier within the session. |
 | `ts` | `string` | Required | Event timestamp string (UTC, uniform precision). |
-| `actor` | `string` | Required | [Fixed enum](../crates/tv-spec/src/trajectory.rs): `user`, `assistant`, `tool`, or `system`. |
-| `type` | `string` | Required | [Fixed enum](../crates/tv-spec/src/trajectory.rs): `message`, `tool_call`, `tool_result`, `error`, or `compaction`. |
+| `actor` | `string` | Required | [Fixed enum](../crates/docket-spec/src/trajectory.rs): `user`, `assistant`, `tool`, or `system`. |
+| `type` | `string` | Required | [Fixed enum](../crates/docket-spec/src/trajectory.rs): `message`, `tool_call`, `tool_result`, `error`, or `compaction`. |
 | `content` | `string` | Required | Event text content. |
 | `parent_span_id` | `string \| null` | Optional, nullable | Parent span identifier. |
 | `tool_name` | `string \| null` | Optional, nullable | Invoked tool name. |
@@ -164,7 +164,7 @@ The adapter sets `source` from the plugin name. The packager assigns case and se
 
 ### `repo_id` normalization
 
-The adapter [normalizes](../crates/tv-adapters/src/codex.rs) `repo_id` from a remote URL or an SCP-style address. It trims surrounding whitespace and discards empty values or any value containing internal whitespace or control characters.
+The adapter [normalizes](../crates/docket-adapters/src/codex.rs) `repo_id` from a remote URL or an SCP-style address. It trims surrounding whitespace and discards empty values or any value containing internal whitespace or control characters.
 
 - **URLs** (such as `https://example.org/team/parser.git`) must include a host. The parser strips userinfo, rejects residual `@` characters, drops ports, queries, and fragments, and keeps the host plus trimmed path without a trailing `.git` (an empty path yields the host alone).
 - **SCP-style addresses** (`git@example.org:team/parser.git` and `example.org:team/parser.git`) both normalize to `example.org/team/parser`, matching the URL above. Hosts allow ASCII letters, digits, dots, and hyphens; the path must be nonempty and cannot contain whitespace, `@`, `?`, or `#`.
@@ -180,7 +180,7 @@ The adapter [normalizes](../crates/tv-adapters/src/codex.rs) `repo_id` from a re
 | **Storage kind** | `plugin_export` |
 | **Artifact ID** | `<name>:<native_id>` |
 | **Staged filename** | `<name>_<safe-id>.json` |
-| **ID sanitizer** | [`safe_id_part`](../crates/tv-adapters/src/hash.rs): keeps ASCII letters, digits, dots, underscores, and hyphens; replaces runs of other characters with `_`; trims leading/trailing `_`; keeps at most 96 characters; falls back to `thread` if empty. |
+| **ID sanitizer** | [`safe_id_part`](../crates/docket-adapters/src/hash.rs): keeps ASCII letters, digits, dots, underscores, and hyphens; replaces runs of other characters with `_`; trims leading/trailing `_`; keeps at most 96 characters; falls back to `thread` if empty. |
 
 ## Process limits and failures
 

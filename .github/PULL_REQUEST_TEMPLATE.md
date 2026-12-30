@@ -6,11 +6,11 @@
 
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings`
-- [ ] `cargo clippy --locked -p tv-vault --features raw-custody --all-targets -- -D warnings`
-- [ ] `cargo run --locked -p tv-spec --bin emit-schemas -- --check`
+- [ ] `cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings`
+- [ ] `cargo run --locked -p docket-spec --bin emit-schemas -- --check`
 - [ ] `cargo test --locked --workspace`
-- [ ] `cargo test --locked -p tv-vault --features raw-custody`
-- [ ] Verified 0 `raw-custody` in `tv-gateway`, `tv-export`, `tv-improve`, `tv-daemon` and separate release build symbol checks
+- [ ] `cargo test --locked -p docket-vault --features raw-custody`
+- [ ] Verified 0 `raw-custody` in `docket-gateway`, `docket-export`, `docket-improve`, `docket-daemon` and separate release build symbol checks
 - [ ] Confirmed all fixtures/tests use synthetic non-identifying data (synthetic tokens assembled via `concat!`)
 
 ## Security / Data-Rights Impact

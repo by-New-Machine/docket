@@ -1,0 +1,33 @@
+[package]
+name = "docket-export"
+description = "Data-rights-enforced trajectory exporter (Parquet/Arrow, SFT/DPO/RLVR/SWE-bench)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+bytes.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+docket-index.workspace = true
+docket-spec.workspace = true
+docket-vault.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tokio.workspace = true

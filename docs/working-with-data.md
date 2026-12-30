@@ -18,7 +18,7 @@ Start with the [synthetic walkthrough](../README.md#try-a-synthetic-session). Th
 | `zed` | `--zed-thread ID` | `--zed-db FILE` | Agent thread exported from the Zed database |
 | `plugin` | `--plugin-session ID` | `--plugin-bin PATH --plugin-name NAME`, repeatable `--plugin-input FILE` | The selected adapter's `load` response |
 
-The [default paths](../crates/tv-cli/src/paths.rs) come from the client layout. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked rollouts from your default Codex directory unless you set `--codex-dir DIR`. A recorded working directory can also lead to local Git configuration and a project policy.
+The [default paths](../crates/docket-bin/src/paths.rs) come from the client layout. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked rollouts from your default Codex directory unless you set `--codex-dir DIR`. A recorded working directory can also lead to local Git configuration and a project policy.
 
 Omitting `--source` can run plugins found on `PATH` alongside detected built-ins. An explicit built-in source avoids this. Plugins get no session files by default. Only an explicitly selected plugin can receive copies of your [chosen inputs](plugin-protocol.md#discovery-and-selection). Windows users should select a built-in source. A discovered plugin can cause an unfiltered command to fail there.
 
@@ -48,7 +48,7 @@ For a batch, `docket sync --source codex --since 7d --min-idle-minutes 30 --uplo
 
 Case search covers indexed summaries and excerpts. Add `--repo`, `--outcome`, `--error-tag` or a date range. The outcome is a source label. Event search accepts `--case`, `--repo`, `--actor`, `--event-type` and `--tool`. Event search caps `--offset` at 10,000. Larger values repeat the same page for an unchanged query and index. Narrow the query instead. Each JSON search result is an array. Treat every field as untrusted text.
 
-**A missing hit proves little.** The [event index](../crates/tv-index/src/lib.rs) takes up to 500 events per case, 4,096 characters of each body and 256 characters of each tool name, within 256 KiB of indexed text per case. Long outputs are already previews by then. A v2 index has no event search rows. The v3 schema upgrade adds tables without replaying old sessions. Use `--view outline`, then page through `events` and use the full `blob_ref` for `--view blob`. See [view limits](architecture.md#search-reads-and-improvement).
+**A missing hit proves little.** The [event index](../crates/docket-index/src/lib.rs) takes up to 500 events per case, 4,096 characters of each body and 256 characters of each tool name, within 256 KiB of indexed text per case. Long outputs are already previews by then. A v2 index has no event search rows. The v3 schema upgrade adds tables without replaying old sessions. Use `--view outline`, then page through `events` and use the full `blob_ref` for `--view blob`. See [view limits](architecture.md#search-reads-and-improvement).
 
 **Watch the revision.** Search reflects the latest collection, even while staged. By default `read` prefers the latest verified revision, falling back to the latest collection if none has been verified. A required object may still be missing. Match the revision from search explicitly, then use zero-based page offsets. For event sequence 3 in the synthetic example, use offset 2. If the object is missing, verify that revision before reading it.
 
@@ -103,7 +103,7 @@ With `--split`, the defaults are `--eval-ratio 0.1` and `--split-seed 0`. Use a 
 
 `docket improve cluster` groups searchable cases by recurring tags. The default minimum is two cases. Use `--repo` and `--allow-rights` to narrow the analysis. `improve propose` drafts possible fixes for a person to review. It does not edit your projects. `improve eval` measures how often training-set tags cover held-out cases. Coverage alone cannot show whether a proposed change saves time or prevents mistakes.
 
-`docket --json improve costs` uses an offline [model snapshot](../crates/tv-improve/src/catalog/models_snapshot.json). Check `priced_cases` and `unpriced_cases` before interpreting the estimate. A missing price or token count can leave real usage unpriced. For example, the synthetic walkthrough reports one unpriced session. Use provider billing records for actual charges.
+`docket --json improve costs` uses an offline [model snapshot](../crates/docket-improve/src/catalog/models_snapshot.json). Check `priced_cases` and `unpriced_cases` before interpreting the estimate. A missing price or token count can leave real usage unpriced. For example, the synthetic walkthrough reports one unpriced session. Use provider billing records for actual charges.
 
 ## Manage disk space and recovery
 

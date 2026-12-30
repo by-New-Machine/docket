@@ -9,7 +9,7 @@ Use the [README walkthrough](../../README.md#try-a-synthetic-session) to create 
 
 ## Expected result
 
-The [adapter suite](../../crates/tv-adapters/tests/adapters_suite.rs) checks that neither source provides a working directory and compares the staged case to the files under `expected/`. The [CLI walkthrough test](../../crates/tv-cli/tests/documentation/mod.rs) uses the same inputs.
+The [adapter suite](../../crates/docket-adapters/tests/adapters_suite.rs) checks that neither source provides a working directory and compares the staged case to the files under `expected/`. The [CLI walkthrough test](../../crates/docket-bin/tests/documentation/mod.rs) uses the same inputs.
 
 | Check | Expected value |
 | --- | --- |

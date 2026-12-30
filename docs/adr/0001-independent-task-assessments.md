@@ -21,5 +21,5 @@ Keep the source outcome and observed checks separate from the owner's explicit [
 - Old sessions can gain observations through a separate local projection. They acquire no implicit assessment.
 - An RLVR export can be empty. Revisit the file interface if an independently authenticated verifier becomes available.
 
-Enforced by: crates/tv-export/tests/rlvr/mod.rs, crates/tv-cli/tests/evidence/mod.rs, crates/tv-adapters/tests/adapters_suite/evidence.rs
-Code: crates/tv-export/src/exporter.rs
+Enforced by: crates/docket-export/tests/rlvr/mod.rs, crates/docket-bin/tests/evidence/mod.rs, crates/docket-adapters/tests/adapters_suite/evidence.rs
+Code: crates/docket-export/src/exporter.rs
