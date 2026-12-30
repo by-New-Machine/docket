@@ -43,7 +43,7 @@ jobs:
     needs: macos-nightly
     if: >-
       always()
-      && needs.macos-nightly.result == 'cancelled'
+      && (needs.macos-nightly.result == 'cancelled' || needs.macos-nightly.result == 'abandoned')
       && needs.macos-nightly.outputs.started != 'true'
     runs-on: macos-15
     timeout-minutes: 30

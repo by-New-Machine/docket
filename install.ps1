@@ -2,7 +2,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$Repo = 'loutab4k/tracevault'
+$Repo = 'by-New-Machine/tracevault'
 $BaseUrl = "https://github.com/$Repo"
 $AllowedHosts = @(
     'github.com',
