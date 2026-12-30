@@ -33,6 +33,7 @@ exclude_paths = []
 | `data_rights` | `own_open`, `own_private`, `client_nda` | Unset (`None`) | Optional axis: omitting it does **not** inject `own_private` or silently veto `--data-rights own-open`. `client_nda` unconditionally forces `secret`. |
 | `default_sensitivity` | `normal`, `secret` | Unset (`None`) | Optional axis: starting sensitivity before redaction or path-exclusion escalation. |
 | `allow_export` | `true`, `false` | Unset (`None`) | Explicit `false` in either file vetoes export on collection. Omission in either file contributes no stored veto. At export time, an existing home policy must explicitly say `true`. Pairing `true` with `client_nda` or `secret` is rejected. |
+| `pseudonymize` | `true`, `false` | `false` | Top level only. Any applicable policy can enable [per-case pseudonyms](#per-case-pseudonyms). |
 | `redact_extra_patterns` | Array of Rust regex strings | `[]` | Example: `['INTERNAL-[0-9]{6}']`. Masks matching text (`[REDACTED:CUSTOM_SECRET]`) without auto-escalating sensitivity. |
 | `exclude_paths` | Array of `globset` glob strings | `[]` | Relative globs match anywhere via `**/`. Refuses collection if a session `cwd` matches; replaces matching tool events with `[REDACTED:EXCLUDED_PATH]` and escalates sensitivity to `secret`. |
 | `repo_rules` / `path_rules` | Array of rule tables (`<vault_home>/policy.toml` only) | `[]` | Monotonic overlays matched against normalized git remote IDs or working directories (including worktrees without `.archive-policy.toml`). `path_rules` accepts `/...`, `~/...`, or Windows forward-slash drive roots (`C:/...`); UNC/device paths and NTFS alternate data streams fail closed. Cannot set `allow_export = true`. Rejected inside `.archive-policy.toml`. |
@@ -113,12 +114,23 @@ The [redaction engine](../crates/tv-redact/src/engine.rs) runs before card disti
 | 1. Built-in rules | Patterns cover provider tokens (age secret keys, JWTs, Anthropic, OpenAI, GitHub, AWS access/secret keys, Google API/OAuth, Slack), PEM private keys (`65,536`-byte closed body limit), HTTP secret headers (`Authorization` with `Bearer`/`Basic`/`Token`/`ApiKey`, plus `X-API-Key`, `X-Auth-Token`, `access-token`, `client-secret`), hyphenated CLI flags (`--api-key`, `--token`, `--password`, `--passwd`, `--secret`, `--auth-token`, `--access-token`, `--client-secret`, ignoring `$VAR` references), `curl -u` / `--user` `user:password` values, URL credentials, and JSON / environment secret assignments (including JSON-serialized / escaped tool-call strings). | Masks matched secrets (`[REDACTED:<KIND>]`). An unclosed PEM private-key match outputs `[REDACTED:PRIVATE_KEY_UNCLOSED]` and **escalates sensitivity to `secret`**. |
 | 2. Custom patterns | `redact_extra_patterns` from user and project policies; each Rust regex has a `1 MiB` compiled size limit (invalid patterns fail redactor creation). | Outputs `[REDACTED:CUSTOM_SECRET]`. Does **not** automatically raise sensitivity. |
 | 3. Entropy & 64-hex check ([`entropy.rs`](../crates/tv-redact/src/entropy.rs)) | Evaluates tokens of `>= 32` characters containing uppercase, lowercase, and digits with Shannon entropy `>= 4.4` bits/byte. Also masks **unlabeled 64-character hex secrets** unless preceded by an explicit digest context (`sha256`, `sha-256`, `blake3`, `digest`, `blob_ref`, `commit`, `revision`, `checksum`, `tree`, `parent`, `git rev-parse HEAD`) or inside stored blob/object paths (`blobs/`, `objects/raw/`, `objects/sanitized/`). Exempts `7–40` char git hex SHAs, `[REDACTED:...]` placeholders, and safe Unix paths. | Outputs `[REDACTED:HIGH_ENTROPY]`. |
-| 4. Blob offload ([`blobs.rs`](../crates/tv-adapters/src/blobs.rs)) | Runs on redacted event content exceeding `8,192` UTF-8 bytes. Stores full redacted text separately under `sanitized/blobs/<sha256>.txt`. | Keeps the first `500` and last `500` characters, an offload marker, and a SHA-256 `blob_ref` in the event. |
+| 4. Optional [per-case pseudonyms](#per-case-pseudonyms) | Recognizes email addresses, IP addresses and usernames in home paths after secret masking. | Preserves existing masks and sensitivity. |
+| 5. Blob offload ([`blobs.rs`](../crates/tv-adapters/src/blobs.rs)) | Runs on redacted event content exceeding `8,192` UTF-8 bytes. Stores full redacted text separately under `sanitized/blobs/<sha256>.txt`. | Keeps the first `500` and last `500` characters, an offload marker, and a SHA-256 `blob_ref` in the event. |
 
 The [regression suite](../crates/tv-redact/tests/redaction_suite.rs) exercises adversarial inputs. Test custom expressions on representative logs. [Repeated matches](https://docs.rs/regex/latest/regex/#iterating-over-matches) can be expensive.
 
 > [!NOTE]
 > **Detection can miss secrets.** Always review sanitized output before sharing it outside your trust boundary.
+
+### Per-case pseudonyms
+
+Set `pseudonymize = true` at the top level of `<vault_home>/policy.toml` or a project's `.archive-policy.toml` to follow repeated references without storing the matched text in sanitized messages. A `false` in another applicable file cannot turn it off. This affects new collections only. A skipped sync leaves the existing revision unchanged.
+
+The [pseudonymizer](../crates/tv-redact/src/pseudonym.rs) processes each event's content, reasoning and tool name in chronological order, then the case title, outcome and branch. Blobs and cards use the same replacements. Each category starts at 1 for every case. For example, `Alice@corp.test` and `alice@corp.test` both become `[REDACTED:EMAIL_1]`, `10.0.0.8` becomes `[REDACTED:IP_1]`, and `/home/alice/app` becomes `/home/[REDACTED:USER_1]/app`. Email and username matching ignores ASCII case. Equivalent IP spellings share a number. The same number in another case carries no identity information.
+
+The mapping stays in memory. Exceeding 65,536 distinct entries or 8 MiB of key bytes stops collection before staging or indexing that case. Use `sync --skip-errors` to continue with other sessions.
+
+**Identifying information can remain.** Detection is heuristic and skips ambiguous forms such as short IPv6-like code and common system accounts. Raw artifacts, source paths in the manifest, identifiers, model names, commits and provenance hashes receive no pseudonyms. Review these fields and the remaining text before sharing.
 
 ## Export authorization
 

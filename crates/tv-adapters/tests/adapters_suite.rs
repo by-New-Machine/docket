@@ -131,6 +131,7 @@ fn golden_fixture_parity_matches_manifest_events_card_and_blobs() -> TestResult 
             existing_allow_export: None,
             home_rules_sha: None,
             dotfiles_sha: None,
+            pseudonymize: false,
             refuse_existing_stage_dir: false,
         },
     )?;
@@ -329,6 +330,7 @@ fn claude_opencode_and_plugin_adapters_load_sessions_and_respect_monotonic_class
             existing_allow_export: None,
             home_rules_sha: None,
             dotfiles_sha: None,
+            pseudonymize: false,
             refuse_existing_stage_dir: true,
         },
     )?;
@@ -473,6 +475,7 @@ fn live_wal_large_db_snapshot_is_isolated_and_packager_refuses_existing_stage_di
         existing_allow_export: None,
         home_rules_sha: None,
         dotfiles_sha: None,
+        pseudonymize: false,
         refuse_existing_stage_dir: true,
     };
     let staged = stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts)?;

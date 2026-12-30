@@ -887,3 +887,53 @@ fn default_deny_allowlist_enforces_across_discover_collect_export_improve_and_do
     assert!(!report.contains("SecretClient"), "{report}");
     Ok(())
 }
+
+#[test]
+fn pseudonym_overflow_fails_before_staging_or_index_and_sync_can_skip() -> TestResult {
+    use std::fmt::Write;
+    let cli = CliFixture::new()?;
+    let cwd = cli.path("work");
+    fs::create_dir_all(&cwd)?;
+    fs::write(cwd.join(".archive-policy.toml"), "pseudonymize = true")?;
+    let mut text = String::new();
+    for n in 0..=65_536 {
+        write!(text, "u{n}@pii.test ")?;
+    }
+    let ts = "2026-12-01T10:00:00Z";
+    write_claude_session(&cli, "overflow", &cwd, ts, &text)?;
+    let err = cli.run(
+        &[
+            "collect",
+            "--claude-session",
+            "overflow",
+            "--claude-dir",
+            "claude",
+        ],
+        1,
+    )?;
+    assert!(err.contains("pseudonym"), "{err}");
+    assert!(!err.contains("pii.test"));
+    assert_eq!(cli.json(&["list"])?, serde_json::json!([]));
+    assert_eq!(fs::read_dir(cli.path("home/staging"))?.count(), 0);
+
+    write_claude_session(&cli, "normal", &cwd, ts, "u2@pii.test")?;
+    let summary = cli.json(&[
+        "sync",
+        "--source",
+        "claude",
+        "--claude-dir",
+        "claude",
+        "--skip-errors",
+    ])?;
+    assert_eq!(summary["errored"], 1);
+    assert_eq!(summary["collected"], 1);
+    let list = cli.json(&["list"])?;
+    assert_eq!(list.as_array().ok_or("list")?.len(), 1);
+    assert!(
+        list[0]["title"]
+            .as_str()
+            .ok_or("title")?
+            .contains("[REDACTED:EMAIL_1]")
+    );
+    Ok(())
+}

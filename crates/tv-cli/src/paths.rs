@@ -377,6 +377,7 @@ pub(crate) fn merge_repo_policies(
         "schema_version": tv_spec::POLICY_SCHEMA_VERSION,
         "data_rights": rights,
         "default_sensitivity": sensitivity,
+        "pseudonymize": policies.iter().any(ArchivePolicy::pseudonymize),
         "redact_extra_patterns": extra,
         "exclude_paths": exclude,
     });

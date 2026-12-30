@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod entropy;
 mod prefilter;
+mod pseudonym;
 mod replacement;
 mod values;
 
@@ -10,6 +11,7 @@ use thiserror::Error;
 use tv_spec::{Classification, Sensitivity};
 
 pub use engine::RedactionEngine;
+pub use pseudonym::{CasePseudonymizer, PseudonymError};
 
 #[derive(Debug, Error)]
 pub enum RedactionError {
