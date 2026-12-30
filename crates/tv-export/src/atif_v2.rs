@@ -5,10 +5,13 @@ use std::io::{BufRead, BufWriter, Write};
 use crate::binding::sha256_hex;
 use serde::Serialize;
 use serde_json::Value;
-use tv_spec::{Actor, DataRights, EventSpan, EventType, HexDigest64, RevisionNumber};
+use tv_spec::{
+    Actor, ContentOrigin, DataRights, EventSpan, EventType, HexDigest64, RevisionNumber,
+};
 
 use crate::exporter::Trajectory;
 use crate::tar_writer::ZstdTarWriter;
+use crate::training_review::CaseProvenance;
 use crate::{ATIF_V2_SCHEMA_VERSION, ExportError};
 
 const EXPORTER_NAME: &str = "docket";
@@ -134,6 +137,8 @@ struct DocketStepMeta {
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     blob_ref: Option<HexDigest64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_origin: Option<ContentOrigin>,
 }
 
 #[derive(Serialize)]
@@ -170,6 +175,8 @@ struct DocketTrajectoryMeta {
     canonical_models: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_cost_micros: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<CaseProvenance>,
 }
 
 #[derive(Serialize)]
@@ -228,6 +235,7 @@ fn write_meta_line(output: &mut impl Write) -> Result<(), ExportError> {
 
 fn push_event(
     event: EventSpan,
+    with_provenance: bool,
     steps: &mut Vec<AtifStep>,
     pending_calls: &mut HashMap<String, Option<(usize, usize)>>,
 ) {
@@ -248,6 +256,9 @@ fn push_event(
         }
         action.extensions.dev_docket.result_seq = Some(event.seq.get());
         action.extensions.dev_docket.result_blob_ref = event.blob_ref;
+        if let Some(origin) = step.extensions.dev_docket.content_origin.as_mut() {
+            *origin = origin.combine(ContentOrigin::from_actor(event.actor));
+        }
         pending_calls.insert(parent_id.to_owned(), None);
         return;
     }
@@ -262,6 +273,7 @@ fn push_event(
             event_type: event.event_type,
             exit_code: event.exit_code,
             blob_ref: event.blob_ref.clone(),
+            content_origin: with_provenance.then(|| ContentOrigin::from_actor(event.actor)),
         },
     };
     if event.event_type == EventType::ToolCall {
@@ -323,12 +335,13 @@ fn build_trajectory(
     let mut primary_source: Option<String> = None;
     let mut total_tool_calls = 0;
 
+    let with_provenance = data.provenance.is_some();
     let event_count = data.events(reader, |event| {
         if primary_source.is_none() && !event.source.is_empty() {
             primary_source = Some(event.source.clone());
         }
         total_tool_calls += u64::from(event.is_tool_invocation());
-        push_event(event, &mut steps, &mut pending_calls);
+        push_event(event, with_provenance, &mut steps, &mut pending_calls);
         Ok(())
     })?;
 
@@ -365,6 +378,7 @@ fn build_trajectory(
                     verification_commands: card.verification_commands.clone(),
                     canonical_models: card.metrics.canonical_models.clone(),
                     estimated_cost_micros: card.metrics.estimated_cost_micros,
+                    provenance: data.provenance.clone(),
                 },
             },
         },

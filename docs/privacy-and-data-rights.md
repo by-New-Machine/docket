@@ -10,7 +10,7 @@ Choose what you are allowed to collect **before** selecting a client or a plugin
 | Require a separate export decision later | Omit `allow_export` in an existing home policy. | The export command is blocked while that file omits the grant. Omission alone records no permanent veto. |
 
 > [!WARNING]
-> **Protect the whole workstation archive.** Client databases, raw and derived staging files, `index.sqlite`, SQLite sidecars and migration backups, the read cache, assessment files, proposals and exports can all contain plaintext. An index can contain source paths, repository IDs, outcomes and event excerpts. The vault encrypts the stored payloads. Its [metadata](../SECURITY.md#split-key-custody) is still sensitive. Anyone who can read the key files can use them outside Docket.
+> **Protect the whole workstation archive.** Client databases, raw and derived staging files, `index.sqlite`, SQLite sidecars and migration backups, the read cache, assessment files, training review files, proposals and exports can all contain plaintext. An index can contain source paths, repository IDs, outcomes and event excerpts. The vault encrypts the stored payloads. Its [metadata](../SECURITY.md#split-key-custody) is still sensitive. Anyone who can read the key files can use them outside Docket.
 >
 > Verified staging can be [removed separately](working-with-data.md#manage-disk-space-and-recovery). This leaves native sessions and earlier disclosures intact.
 
@@ -142,11 +142,13 @@ The [export command](../crates/tv-cli/src/commands/export_cmd.rs) and [exporter]
 | **Stored permissions** | Case and revision `allow_export` flags | Explicit `false` from either policy or a prior revision remains a veto. The current home policy's repository rules and unmatched fallback can also block export. |
 | **Rights & verification gate** | `--allow-rights` (required) + `RestoredVerified` (or later) | Accepts `own-open`, `own-private`, or both (`client-nda` and empty lists are rejected). Selects each case's `latest_verified_revision` (requiring `verified_at` and state `RestoredVerified` or beyond). Bulk exports skip unverified, vetoed, or restricted cases (`skipped_cases`); explicit `--case-id` exports fail with `UnverifiedRevision`, `CaseNotFound`, or `RightsViolation`. |
 
-The exporter writes a temporary file in the destination directory. It checks the selected cases' current indexed rights, export permissions and revision digest bindings again before publication. RLVR also rechecks the supplied assessment file and home policy. Keep the destination private, including while export is in progress.
+The exporter writes a temporary file in the destination directory. It checks the selected cases' current indexed rights, export permissions and revision digest bindings again before publication. RLVR and `--training-reviews` exports also verify the encrypted vault manifest and recheck the active private input files and home policy under a publication lock. Keep the destination private, including while export is in progress.
 
 The [available formats](working-with-data.md#choose-an-export-format) use sanitized cards and events. They can still carry conversation text, reasoning, paths, errors and model metadata. Large outputs appear as previews. No format retrieves the raw artifacts or expands offloaded blobs.
 
 **Independent verification for RLVR.** An explicitly selected [assessment](task-evidence.md) must match the case, revision and manifest digest. A missing or unknown independent verdict skips the case. Human approval cannot grant permission or supply a reward. The local encrypted history of checks contains no imported decisions. Only the owner should control the private assessment file.
 
+**Training-rights reviews (`--training-reviews`).** A private single-link `0600` JSONL file matching [`training-review.schema.json`](../spec/schemas/training-review.schema.json) can narrow an export to revisions explicitly marked `training_eligibility = "approved"` with a verified `(case_id, revision, manifest_sha256)` binding and optional `provider` and `terms_reference` metadata. `approved` can only narrow eligible exports: it never overrides `client_nda`, `secret`, `allow_export = false`, repository policy vetoes, `--allow-rights`, or ADR-0001 independent RLVR verification requirements. Docket defaults `content_origin` and `training_eligibility` to `unknown` and never infers `provider` from client or model names.
+
 > [!WARNING]
-> **Exports are plaintext.** RLVR refuses an existing destination. Other formats can overwrite a regular file. Choose a private destination and try the [synthetic example](../README.md) before working with real sessions.
+> **Exports are plaintext.** RLVR and `--training-reviews` exports refuse an existing destination. Other formats can overwrite a regular file. Choose a private destination and try the [synthetic example](../README.md) before working with real sessions.

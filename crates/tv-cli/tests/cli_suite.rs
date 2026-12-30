@@ -5,6 +5,7 @@ mod explorer;
 mod pipeline;
 mod pre_flight;
 mod protection;
+mod provenance;
 mod remote;
 mod replication;
 mod skills;

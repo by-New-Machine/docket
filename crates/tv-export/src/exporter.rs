@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::BufRead;
@@ -11,15 +11,20 @@ use tv_index::directory::{MissingDirectory, checked_directory};
 use tv_index::{
     EvidenceRevision, IndexReader, IndexedCaseSummary, IndexedRevisionRecord, ReadOnlySqliteIndex,
 };
-use tv_spec::{Blake3Digest, CaseCard, CaseId, DataRights, EventSpan, RevisionNumber, SafeRelPath};
+use tv_spec::{
+    Blake3Digest, CaseCard, CaseId, CaseManifest, Classification, ContentOrigin, DataRights,
+    EventSpan, RevisionNumber, RlvrGate, SafeRelPath, Sensitivity, TrainingEligibility,
+    TrainingReviewRecord, can_export_with_training_gate,
+};
 use tv_vault::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedKeyRing, SanitizedVaultReader, open_sanitized_object,
 };
 
 use crate::formats::Writer;
+use crate::training_review::CaseProvenance;
 use crate::{
     AssessmentSet, BoxFuture, ExportError, ExportFilter, ExportFormat, ExportReport, ExportRequest,
-    TrajectoryExporter,
+    TrainingReviewSet, TrajectoryExporter,
 };
 
 type RepoVetoFn = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
@@ -32,6 +37,7 @@ pub struct VaultTrajectoryExporter<I, V, K> {
     filter: ExportFilter,
     repo_veto: Option<RepoVetoFn>,
     assessments: AssessmentSet,
+    training_reviews: Option<TrainingReviewSet>,
     publication_guard: Option<PublicationGuard>,
 }
 
@@ -47,6 +53,7 @@ pub(super) struct Trajectory {
     pub revision: RevisionNumber,
     pub rights: DataRights,
     pub rlvr_reward: Option<f64>,
+    pub provenance: Option<CaseProvenance>,
 }
 
 impl Trajectory {
@@ -105,12 +112,13 @@ struct StagedCases {
     exported_events: usize,
     skipped_cases: usize,
     skipped_unassessed: usize,
+    skipped_unapproved: usize,
 }
 
 #[derive(PartialEq, Eq)]
 struct Selection {
     binding: EvidenceRevision,
-    rights: DataRights,
+    classification: Classification,
 }
 
 impl Selection {
@@ -127,7 +135,7 @@ impl Selection {
                 events: digest(rev, "sanitized/events.jsonl")?,
                 repo_id,
             },
-            rights: rev.classification.data_rights(),
+            classification: rev.classification,
         })
     }
 }
@@ -200,8 +208,59 @@ fn check_staging_identity(
     Ok(())
 }
 
-fn validate(request: &ExportRequest, filter: &ExportFilter) -> Result<(), ExportError> {
+fn compute_provenance(
+    data: &Trajectory,
+    bytes: &[u8],
+    sensitivity: Sensitivity,
+    review: Option<&TrainingReviewRecord>,
+) -> Result<CaseProvenance, ExportError> {
+    let mut content_origin = ContentOrigin::Unknown;
+    let mut sources = BTreeSet::new();
+    data.events(bytes, |event| {
+        content_origin = content_origin.combine(ContentOrigin::from_actor(event.actor));
+        if !event.source.is_empty() {
+            sources.insert(event.source);
+        }
+        Ok(())
+    })?;
+    let models = data
+        .card
+        .metrics
+        .models
+        .iter()
+        .filter(|m| !m.is_empty())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (training_eligibility, provider, terms_reference) = match review {
+        Some(record) => (
+            record.training_eligibility,
+            record.provider.clone(),
+            record.terms_reference.clone(),
+        ),
+        None => (TrainingEligibility::Unknown, None, None),
+    };
+    Ok(CaseProvenance {
+        content_origin,
+        sources: sources.into_iter().collect(),
+        models,
+        sensitivity,
+        training_eligibility,
+        provider,
+        terms_reference,
+    })
+}
+
+fn validate(
+    request: &ExportRequest,
+    filter: &ExportFilter,
+    has_training_reviews: bool,
+) -> Result<(), ExportError> {
     request.validate()?;
+    if has_training_reviews && !request.format.supports_provenance() {
+        return Err(ExportError::UnsupportedProvenanceFormat(request.format));
+    }
     if !filter.policy_allow_export {
         return Err(ExportError::RightsViolation);
     }
@@ -220,6 +279,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             filter: ExportFilter::default(),
             repo_veto: None,
             assessments: AssessmentSet::default(),
+            training_reviews: None,
             publication_guard: None,
         }
     }
@@ -245,6 +305,20 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         self
     }
 
+    #[must_use]
+    pub fn with_training_reviews(mut self, training_reviews: TrainingReviewSet) -> Self {
+        self.training_reviews = Some(training_reviews);
+        self
+    }
+
+    fn strict_binding(&self, request: &ExportRequest) -> bool {
+        request.format == ExportFormat::RlvrJsonl || self.training_reviews.is_some()
+    }
+
+    fn provenance_enabled(&self, request: &ExportRequest) -> bool {
+        request.with_provenance || self.training_reviews.is_some()
+    }
+
     /// Requires the live policy to still permit publication, including empty exports.
     #[must_use]
     pub fn with_publication_guard(
@@ -266,7 +340,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         candidates: &[IndexedCaseSummary],
         filter: &ExportFilter,
     ) -> Result<ExportReport, ExportError> {
-        validate(request, filter)?;
+        validate(request, filter, self.training_reviews.is_some())?;
         let selected =
             self.select_ids(request, filter, candidates.iter().map(|case| &case.case_id))?;
         self.write_cases(request, filter, selected).await
@@ -341,8 +415,8 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         // The summary describes the newest revision, which may still be unverified.
         let matches_summary = case.latest_revision != rev.revision
             || filter.matches(case.repo_id.as_deref(), &case.outcome);
-        // Explicit RLVR selections must also authorize the historical card before any omission.
-        if !(mode == SelectionMode::ExplicitIds && request.format == ExportFormat::RlvrJsonl)
+        // Explicit strict-binding selections must also authorize the historical card before any omission.
+        if !(mode == SelectionMode::ExplicitIds && self.strict_binding(request))
             && (filter.limit == Some(0) || !matches_summary)
         {
             return Ok(());
@@ -404,8 +478,9 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         Ok(Trajectory {
             card,
             revision: selection.binding.revision,
-            rights: selection.rights,
+            rights: selection.classification.data_rights(),
             rlvr_reward: None,
+            provenance: None,
         })
     }
 
@@ -415,17 +490,79 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         filter: &ExportFilter,
         checked: &[(Selection, Option<String>)],
     ) -> Result<(), ExportError> {
+        let strict_binding = self.strict_binding(request);
         for (case, historical_repo) in checked {
             let current = self.current_case(&case.binding.case_id)?;
             let rev = self.verified_revision(request, filter, &current)?;
             if Selection::from_revision(&rev, current.repo_id)? != *case
-                || (request.format == ExportFormat::RlvrJsonl
-                    && self.is_repo_vetoed(historical_repo.as_deref()))
+                || (strict_binding && self.is_repo_vetoed(historical_repo.as_deref()))
             {
                 return Err(ExportError::RightsViolation);
             }
         }
         Ok(())
+    }
+
+    fn check_training_and_rlvr_gates<'a>(
+        &'a self,
+        request: &ExportRequest,
+        policy_allowed: bool,
+        case: &Selection,
+        manifest: Option<&CaseManifest>,
+        data: &mut Trajectory,
+    ) -> (
+        bool,
+        Classification,
+        Option<&'a TrainingReviewRecord>,
+        bool,
+        bool,
+    ) {
+        let rlvr = request.format == ExportFormat::RlvrJsonl;
+        let binding = &case.binding;
+        if rlvr {
+            // ADR-0001: only independent verification of this revision can assign a reward.
+            data.rlvr_reward = self
+                .assessments
+                .get(&binding.case_id, binding.revision, &binding.manifest_sha256)
+                .and_then(|record| record.verification.reward());
+        }
+        let review = self.training_reviews.as_ref().and_then(|reviews| {
+            reviews.get(&binding.case_id, binding.revision, &binding.manifest_sha256)
+        });
+        let training_gate = self.training_reviews.as_ref().map(|_| {
+            review.map_or(TrainingEligibility::Unknown, |record| {
+                record.training_eligibility
+            })
+        });
+        let classification = manifest.map_or(case.classification, |m| {
+            case.classification.ratchet(m.classification())
+        });
+        let allow_export = manifest.is_none_or(CaseManifest::allow_export);
+        let rights_allowed = !request
+            .allowed_rights
+            .iter()
+            .any(|r| matches!(r, DataRights::ClientNda))
+            && request
+                .allowed_rights
+                .contains(&classification.data_rights());
+        let rlvr_gate = if !rlvr {
+            RlvrGate::NotRequired
+        } else if data.rlvr_reward.is_some() {
+            RlvrGate::Verified
+        } else {
+            RlvrGate::Unverified
+        };
+        let permitted = can_export_with_training_gate(
+            classification,
+            allow_export,
+            policy_allowed,
+            rights_allowed,
+            rlvr_gate,
+            training_gate,
+        );
+        let unassessed = rlvr && data.rlvr_reward.is_none();
+        let unapproved = training_gate.is_some_and(|eligibility| !eligibility.is_approved());
+        (permitted, classification, review, unassessed, unapproved)
     }
 
     async fn stage_rows(
@@ -436,39 +573,40 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         file: &mut fs::File,
     ) -> Result<StagedCases, ExportError> {
         let mode = SelectionMode::from_filter(filter);
-        let rlvr = request.format == ExportFormat::RlvrJsonl;
+        let strict_binding = self.strict_binding(request);
+        let with_provenance = self.provenance_enabled(request);
         let mut staged = StagedCases {
             skipped_cases: selected.skipped,
             ..StagedCases::default()
         };
-        let mut writer = Writer::new(request.format, file)?;
+        let mut writer = Writer::new(request.format, with_provenance, file)?;
         for (case, matches_summary) in selected.cases {
             let at_limit = filter
                 .limit
                 .is_some_and(|max| staged.exported_cases >= max as usize);
-            if at_limit && !(rlvr && mode == SelectionMode::ExplicitIds) {
+            if at_limit && !(strict_binding && mode == SelectionMode::ExplicitIds) {
                 break;
             }
-            let binding = &case.binding;
-            let manifest = if rlvr {
+            let manifest = if strict_binding {
                 let manifest =
-                    crate::verified_evidence_manifest(&self.vault, &self.key_ring, binding).await?;
-                let classification =
-                    tv_spec::Classification::new(case.rights, tv_spec::Sensitivity::Normal)
-                        .ratchet(manifest.classification());
+                    crate::verified_evidence_manifest(&self.vault, &self.key_ring, &case.binding)
+                        .await?;
+                let classification = case.classification.ratchet(manifest.classification());
                 request.allows_case(classification, manifest.allow_export())?;
                 Some(manifest)
             } else {
                 None
             };
             let mut data = self.load(&case).await?;
-            if manifest.as_ref().is_some_and(|m| {
+            let manifest_repo_vetoed = manifest.as_ref().is_some_and(|m| {
                 m.project().repo_id != data.card.repo_id
                     && self.is_repo_vetoed(m.project().repo_id.as_deref())
-            }) {
+            });
+            if manifest_repo_vetoed {
                 return Err(ExportError::RightsViolation);
             }
-            if self.is_repo_vetoed(data.card.repo_id.as_deref()) {
+            let card_repo_vetoed = self.is_repo_vetoed(data.card.repo_id.as_deref());
+            if card_repo_vetoed {
                 match mode {
                     SelectionMode::Bulk => {
                         staged.skipped_cases += 1;
@@ -477,37 +615,52 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
                     SelectionMode::ExplicitIds => return Err(ExportError::RightsViolation),
                 }
             }
-            let explicit_rlvr = rlvr && mode == SelectionMode::ExplicitIds;
+            let explicit_strict = strict_binding && mode == SelectionMode::ExplicitIds;
             // Match select(): filter-excluded cases are omitted, not counted as skipped.
             if at_limit
                 || !matches_summary
                 || !filter.matches(data.card.repo_id.as_deref(), &data.card.outcome)
             {
-                if explicit_rlvr {
+                if explicit_strict {
                     staged.checked.push((case, data.card.repo_id));
                 }
                 continue;
             }
-            if rlvr {
-                // ADR-0001: only independent verification of this revision can assign a reward.
-                data.rlvr_reward = self
-                    .assessments
-                    .get(&binding.case_id, binding.revision, &binding.manifest_sha256)
-                    .and_then(|record| record.verification.reward());
-                if data.rlvr_reward.is_none() {
-                    if explicit_rlvr {
-                        staged.checked.push((case, data.card.repo_id));
-                    }
-                    staged.skipped_unassessed += 1;
-                    staged.skipped_cases += 1;
-                    continue;
+            let policy_allowed =
+                filter.policy_allow_export && !card_repo_vetoed && !manifest_repo_vetoed;
+            let (permitted, effective_classification, review, unassessed, unapproved) = self
+                .check_training_and_rlvr_gates(
+                    request,
+                    policy_allowed,
+                    &case,
+                    manifest.as_ref(),
+                    &mut data,
+                );
+            if !permitted {
+                if explicit_strict {
+                    staged.checked.push((case, data.card.repo_id));
                 }
+                staged.skipped_unassessed += usize::from(unassessed);
+                staged.skipped_unapproved += usize::from(unapproved);
+                staged.skipped_cases += 1;
+                continue;
             }
             if !writer.accepts(&data.card) {
+                if explicit_strict {
+                    staged.checked.push((case, data.card.repo_id));
+                }
                 staged.skipped_cases += 1;
                 continue;
             }
             let bytes = self.read(&case.binding.events).await?;
+            if with_provenance {
+                data.provenance = Some(compute_provenance(
+                    &data,
+                    bytes.as_ref(),
+                    effective_classification.sensitivity(),
+                    review,
+                )?);
+            }
             staged.exported_events += writer.write(&data, bytes.as_ref())?;
             staged.exported_cases += 1;
             staged.checked.push((case, data.card.repo_id));
@@ -524,9 +677,12 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         selected: SelectedCases,
     ) -> Result<ExportReport, ExportError> {
         let rlvr = request.format == ExportFormat::RlvrJsonl;
+        let strict_binding = self.strict_binding(request);
         let parent = output_parent(&request.output_path)?;
         #[cfg(unix)]
-        let directory = rlvr.then(|| fs::File::open(&parent)).transpose()?;
+        let directory = strict_binding
+            .then(|| fs::File::open(&parent))
+            .transpose()?;
         let mut temp = NamedTempFile::new_in(&parent)?;
         let staged = self
             .stage_rows(request, filter, selected, temp.as_file_mut())
@@ -535,7 +691,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
                 if output_parent(&request.output_path)? != parent {
                     return Err(ExportError::Io("output directory changed".into()));
                 }
-                let publication = if rlvr {
+                let publication = if strict_binding {
                     self.index.lock_publication()?
                 } else {
                     None
@@ -557,7 +713,7 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             check_staging_identity(dir, &parent, &mut temp)?;
         }
         let (staged, _publication) = staged?;
-        if rlvr {
+        if strict_binding {
             temp.persist_noclobber(&request.output_path)
                 .map_err(|e| e.error)?;
         } else {
@@ -575,6 +731,10 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             exported_events: staged.exported_events,
             skipped_cases: staged.skipped_cases,
             skipped_unassessed: rlvr.then_some(staged.skipped_unassessed),
+            skipped_unapproved: self
+                .training_reviews
+                .is_some()
+                .then_some(staged.skipped_unapproved),
         })
     }
 }
@@ -591,7 +751,7 @@ where
         &self,
         request: &ExportRequest,
     ) -> Result<ExportReport, ExportError> {
-        validate(request, &self.filter)?;
+        validate(request, &self.filter, self.training_reviews.is_some())?;
         let selected = match SelectionMode::from_filter(&self.filter) {
             SelectionMode::Bulk => self.select_all(request)?,
             SelectionMode::ExplicitIds => {

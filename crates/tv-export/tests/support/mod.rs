@@ -59,6 +59,7 @@ pub struct Seed<'a> {
     pub what_worked: Vec<String>,
     pub dead_ends: Vec<String>,
     pub outcome: &'a str,
+    pub models: Vec<String>,
 }
 
 impl<'a> Seed<'a> {
@@ -75,6 +76,7 @@ impl<'a> Seed<'a> {
             what_worked: vec![format!("use {id}")],
             dead_ends: vec!["retry".into()],
             outcome: "success",
+            models: Vec::new(),
         }
     }
 }
@@ -131,13 +133,14 @@ impl Fixture {
             what_worked,
             dead_ends,
             outcome,
+            models,
         } = seed;
         let repo = repo.unwrap_or(id);
         let card: CaseCard = serde_json::from_value(json!({
             "case_id":id, "title":format!("Fix {id}"), "repo_id":repo, "stack":[],
             "goal":id, "outcome":outcome,"what_worked":what_worked,
             "dead_ends":dead_ends, "error_tags":["timeout"], "verification_commands":["cargo test"],
-            "metrics":{"event_count":events.lines().count(),"tool_calls":0,"duration_sec":1,"models":[]}
+            "metrics":{"event_count":events.lines().count(),"tool_calls":0,"duration_sec":1,"models":models}
         }))?;
         let mut objects = BTreeMap::new();
         let sha = |bytes: &[u8]| HexDigest64::parse("sha256", sha256_hex(bytes));

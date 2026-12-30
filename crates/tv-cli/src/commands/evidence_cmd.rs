@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::json;
-use tv_export::{Acceptance, Assessment, AssessmentSet, Verification};
+use tv_export::{
+    Acceptance, Assessment, AssessmentSet, ExportError, TrainingReviewSet, Verification,
+};
 use tv_index::EvidenceRevision;
 use tv_spec::{CaseId, OutcomeOrigin, RevisionNumber};
 
@@ -51,18 +53,47 @@ pub enum EvidenceCommand {
     },
 }
 
-pub(super) struct AssessmentSource(Option<(PathBuf, blake3::Hash)>);
-
-fn read_assertions(path: &Path) -> CommandResult<Vec<u8>> {
-    read_regular_bytes(path, "assessments", true, 4 * 1024 * 1024)
-        .map_err(invalid_argument)?
-        .ok_or_else(|| invalid_argument("assessments file is missing"))
+pub(super) struct PrivateJsonlSource {
+    label: &'static str,
+    file: Option<(PathBuf, blake3::Hash)>,
 }
 
-impl AssessmentSource {
+fn read_private_jsonl(path: &Path, label: &'static str) -> CommandResult<Vec<u8>> {
+    read_regular_bytes(path, label, true, 4 * 1024 * 1024)
+        .map_err(invalid_argument)?
+        .ok_or_else(|| invalid_argument(format!("{label} file is missing")))
+}
+
+impl PrivateJsonlSource {
+    pub fn none(label: &'static str) -> Self {
+        Self { label, file: None }
+    }
+
+    pub fn load<T>(
+        path: Option<PathBuf>,
+        label: &'static str,
+        parse: impl FnOnce(&str) -> Result<T, ExportError>,
+    ) -> CommandResult<(Option<T>, Self)> {
+        let Some(path) = path else {
+            return Ok((None, Self::none(label)));
+        };
+        let bytes = read_private_jsonl(&path, label)?;
+        let input = std::str::from_utf8(&bytes)
+            .map_err(|_| invalid_argument(format!("{label} must be UTF-8")))?;
+        let records = parse(input).map_err(invalid_argument)?;
+        Ok((
+            Some(records),
+            Self {
+                label,
+                file: Some((path, blake3::hash(&bytes))),
+            },
+        ))
+    }
+
     pub fn unchanged(&self) -> bool {
-        self.0.as_ref().is_none_or(|(path, hash)| {
-            read_assertions(path).is_ok_and(|contents| blake3::hash(&contents) == *hash)
+        self.file.as_ref().is_none_or(|(path, hash)| {
+            read_private_jsonl(path, self.label)
+                .is_ok_and(|contents| blake3::hash(&contents) == *hash)
         })
     }
 
@@ -70,25 +101,23 @@ impl AssessmentSource {
         if self.unchanged() {
             Ok(())
         } else {
-            Err(failure("assessment file changed, retry"))
+            Err(failure(format!("{} file changed, retry", self.label)))
         }
     }
 }
 
 pub(super) fn assessments(
     path: Option<PathBuf>,
-) -> CommandResult<(AssessmentSet, AssessmentSource)> {
-    let Some(path) = path else {
-        return Ok((AssessmentSet::default(), AssessmentSource(None)));
-    };
-    let bytes = read_assertions(&path)?;
-    let input =
-        std::str::from_utf8(&bytes).map_err(|_| invalid_argument("assessments must be UTF-8"))?;
-    let records = AssessmentSet::parse_jsonl(input).map_err(invalid_argument)?;
-    Ok((
-        records,
-        AssessmentSource(Some((path, blake3::hash(&bytes)))),
-    ))
+) -> CommandResult<(AssessmentSet, PrivateJsonlSource)> {
+    let (records, source) =
+        PrivateJsonlSource::load(path, "assessments", AssessmentSet::parse_jsonl)?;
+    Ok((records.unwrap_or_default(), source))
+}
+
+pub(super) fn training_reviews(
+    path: Option<PathBuf>,
+) -> CommandResult<(Option<TrainingReviewSet>, PrivateJsonlSource)> {
+    PrivateJsonlSource::load(path, "training reviews", TrainingReviewSet::parse_jsonl)
 }
 
 fn decision(set: &AssessmentSet, row: &EvidenceRevision) -> Assessment {

@@ -8,6 +8,7 @@ pub mod local_path;
 pub mod policy;
 pub mod schema;
 pub mod state;
+pub mod training;
 pub mod trajectory;
 
 pub use classification::{Classification, DataRights, LinkConfidence, Sensitivity};
@@ -31,6 +32,11 @@ pub use state::{
     ExactLinkProof, NativeDeleteProof, Quarantined, ReplicatedSecondary, RestoreProof,
     RestoredVerified, Sanitized, SecondaryReplicationProof, TransitionGuards, UploadedPrimary,
     check_state_transition,
+};
+pub use training::{
+    ContentOrigin, PROVIDER_PATTERN, RlvrGate, TERMS_REFERENCE_PATTERN, TrainingEligibility,
+    TrainingReviewRecord, can_export_with_training_gate, is_valid_provider,
+    is_valid_terms_reference, validate_provider, validate_terms_reference,
 };
 pub use trajectory::{
     Actor, BLOB_THRESHOLD_BYTES, CaseCard, CaseManifest, CaseManifestInit, CaseMetrics,

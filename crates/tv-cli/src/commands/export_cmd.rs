@@ -66,11 +66,21 @@ pub struct ExportArgs {
     /// Private JSONL of independent verdicts for exact revisions (RLVR only).
     #[arg(long, value_name = "FILE")]
     pub assessments: Option<PathBuf>,
+    /// Attach content provenance and training-eligibility metadata to supported exports.
+    #[arg(long)]
+    pub with_provenance: bool,
+    /// Private JSONL of training-rights approvals for exact revisions (implies --with-provenance).
+    #[arg(long, value_name = "FILE")]
+    pub training_reviews: Option<PathBuf>,
 }
 
 fn export_error(error: ExportError) -> (u8, String) {
     match error {
-        ExportError::RightsViolation | ExportError::EmptyRightsFilter => invalid_argument(error),
+        ExportError::RightsViolation
+        | ExportError::EmptyRightsFilter
+        | ExportError::UnsupportedProvenanceFormat(_)
+        | ExportError::InvalidAssessments(_)
+        | ExportError::InvalidTrainingReviews(_) => invalid_argument(error),
         ExportError::UnverifiedRevision(id) => failure(format!(
             "case {id} has no verified revision. Run docket upload-and-verify {id} first."
         )),
@@ -84,6 +94,7 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
         format: args.format.into(),
         output_path: args.output,
         allowed_rights: args.allow_rights.into_iter().map(Into::into).collect(),
+        with_provenance: args.with_provenance || args.training_reviews.is_some(),
     };
     request.validate().map_err(export_error)?;
     let rlvr = matches!(request.format, ExportFormat::RlvrJsonl);
@@ -112,15 +123,31 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
     let (vault, keys) = open_primary(paths)?;
     let mut exporter = VaultTrajectoryExporter::new(index, vault, keys).with_filter(filter);
-    if rlvr {
+    let assessment_source = if rlvr {
         let (records, source) = super::evidence_cmd::assessments(args.assessments)?;
+        exporter = exporter.with_assessments(records);
+        source
+    } else {
+        super::evidence_cmd::PrivateJsonlSource::none("assessments")
+    };
+    let has_training_reviews = args.training_reviews.is_some();
+    let training_source = if has_training_reviews {
+        let (reviews, source) = super::evidence_cmd::training_reviews(args.training_reviews)?;
+        if let Some(reviews) = reviews {
+            exporter = exporter.with_training_reviews(reviews);
+        }
+        source
+    } else {
+        super::evidence_cmd::PrivateJsonlSource::none("training reviews")
+    };
+    if rlvr || has_training_reviews {
         let paths = paths.clone();
         let original = validated_policy.as_ref().map(|(policy, _)| policy.clone());
-        exporter = exporter
-            .with_assessments(records)
-            .with_publication_guard(move || {
-                source.unchanged() && paths.load_policy().is_ok_and(|current| current == original)
-            });
+        exporter = exporter.with_publication_guard(move || {
+            assessment_source.unchanged()
+                && training_source.unchanged()
+                && paths.load_policy().is_ok_and(|current| current == original)
+        });
     }
     if let Some((policy, rules)) = validated_policy
         && (!policy.repo_rules().is_empty() || policy.explicit_unmatched_data_rights().is_some())
@@ -140,8 +167,11 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     let unassessed = report
         .skipped_unassessed
         .map_or_else(String::new, |n| format!(", {n} unassessed"));
+    let unapproved = report
+        .skipped_unapproved
+        .map_or_else(String::new, |n| format!(", {n} unapproved"));
     Ok(format!(
-        "Exported {} cases ({} events, {} skipped{unassessed}) to {}",
+        "Exported {} cases ({} events, {} skipped{unassessed}{unapproved}) to {}",
         report.exported_cases,
         report.exported_events,
         report.skipped_cases,
