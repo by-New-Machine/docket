@@ -167,7 +167,7 @@ fn mock_web_request(
              $targetLoc = '{}'\n\
              {redirect_block}\
            }}\n\
-           if ($Uri.StartsWith('https://github.com/loutab4k/tracevault/releases/download/') -and $Uri.EndsWith('.zip')) {{\n\
+           if ($Uri.StartsWith('https://github.com/by-New-Machine/tracevault/releases/download/') -and $Uri.EndsWith('.zip')) {{\n\
              $targetLoc = 'https://release-assets.githubusercontent.com/dl/archive.zip'\n\
              {redirect_block}\
            }}\n\
@@ -234,7 +234,7 @@ impl InstallFixture {
     fn mock_ok(&self) -> String {
         mock_web_request(
             &format!(
-                "https://github.com/loutab4k/tracevault/releases/tag/{}",
+                "https://github.com/by-New-Machine/tracevault/releases/tag/{}",
                 self.tag
             ),
             &self.zip_path,
@@ -246,7 +246,7 @@ impl InstallFixture {
     fn mock_ps51_err(&self) -> String {
         mock_web_request(
             &format!(
-                "https://github.com/loutab4k/tracevault/releases/tag/{}",
+                "https://github.com/by-New-Machine/tracevault/releases/tag/{}",
                 self.tag
             ),
             &self.zip_path,
@@ -377,14 +377,14 @@ fn install_ps1_enforces_redirect_and_http_error_guards() -> TestResult {
         (
             "http-bin",
             format!(
-                "http://github.com/loutab4k/tracevault/releases/tag/{}",
+                "http://github.com/by-New-Machine/tracevault/releases/tag/{}",
                 fx.tag
             ),
         ),
         (
             "evil-host-bin",
             format!(
-                "https://evil.example/loutab4k/tracevault/releases/tag/{}",
+                "https://evil.example/by-New-Machine/tracevault/releases/tag/{}",
                 fx.tag
             ),
         ),
@@ -426,7 +426,7 @@ fn install_ps1_enforces_redirect_and_http_error_guards() -> TestResult {
 fn install_ps1_rejects_bad_checksums_archives_and_version_mismatch() -> TestResult {
     let fx = InstallFixture::new()?;
     let redirect = format!(
-        "https://github.com/loutab4k/tracevault/releases/tag/{}",
+        "https://github.com/by-New-Machine/tracevault/releases/tag/{}",
         fx.tag
     );
 
@@ -499,7 +499,7 @@ fn install_ps1_rejects_bad_checksums_archives_and_version_mismatch() -> TestResu
     let wrong_sums = fx.tmp.path().join("WRONGSUMS.txt");
     fs::write(&wrong_sums, format!("{}  {wrong_name}\n", fx.sha))?;
     let mock_wrong_ver = mock_web_request(
-        &format!("https://github.com/loutab4k/tracevault/releases/tag/{wrong_tag}"),
+        &format!("https://github.com/by-New-Machine/tracevault/releases/tag/{wrong_tag}"),
         &fx.zip_path,
         &wrong_sums,
         false,

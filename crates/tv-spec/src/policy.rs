@@ -378,7 +378,7 @@ pub const fn resolve_allowlist_axes(
 }
 
 impl ArchivePolicy {
-    #[cfg(kani)]
+    #[cfg(any(kani, test))]
     pub(crate) fn from_axes(
         data_rights: Option<DataRights>,
         default_sensitivity: Option<Sensitivity>,
@@ -626,5 +626,16 @@ impl ArchivePolicy {
             user_policy,
             existing,
         )
+    }
+}
+
+#[test]
+fn kani_inputs_preserve_each_explicit_axis_before_resolution() {
+    for rights in [None, Some(DataRights::ClientNda)] {
+        for sensitivity in [None, Some(Sensitivity::Normal)] {
+            let policy = ArchivePolicy::from_axes(rights, sensitivity);
+            assert_eq!(policy.explicit_data_rights(), rights);
+            assert_eq!(policy.explicit_sensitivity(), sensitivity);
+        }
     }
 }
