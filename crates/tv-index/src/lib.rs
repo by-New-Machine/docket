@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod directory;
+mod publication;
 pub mod schema;
 pub mod sqlite;
 
@@ -15,9 +16,10 @@ use tv_spec::{
 };
 
 pub use cache::{DEFAULT_CACHE_MAX_BYTES, SecureCache};
+pub use publication::PublicationLock;
 pub use sqlite::{
-    IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, LatestArtifactWatermark,
-    MigrationState, ReadOnlySqliteIndex, SqliteIndex,
+    EvidenceRevision, IndexStats, IndexedArtifactRecord, IndexedRevisionSummary,
+    LatestArtifactWatermark, MigrationState, ReadOnlySqliteIndex, SqliteIndex,
 };
 
 /// Maximum number of sanitized events indexed per case in `events_fts`.
@@ -231,6 +233,11 @@ pub trait SearchableCardSource {
 }
 
 pub trait IndexReader: Send + Sync {
+    /// Mutable backends can keep writers out between final authorization and publication.
+    fn lock_publication(&self) -> Result<Option<PublicationLock>, IndexError> {
+        Ok(None)
+    }
+
     fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError>;
 
     fn search_events(&self, query: &EventSearchQuery) -> Result<Vec<EventSearchHit>, IndexError>;

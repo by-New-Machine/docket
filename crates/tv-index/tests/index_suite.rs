@@ -84,6 +84,7 @@ fn sample_write(
         dead_ends: Vec::new(),
         error_tags: tags.iter().map(|s| (*s).to_owned()).collect(),
         verification_commands: vec!["cargo test".to_owned()],
+        evidence: None,
         metrics: CaseMetrics {
             event_count: 5,
             tool_calls: 2,

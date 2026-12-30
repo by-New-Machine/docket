@@ -59,6 +59,16 @@
     },
     "metrics": {
       "$ref": "#/$defs/CaseMetrics"
+    },
+    "evidence": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CaseEvidence"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -132,6 +142,166 @@
         "tool_calls",
         "duration_sec",
         "models"
+      ]
+    },
+    "CaseEvidence": {
+      "type": "object",
+      "properties": {
+        "outcome_origin": {
+          "$ref": "#/$defs/OutcomeOrigin"
+        },
+        "checks": {
+          "$ref": "#/$defs/CheckSummary"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome_origin",
+        "checks"
+      ]
+    },
+    "OutcomeOrigin": {
+      "description": "How the primary session's original outcome was obtained.",
+      "type": "string",
+      "enum": [
+        "unknown",
+        "adapter_inferred",
+        "session_status",
+        "plugin_reported",
+        "plugin_default"
+      ]
+    },
+    "CheckSummary": {
+      "type": "object",
+      "properties": {
+        "attempts": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "unknown": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "recoveries": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "last_result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tests_passed": {
+          "type": "boolean"
+        },
+        "recent": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CheckAttempt"
+          },
+          "maxItems": 16
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "attempts",
+        "passed",
+        "failed",
+        "unknown",
+        "retries",
+        "recoveries",
+        "tests_passed",
+        "recent"
+      ]
+    },
+    "CheckResult": {
+      "type": "string",
+      "enum": [
+        "unknown",
+        "passed",
+        "failed"
+      ]
+    },
+    "CheckAttempt": {
+      "description": "References are sequence numbers within one immutable sanitized events file.\nA combined command and result can share a sequence number.",
+      "type": "object",
+      "properties": {
+        "call_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "result_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
+        "basis": {
+          "$ref": "#/$defs/CheckBasis"
+        },
+        "result": {
+          "$ref": "#/$defs/CheckResult"
+        },
+        "retry_of": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_seq",
+        "basis",
+        "result"
+      ]
+    },
+    "CheckBasis": {
+      "description": "The source of a tool result. A tool status or a line printed by a command\ncannot establish a process exit code.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "unknown",
+            "exit_code",
+            "plugin_exit_code",
+            "tool_status",
+            "output_text"
+          ]
+        },
+        {
+          "description": "Duplicate keys make the source command, status or result identity ambiguous.",
+          "type": "string",
+          "const": "ambiguous"
+        }
       ]
     }
   }

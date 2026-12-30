@@ -6,6 +6,8 @@ use std::fs;
 fn export_cli_writes_all_formats_with_explicit_rights_and_filters() -> TestResult {
     let cli = CliFixture::uploaded()?;
     fs::rename(cli.path("home/keys/raw.agekey"), cli.path("offline-key"))?;
+    let assertion = super::evidence::assessment(&cli)?;
+    super::evidence::write_private(&cli, "decisions.jsonl", &serde_json::to_vec(&assertion)?)?;
     for (format, reported, field) in [
         ("parquet", "parquet", ""),
         ("atif", "atif_json", "steps"),
@@ -16,7 +18,7 @@ fn export_cli_writes_all_formats_with_explicit_rights_and_filters() -> TestResul
         ("rlvr", "rlvr_jsonl", "reward"),
         ("swe-bench", "swe_bench", "problem_statement"),
     ] {
-        let report = cli.json(&[
+        let mut args = vec![
             "export",
             "--format",
             format,
@@ -35,14 +37,16 @@ fn export_cli_writes_all_formats_with_explicit_rights_and_filters() -> TestResul
             "success",
             "--limit",
             "1",
-        ])?;
-        assert_eq!(
-            report,
-            serde_json::json!({
-                "format": reported, "output_path": format, "exported_cases": 1,
-                "exported_events": 7, "skipped_cases": 0
-            })
-        );
+        ];
+        let mut expected = serde_json::json!({
+            "format": reported, "output_path": format, "exported_cases": 1,
+            "exported_events": 7, "skipped_cases": 0
+        });
+        if format == "rlvr" {
+            args.extend(["--assessments", "decisions.jsonl"]);
+            expected["skipped_unassessed"] = Value::from(0);
+        }
+        assert_eq!(cli.json(&args)?, expected);
         let bytes = fs::read(cli.path(format))?;
         if format == "parquet" {
             assert!(bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"));

@@ -15,6 +15,7 @@ use tv_spec::{CaseId, DataRights, KeyDomain, SafeRelPath};
 use tv_vault::{OpenDalVault, VaultBackend, seal_sanitized_object};
 
 mod atif_v2;
+mod rlvr;
 mod support;
 use support::{
     EscalatingKeys, Fixture, NDA, OPEN, PRIVATE, Result, SECRET, Seed, SplitIndex, Veto,
@@ -731,8 +732,10 @@ fn check_json(path: &Path, format: ExportFormat) -> Result {
 #[tokio::test]
 async fn json_exports_match_snapshots() -> Result {
     let dir = TempDir::new()?;
-    let (exporter, _) = Fixture::new(&dir).await?.exporter()?;
-    let exporter = exporter.with_filter(enabled());
+    let fixture = Fixture::new(&dir).await?;
+    let decisions = rlvr::fixture_assessments(&fixture)?;
+    let (exporter, _) = fixture.exporter()?;
+    let exporter = exporter.with_filter(enabled()).with_assessments(decisions);
     for (name, format) in [
         ("atif_v1_6", ExportFormat::AtifJson),
         ("sft", ExportFormat::SftJsonl),
@@ -740,7 +743,10 @@ async fn json_exports_match_snapshots() -> Result {
         ("rlvr", ExportFormat::RlvrJsonl),
         ("swe_bench", ExportFormat::SweBench),
     ] {
-        let req = request(&dir, format);
+        let req = ExportRequest {
+            output_path: dir.path().join(name),
+            ..request(&dir, format)
+        };
         assert_eq!(exporter.export(&req).await?, 2);
         let text = fs::read_to_string(req.output_path)?;
         let snapshot = if format == ExportFormat::AtifJson {
@@ -765,7 +771,10 @@ async fn json_exports_match_snapshots() -> Result {
 #[tokio::test]
 async fn all_formats_only_include_eligible_cases() -> Result {
     let dir = TempDir::new()?;
-    let (exporter, mut cases) = Fixture::new(&dir).await?.exporter()?;
+    let fixture = Fixture::new(&dir).await?;
+    let decisions = rlvr::fixture_assessments(&fixture)?;
+    let (exporter, mut cases) = fixture.exporter()?;
+    let exporter = exporter.with_assessments(decisions);
     for case in &mut cases {
         case.classification = tv_spec::Classification::default();
     }
@@ -777,13 +786,24 @@ async fn all_formats_only_include_eligible_cases() -> Result {
         ExportFormat::RlvrJsonl,
         ExportFormat::SweBench,
     ] {
-        let req = request(&dir, format);
+        let req = ExportRequest {
+            output_path: dir.path().join(format!("{format:?}")),
+            ..request(&dir, format)
+        };
         let report = exporter.export_filtered(&req, &cases, &enabled()).await?;
         assert_eq!(report.format, format);
         assert_eq!(report.output_path, req.output_path);
         assert_eq!(report.exported_cases, 2);
         assert_eq!(report.exported_events, 4);
         assert_eq!(report.skipped_cases, 2);
+        assert_eq!(
+            report.skipped_unassessed,
+            (format == ExportFormat::RlvrJsonl).then_some(0)
+        );
+        assert_eq!(
+            serde_json::to_value(&report)?.get("skipped_unassessed"),
+            (format == ExportFormat::RlvrJsonl).then_some(&json!(0))
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -897,7 +917,7 @@ async fn either_case_or_revision_can_veto_explicit_export() -> Result {
 
 #[tokio::test]
 async fn verification_pointer_requires_both_restored_state_and_timestamp() -> Result {
-    for veto in [Veto::MissingProof, Veto::NotRestored] {
+    for veto in [Veto::MissingProof, Veto::BlankProof, Veto::NotRestored] {
         let dir = TempDir::new()?;
         let fixture = Fixture::empty(&dir)?;
         fixture.seed(Seed::open(OPEN)).await?;

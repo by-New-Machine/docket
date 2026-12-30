@@ -1,11 +1,10 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufWriter, Write};
 
+use crate::binding::sha256_hex;
 use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tv_spec::{Actor, DataRights, EventSpan, EventType, HexDigest64, RevisionNumber};
 
 use crate::exporter::Trajectory;
@@ -369,15 +368,6 @@ fn build_trajectory(
         },
     };
     Ok((envelope, event_count))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 pub(super) struct AtifV2JsonlWriter<'a> {

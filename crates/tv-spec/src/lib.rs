@@ -1,5 +1,6 @@
 pub mod classification;
 pub mod error;
+pub mod evidence;
 pub mod ids;
 #[cfg(kani)]
 mod kani_proofs;
@@ -11,6 +12,10 @@ pub mod trajectory;
 
 pub use classification::{Classification, DataRights, LinkConfidence, Sensitivity};
 pub use error::SpecError;
+pub use evidence::{
+    CaseEvidence, CheckAttempt, CheckBasis, CheckResult, CheckSummary, OutcomeOrigin,
+    RECENT_CHECK_LIMIT,
+};
 pub use ids::{
     Blake3Digest, CaseId, ContentDigest, HexDigest64, RevisionNumber, SafeFilename, SafeRelPath,
     SnapshotId,

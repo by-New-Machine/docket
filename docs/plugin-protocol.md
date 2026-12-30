@@ -123,7 +123,7 @@ Return one UTF-8 JSON object (compact or pretty-printed) whose `native_id` exact
 | `branch` | `string \| null` | Optional, nullable | Git branch name. |
 | `base_commit` | `string \| null` | Optional, nullable | Starting commit hash. |
 | `final_commit` | `string \| null` | Optional, nullable | Ending commit hash. |
-| `outcome` | `string \| null` | Optional, nullable | Missing or `null` becomes `"success"`. |
+| `outcome` | `string \| null` | Optional, nullable | Missing or `null` becomes `"success"`. New cards distinguish the default from an explicit report. Neither grants an [RLVR reward](task-evidence.md). |
 | `source_path` | `string \| null` | Optional, nullable | Missing or `null` becomes the executable path supplied to the adapter. |
 
 > [!NOTE]

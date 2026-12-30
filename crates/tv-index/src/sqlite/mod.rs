@@ -1,3 +1,4 @@
+mod evidence;
 mod fts;
 mod reader;
 mod writer;
@@ -16,6 +17,7 @@ use crate::schema;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use tv_spec::{ArtifactState, Classification, DataRights, LinkConfidence, Sensitivity};
 
+pub use evidence::EvidenceRevision;
 pub use reader::{
     IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, LatestArtifactWatermark,
 };
@@ -84,6 +86,7 @@ impl MigrationState {
 
 /// Read-only handle to the SQLite index. Cannot mutate the database at compile time.
 pub struct ReadOnlySqliteIndex {
+    path: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -621,7 +624,7 @@ fn prepare_legacy_reader(conn: &Connection) -> Result<(), IndexError> {
     Ok(())
 }
 
-fn open_connection(path: &Path, read_only: bool) -> Result<(PathBuf, Connection), IndexError> {
+fn checked_index_path(path: &Path, read_only: bool) -> Result<PathBuf, IndexError> {
     let missing = if read_only {
         MissingDirectory::Reject
     } else {
@@ -651,6 +654,11 @@ fn open_connection(path: &Path, read_only: bool) -> Result<(PathBuf, Connection)
         Err(e) if !read_only && e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(IndexError::Storage(format!("stat index: {e}"))),
     }
+    Ok(path)
+}
+
+fn open_connection(path: &Path, read_only: bool) -> Result<(PathBuf, Connection), IndexError> {
+    let path = checked_index_path(path, read_only)?;
     let access = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     } else {
@@ -672,8 +680,13 @@ fn open_connection(path: &Path, read_only: bool) -> Result<(PathBuf, Connection)
 }
 
 impl ReadOnlySqliteIndex {
+    /// Validate a local index before handing it to a read-only SQLite snapshot reader.
+    pub fn checked_path(path: &Path) -> Result<PathBuf, IndexError> {
+        checked_index_path(path, true)
+    }
+
     pub fn open(db_path: &Path) -> Result<Self, IndexError> {
-        let (_path, conn) = open_connection(db_path, true)?;
+        let (path, conn) = open_connection(db_path, true)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if MigrationState::detect(&conn)? == MigrationState::InterruptedMigration && version > 0 {
             return Err(IndexError::Storage(
@@ -683,6 +696,7 @@ impl ReadOnlySqliteIndex {
         prepare_legacy_reader(&conn)?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
         Ok(Self {
+            path,
             conn: Mutex::new(conn),
         })
     }
@@ -690,7 +704,9 @@ impl ReadOnlySqliteIndex {
 
 impl SqliteIndex {
     pub fn open(db_path: &Path) -> Result<Self, IndexError> {
-        let (path, conn) = open_connection(db_path, false)?;
+        let path = checked_index_path(db_path, false)?;
+        let _publication = crate::PublicationLock::for_writer(&path)?;
+        let (path, conn) = open_connection(&path, false)?;
         match MigrationState::detect(&conn)? {
             MigrationState::LegacyV1 => backup_before_migration(&conn, &path, 1)?,
             MigrationState::LegacyV2 => backup_before_migration(&conn, &path, 2)?,
@@ -699,6 +715,7 @@ impl SqliteIndex {
         init_schema(&conn)?;
         Ok(Self {
             inner: ReadOnlySqliteIndex {
+                path,
                 conn: Mutex::new(conn),
             },
         })
@@ -717,6 +734,7 @@ impl SqliteIndex {
         &self,
         operation: impl FnOnce(&Transaction<'_>) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
+        let _publication = crate::PublicationLock::for_writer(&self.inner.path)?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = operation(&tx)?;

@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use tv_redact::Redactor;
 use tv_spec::{
     ArchivePolicy, CaseCard, CaseManifest, CaseManifestInit, CaseSignals, Classification,
-    DataRights, EventSpan, EventType, HexDigest64, ManifestArtifactEntry, OTF_SCHEMA_VERSION,
-    ProjectMetadata, ProvenanceMetadata, RevisionNumber, SafeRelPath, Sensitivity,
+    DataRights, EventSpan, HexDigest64, ManifestArtifactEntry, OTF_SCHEMA_VERSION, ProjectMetadata,
+    ProvenanceMetadata, RevisionNumber, SafeRelPath, Sensitivity,
 };
 
 mod encode;
@@ -128,6 +128,7 @@ impl Redactions<'_> {
 
 struct OrderedEvent<'a> {
     raw: &'a RawAdapterEvent,
+    session: usize,
     nanos: Option<i64>,
     excluded: bool,
 }
@@ -137,7 +138,7 @@ fn collect_ordered_events<'a>(
     exclusions: &ExcludedPaths,
 ) -> Vec<OrderedEvent<'a>> {
     let mut flat = Vec::new();
-    for session in sessions {
+    for (ordinal, session) in sessions.iter().enumerate() {
         let excluded = exclusions.event_ids(session);
         let start = flat.len();
         let mut last_seen = None;
@@ -149,6 +150,7 @@ fn collect_ordered_events<'a>(
             last_seen = at.or(last_seen);
             flat.push(OrderedEvent {
                 raw,
+                session: ordinal,
                 nanos: last_seen,
                 excluded: !excluded.is_empty()
                     && is_tool_event(raw)
@@ -175,6 +177,7 @@ struct RedactedEvents {
     jsonl: Bytes,
     events: Vec<EventSpan>,
     blobs: BTreeMap<HexDigest64, Bytes>,
+    checks: crate::CheckObserver,
 }
 
 fn redact_and_offload_events(
@@ -186,6 +189,7 @@ fn redact_and_offload_events(
     let mut events = Vec::with_capacity(ordered.len());
     let mut jsonl = FileBuffer::new();
     let mut blobs = BTreeMap::new();
+    let mut checks = crate::CheckObserver::default();
 
     for (idx, event) in ordered.into_iter().enumerate() {
         let raw = event.raw;
@@ -218,6 +222,7 @@ fn redact_and_offload_events(
             reasoning,
         };
 
+        checks.observe(&span, event.session, raw.check_basis);
         if let OffloadOutcome::Offloaded { sha256, bytes } =
             offload_event_content(&mut span, BLOB_THRESHOLD_BYTES, PREVIEW_EDGE_CHARS)?
         {
@@ -230,6 +235,7 @@ fn redact_and_offload_events(
     Ok(RedactedEvents {
         events,
         blobs,
+        checks,
         jsonl: jsonl.finish(),
     })
 }
@@ -385,6 +391,7 @@ pub fn stage_case(
         events,
         blobs,
         jsonl,
+        checks,
     } = redact_and_offload_events(linked, &mut redactions, &exclusions)?;
     let (project, provenance) =
         build_project_and_provenance(&linked.sessions, &mut redactions, opts);
@@ -394,7 +401,7 @@ pub fn stage_case(
     let default_distiller = DeterministicCardDistiller;
     let card_distiller = distiller.unwrap_or(&default_distiller);
     let models_slice = provenance.models.as_deref().unwrap_or(&[]);
-    let card = card_distiller.distill(&DistillInput {
+    let mut card = card_distiller.distill(&DistillInput {
         case_id: &linked.case_id,
         title: &redacted_title,
         repo_id: project.repo_id.as_deref(),
@@ -404,6 +411,10 @@ pub fn stage_case(
         events: &events,
     });
 
+    let evidence = checks.finish(primary.outcome_origin);
+    let verification_ran = evidence.checks.passed > 0 || evidence.checks.failed > 0;
+    let tests_passed = evidence.checks.tests_passed;
+    card.evidence = Some(evidence);
     let (final_class, allow_export) = opts.resolve_policy(redactions.secret);
     let (files_content, artifacts) = assemble_staged_files(&linked.sessions, jsonl, &blobs, &card)?;
 
@@ -414,14 +425,10 @@ pub fn stage_case(
         files_blake3.insert(rel.clone(), blake3_digest(content)?);
     }
 
-    let verification_ran = !card.verification_commands.is_empty();
-    let has_errors = events
-        .iter()
-        .any(|e| e.event_type == EventType::Error || e.exit_code.is_some_and(|c| c != 0));
     let signals = CaseSignals {
         outcome,
         verification_ran,
-        tests_passed: verification_ran && !has_errors,
+        tests_passed,
         human_corrections: 0,
         benchmark_candidate: false,
     };

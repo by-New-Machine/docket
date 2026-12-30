@@ -27,6 +27,7 @@ crossterm.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tv-adapters.workspace = true
@@ -41,7 +42,6 @@ tv-vault = { workspace = true, features = ["raw-custody", "cloud-backends", "rem
 [dev-dependencies]
 insta.workspace = true
 rusqlite.workspace = true
-tempfile.workspace = true
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/tracevault-v{ version }-{ target }{ archive-suffix }"

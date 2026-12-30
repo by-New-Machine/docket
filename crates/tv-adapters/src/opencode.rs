@@ -191,14 +191,32 @@ fn query_opencode_session(conn: &Connection, session_id: &str) -> Result<LoadedO
     })
 }
 
+const TOOL_EXIT_FIELDS: [&str; 3] = ["exit_code", "exitCode", "exit"];
+
 fn tool_exit_code(state: &Map<String, Value>) -> Option<i32> {
     let code = |obj: &Map<String, Value>| {
-        obj.get("exit_code")
-            .or_else(|| obj.get("exitCode"))
-            .or_else(|| obj.get("exit"))
+        TOOL_EXIT_FIELDS
+            .iter()
+            .find_map(|field| obj.get(*field))
             .and_then(numeric_exit_code)
     };
     code(state).or_else(|| code(state.get("metadata")?.as_object()?))
+}
+
+fn agrees_with_tool_exit(obj: &Map<String, Value>, exit: i32) -> bool {
+    let metadata = obj.get("metadata").and_then(Value::as_object);
+    [Some(obj), metadata].into_iter().flatten().all(|fields| {
+        TOOL_EXIT_FIELDS
+            .iter()
+            .filter_map(|field| fields.get(*field))
+            .all(|value| numeric_exit_code(value) == Some(exit))
+    })
+}
+
+fn has_tool_error(obj: &Map<String, Value>) -> bool {
+    obj.get("error").is_some_and(|value| {
+        !value.is_null() && value.as_bool() != Some(false) && value.as_str() != Some("")
+    })
 }
 
 fn push_opencode_tool_events(
@@ -235,12 +253,39 @@ fn push_opencode_tool_events(
         })
         .unwrap_or_default();
     let failed = matches!(status, "error" | "failed");
-    let exit_code = state
-        .and_then(tool_exit_code)
-        .or_else(|| tool_exit_code(obj))
-        .or_else(|| (failed || status == "completed").then_some(i32::from(failed)));
+    let terminal = (failed || status == "completed")
+        && obj
+            .get("status")
+            .is_none_or(|value| value.as_str() == Some(status));
+    let explicit = if terminal {
+        state
+            .and_then(tool_exit_code)
+            .or_else(|| tool_exit_code(obj))
+    } else {
+        None
+    };
+    let exit_code = explicit.or_else(|| terminal.then_some(i32::from(failed)));
+    let ambiguous = !crate::unique_keys::unambiguous(part.data.as_bytes());
+    let check_basis = if ambiguous {
+        tv_spec::CheckBasis::Ambiguous
+    } else if let Some(exit) = explicit
+        && (exit != 0 || (!failed && !state.is_some_and(has_tool_error) && !has_tool_error(obj)))
+        && state.is_none_or(|state| agrees_with_tool_exit(state, exit))
+        && agrees_with_tool_exit(obj, exit)
+    {
+        tv_spec::CheckBasis::ExitCode
+    } else if terminal {
+        tv_spec::CheckBasis::ToolStatus
+    } else {
+        tv_spec::CheckBasis::Unknown
+    };
     let call_span = format!("opencode:call:{}", part.id);
     events.push(RawAdapterEvent {
+        check_basis: if ambiguous {
+            tv_spec::CheckBasis::Ambiguous
+        } else {
+            tv_spec::CheckBasis::Unknown
+        },
         span_id: call_span.clone(),
         parent_span_id: None,
         ts: ts.clone(),
@@ -257,6 +302,7 @@ fn push_opencode_tool_events(
     if !output.is_empty() || exit_code.is_some() {
         let is_err = failed || exit_code.is_some_and(|code| code != 0);
         events.push(RawAdapterEvent {
+            check_basis,
             span_id: format!("opencode:out:{}", part.id),
             parent_span_id: Some(call_span),
             ts,
@@ -308,6 +354,7 @@ fn build_opencode_events(
             failures.push((
                 index,
                 RawAdapterEvent {
+                    check_basis: tv_spec::CheckBasis::Unknown,
                     span_id: format!("opencode:error:{}", msg.id),
                     parent_span_id: None,
                     ts: epoch_auto_to_iso(at),
@@ -365,6 +412,7 @@ fn push_opencode_part(part: &OcPartRow, actor: Actor, events: &mut Vec<RawAdapte
                 .unwrap_or_default();
             if !txt.is_empty() || ptype == "error" {
                 events.push(RawAdapterEvent {
+                    check_basis: tv_spec::CheckBasis::Unknown,
                     span_id: format!("opencode:{}", part.id),
                     parent_span_id: None,
                     ts,
@@ -389,6 +437,7 @@ fn push_opencode_part(part: &OcPartRow, actor: Actor, events: &mut Vec<RawAdapte
                 && !txt.is_empty()
             {
                 events.push(RawAdapterEvent {
+                    check_basis: tv_spec::CheckBasis::Unknown,
                     span_id: format!("opencode:{}", part.id),
                     parent_span_id: None,
                     ts,
@@ -500,6 +549,7 @@ impl SourceAdapter for OpenCodeAdapter {
             linked_native_ids,
             parent_session_id,
             first_user_text,
+            outcome_origin: tv_spec::OutcomeOrigin::AdapterInferred,
             outcome: outcome_from_events(&events),
             raw_artifact: RawArtifactPayload {
                 artifact_id: format!("opencode:{}", loaded.session.id),

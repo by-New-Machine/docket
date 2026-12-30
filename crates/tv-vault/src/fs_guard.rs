@@ -25,8 +25,15 @@ pub(crate) struct VaultLock {
 #[derive(Debug, Clone)]
 pub(crate) struct FsRoot {
     path: PathBuf,
+    access: RootAccess,
     #[cfg(unix)]
     directory: Arc<File>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootAccess {
+    Managed,
+    Readonly,
 }
 
 fn private_dir_builder() -> fs::DirBuilder {
@@ -67,8 +74,17 @@ fn vault_has_entries(root: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn open_lock_file(root: &Path, create: bool) -> io::Result<Option<File>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockAccess {
+    Readonly,
+    Shared,
+    Exclusive,
+}
+
+#[cfg(not(unix))]
+fn open_lock_file(root: &Path, access: LockAccess) -> io::Result<Option<File>> {
     let path = root.join(".vault.lock");
+    let create = access == LockAccess::Exclusive;
     let open_existing = |write: bool| -> io::Result<File> {
         let mut opts = fs::OpenOptions::new();
         opts.read(true).write(write);
@@ -81,6 +97,9 @@ fn open_lock_file(root: &Path, create: bool) -> io::Result<Option<File>> {
     };
     let file = match open_existing(create) {
         Ok(file) => file,
+        Err(e) if access == LockAccess::Readonly && e.kind() == ErrorKind::NotFound => {
+            return Ok(None);
+        }
         Err(e) if !create && e.kind() == ErrorKind::NotFound => {
             if !vault_has_entries(root) {
                 return Ok(None);
@@ -203,20 +222,33 @@ fn directory_metadata(path: &Path, create: bool) -> io::Result<Metadata> {
     Ok(meta)
 }
 
-fn private_directory(path: &Path, create: bool) -> io::Result<()> {
+#[cfg(unix)]
+fn check_private_mode(meta: &Metadata) -> io::Result<()> {
+    if meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "vault entries must deny access to group and other users",
+        ));
+    }
+    Ok(())
+}
+
+fn private_directory(path: &Path, create: bool, access: RootAccess) -> io::Result<()> {
     let meta = directory_metadata(path, create)?;
     #[cfg(unix)]
-    if meta.mode() & 0o7777 != 0o700 {
+    if access == RootAccess::Readonly {
+        check_private_mode(&meta)?;
+    } else if meta.mode() & 0o7777 != 0o700 {
         let directory = File::open(path)?;
         check_identity(&meta, &directory)?;
         directory.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]
-    let _ = meta;
+    let _ = (meta, access);
     Ok(())
 }
 
-fn resolve_root(root: &Path, create: bool) -> io::Result<PathBuf> {
+fn resolve_root(root: &Path, create: bool, access: RootAccess) -> io::Result<PathBuf> {
     if root.as_os_str().is_empty()
         || has_parent_dir_segment(root)
         || has_relative_prefix_or_root(root)
@@ -243,7 +275,7 @@ fn resolve_root(root: &Path, create: bool) -> io::Result<PathBuf> {
         let suffix = path.strip_prefix(ancestor).map_err(io::Error::other)?;
         for component in suffix.components() {
             resolved.push(component);
-            private_directory(&resolved, create)?;
+            private_directory(&resolved, create, access)?;
         }
         return Ok(resolved);
     }
@@ -252,7 +284,15 @@ fn resolve_root(root: &Path, create: bool) -> io::Result<PathBuf> {
 
 impl FsRoot {
     pub(crate) fn open(root: &Path, create: bool) -> Result<Self, VaultError> {
-        let path = resolve_root(root, create)?;
+        Self::open_with_access(root, create, RootAccess::Managed)
+    }
+
+    pub(crate) fn open_readonly(root: &Path) -> Result<Self, VaultError> {
+        Self::open_with_access(root, false, RootAccess::Readonly)
+    }
+
+    fn open_with_access(root: &Path, create: bool, access: RootAccess) -> Result<Self, VaultError> {
+        let path = resolve_root(root, create, access)?;
         #[cfg(unix)]
         let directory = {
             let expected = directory_metadata(&path, false)?;
@@ -262,6 +302,7 @@ impl FsRoot {
         };
         let root = Self {
             path,
+            access,
             #[cfg(unix)]
             directory,
         };
@@ -278,12 +319,42 @@ impl FsRoot {
         &self.path
     }
 
+    pub(crate) fn is_readonly(&self) -> bool {
+        self.access == RootAccess::Readonly
+    }
+
+    pub(crate) fn file_metadata(&self, path: &Path) -> io::Result<Option<Metadata>> {
+        if !path.starts_with(&self.path) {
+            return Err(io::Error::other("entry outside vault root"));
+        }
+        let meta = file_metadata(path)?;
+        #[cfg(unix)]
+        if self.is_readonly()
+            && let Some(meta) = &meta
+        {
+            check_private_mode(meta)?;
+        }
+        Ok(meta)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn secure_open_file(&self, file: &File) -> io::Result<()> {
+        if self.is_readonly() {
+            check_private_mode(&file.metadata()?)
+        } else {
+            private_file(file)
+        }
+    }
+
     #[cfg(unix)]
     fn open_lock_handle(&self) -> io::Result<File> {
         let expected = directory_metadata(&self.path, false)?;
         let handle = File::open(&self.path)?;
         check_identity(&expected, &handle)?;
         check_identity(&expected, &self.directory)?;
+        if self.is_readonly() {
+            check_private_mode(&handle.metadata()?)?;
+        }
         Ok(handle)
     }
 
@@ -304,7 +375,12 @@ impl FsRoot {
         #[cfg(not(unix))]
         {
             directory_metadata(&self.path, false)?;
-            let file = open_lock_file(&self.path, false)?;
+            let access = if self.is_readonly() {
+                LockAccess::Readonly
+            } else {
+                LockAccess::Shared
+            };
+            let file = open_lock_file(&self.path, access)?;
             if let Some(ref handle) = file {
                 handle.lock_shared()?;
             }
@@ -313,6 +389,9 @@ impl FsRoot {
     }
 
     pub(crate) fn lock_exclusive(&self) -> io::Result<VaultLock> {
+        if self.is_readonly() {
+            return Err(io::Error::other("expected writable vault"));
+        }
         #[cfg(unix)]
         {
             let handle = self.open_lock_handle()?;
@@ -329,7 +408,7 @@ impl FsRoot {
         #[cfg(not(unix))]
         {
             directory_metadata(&self.path, false)?;
-            let file = open_lock_file(&self.path, true)?
+            let file = open_lock_file(&self.path, LockAccess::Exclusive)?
                 .ok_or_else(|| io::Error::other("missing vault lock file"))?;
             file.lock()?;
             Ok(VaultLock { _file: Some(file) })
@@ -337,24 +416,29 @@ impl FsRoot {
     }
 
     pub(crate) fn directory(&self, rel: &Path, create: bool) -> io::Result<PathBuf> {
+        if create && self.is_readonly() {
+            return Err(io::Error::other("expected writable vault"));
+        }
         let mut path = self.path.clone();
         #[cfg(unix)]
         {
             let current = directory_metadata(&path, false)?;
             check_identity(&current, &self.directory)?;
-            if current.mode() & 0o7777 != 0o700 {
+            if self.is_readonly() {
+                check_private_mode(&current)?;
+            } else if current.mode() & 0o7777 != 0o700 {
                 self.directory
                     .set_permissions(fs::Permissions::from_mode(0o700))?;
             }
         }
         #[cfg(not(unix))]
-        private_directory(&path, false)?;
+        private_directory(&path, false, self.access)?;
         for component in rel.components() {
             let Component::Normal(name) = component else {
                 return Err(io::Error::other("invalid vault path component"));
             };
             path.push(name);
-            private_directory(&path, create)?;
+            private_directory(&path, create, self.access)?;
         }
         Ok(path)
     }

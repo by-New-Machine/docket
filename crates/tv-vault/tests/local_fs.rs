@@ -1,7 +1,6 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
-#[cfg(unix)]
 use std::path::Path;
 
 use bytes::Bytes;
@@ -56,6 +55,235 @@ fn meta() -> VaultMeta {
         raw_recipient: "first".into(),
         sanitized_recipient: "second".into(),
     }
+}
+
+fn write_readonly_fixture(root: &Path, path: &Path, data: &[u8]) -> TestResult {
+    let parent = path.parent().ok_or("missing entry parent")?;
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    for directory in parent.ancestors().take_while(|path| *path != root) {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    fs::write(path, data)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn readonly_reads_legacy_entries_without_creating_a_lock() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    #[cfg(unix)]
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let missing = root.join("missing");
+    assert!(matches!(
+        LocalFsVault::open_readonly(&missing),
+        Err(VaultError::NotFound(_))
+    ));
+    assert!(!missing.exists());
+    let id = CaseId::parse("legacy")?;
+    let revision = RevisionNumber::new(1)?;
+    let reference = root.join(ref_rel_path(&id, revision));
+    let metadata = root.join("vault.meta.json");
+    write_readonly_fixture(root, &metadata, &serde_json::to_vec(&meta())?)?;
+    write_readonly_fixture(root, &reference, b"synthetic ref")?;
+
+    let reader = LocalFsVault::open_readonly(root)?;
+    assert_eq!(reader.get_vault_meta().await?, meta());
+    assert_eq!(
+        reader.get_ref(&id, revision).await?,
+        b"synthetic ref".as_slice()
+    );
+    let refs = reader.list_refs(None).await?;
+    assert_eq!(
+        refs,
+        vec![tv_vault::RefKey {
+            case_id: id,
+            revision
+        }]
+    );
+    assert!(reader.health_check().await?.reachable);
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_preserves_private_readonly_modes_and_creates_nothing() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let id = CaseId::parse("readonly")?;
+    let revision = RevisionNumber::new(1)?;
+    let digest = blake3_of(b"synthetic object")?;
+    let reference = root.join(ref_rel_path(&id, revision));
+    let object = root.join(object_rel_path(KeyDomain::Sanitized, &digest));
+    write_readonly_fixture(root, &reference, b"synthetic ref")?;
+    write_readonly_fixture(root, &object, b"synthetic object")?;
+    let parent = reference.parent().ok_or("missing ref parent")?;
+    let directories = [root, parent];
+    for path in directories {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o500))?;
+    }
+
+    let result = async {
+        let reader: Box<dyn SanitizedVaultReader> = Box::new(LocalFsVault::open_readonly(root)?);
+        Ok::<_, VaultError>((
+            reader.get_ref(&id, revision).await?,
+            reader.get_sanitized_object(&digest).await?,
+        ))
+    }
+    .await;
+    let modes = [
+        mode(root)?,
+        mode(parent)?,
+        mode(&reference)?,
+        mode(&object)?,
+    ];
+    for path in directories {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    assert_eq!(modes, [0o500, 0o500, 0o400, 0o400]);
+    let (reference_data, object_data) = result?;
+    assert_eq!(reference_data, b"synthetic ref".as_slice());
+    assert_eq!(object_data, b"synthetic object".as_slice());
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_rejects_broad_permissions_without_tightening_them() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let id = CaseId::parse("permissions")?;
+    let revision = RevisionNumber::new(1)?;
+    let reference = root.join(ref_rel_path(&id, revision));
+    let parent = reference.parent().ok_or("missing ref parent")?;
+    let digest = blake3_of(b"synthetic object")?;
+    let object = root.join(object_rel_path(KeyDomain::Sanitized, &digest));
+    let shard = object.parent().ok_or("missing object shard")?;
+    write_readonly_fixture(root, &reference, b"synthetic ref")?;
+    write_readonly_fixture(root, &object, b"synthetic object")?;
+    let staging = root.join(".tmp");
+    fs::create_dir(&staging)?;
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+    let reader = LocalFsVault::open_readonly(root)?;
+    for path in [root, staging.as_path()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o750))?;
+        assert!(matches!(
+            LocalFsVault::open_readonly(root),
+            Err(VaultError::Backend(_))
+        ));
+        assert_eq!(mode(path)?, 0o750);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    fs::set_permissions(root, fs::Permissions::from_mode(0o751))?;
+    assert!(matches!(
+        reader.get_ref(&id, revision).await,
+        Err(VaultError::Backend(_))
+    ));
+    assert_eq!(mode(root)?, 0o751);
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+
+    for (path, broad, private) in [(reference.as_path(), 0o404, 0o400), (parent, 0o750, 0o700)] {
+        fs::set_permissions(path, fs::Permissions::from_mode(broad))?;
+        assert!(matches!(
+            reader.get_ref(&id, revision).await,
+            Err(VaultError::Backend(_))
+        ));
+        assert_eq!(mode(path)?, broad);
+        fs::set_permissions(path, fs::Permissions::from_mode(private))?;
+    }
+    for (path, broad, private) in [(object.as_path(), 0o440, 0o400), (shard, 0o705, 0o700)] {
+        fs::set_permissions(path, fs::Permissions::from_mode(broad))?;
+        assert!(matches!(
+            reader.get_sanitized_object(&digest).await,
+            Err(VaultError::Backend(_))
+        ));
+        assert!(matches!(
+            reader.head_sanitized_object(&digest).await,
+            Err(VaultError::Backend(_))
+        ));
+        assert_eq!(mode(path)?, broad);
+        fs::set_permissions(path, fs::Permissions::from_mode(private))?;
+    }
+    assert_eq!(fs::read_dir(root)?.count(), 3);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_rejects_terminal_links_and_replaced_vault_paths() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path().join("vault");
+    fs::create_dir(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    let terminal = dir.path().join("terminal");
+    symlink(&root, &terminal)?;
+    for path in [terminal.clone(), terminal.join("."), root.join("../vault")] {
+        assert!(matches!(
+            LocalFsVault::open_readonly(&path),
+            Err(VaultError::Backend(_))
+        ));
+    }
+    let alias = dir.path().join("alias");
+    symlink(dir.path(), &alias)?;
+    let reader = LocalFsVault::open_readonly(alias.join("vault"))?;
+    let id = CaseId::parse("paths")?;
+    let revision = RevisionNumber::new(1)?;
+    let rel = ref_rel_path(&id, revision);
+    let reference = root.join(&rel);
+    write_readonly_fixture(&root, &reference, b"synthetic ref")?;
+    assert_eq!(
+        reader.get_ref(&id, revision).await?,
+        b"synthetic ref".as_slice()
+    );
+
+    let external = TempDir::new()?;
+    let external_ref = external.path().join(&rel);
+    write_readonly_fixture(external.path(), &external_ref, b"external ref")?;
+    fs::remove_file(&reference)?;
+    symlink(&external_ref, &reference)?;
+    assert!(matches!(
+        reader.get_ref(&id, revision).await,
+        Err(VaultError::Backend(_))
+    ));
+    fs::remove_file(&reference)?;
+    fs::hard_link(&external_ref, &reference)?;
+    assert!(matches!(
+        reader.get_ref(&id, revision).await,
+        Err(VaultError::Backend(_))
+    ));
+    fs::remove_file(&reference)?;
+    let parent = reference.parent().ok_or("missing ref parent")?;
+    fs::remove_dir(parent)?;
+    symlink(
+        external_ref.parent().ok_or("missing external ref parent")?,
+        parent,
+    )?;
+    assert!(matches!(
+        reader.get_ref(&id, revision).await,
+        Err(VaultError::Backend(_))
+    ));
+    assert_eq!(fs::read(&external_ref)?, b"external ref");
+    assert_eq!(mode(&external_ref)?, 0o400);
+
+    fs::rename(&root, dir.path().join("moved"))?;
+    fs::create_dir(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    write_readonly_fixture(&root, &reference, b"replacement ref")?;
+    assert!(matches!(
+        reader.get_ref(&id, revision).await,
+        Err(VaultError::Backend(_))
+    ));
+    assert_eq!(fs::read(&reference)?, b"replacement ref");
+    assert_eq!(mode(&reference)?, 0o400);
+    assert_eq!(fs::read_dir(&root)?.count(), 1);
+    Ok(())
 }
 
 #[cfg(unix)]

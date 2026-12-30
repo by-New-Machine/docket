@@ -161,6 +161,7 @@ struct Transcript<'a> {
 impl Transcript<'_> {
     fn event(&self, actor: Actor, event_type: EventType, raw_content: String) -> RawAdapterEvent {
         RawAdapterEvent {
+            check_basis: tv_spec::CheckBasis::Unknown,
             span_id: format!("zed:message:{}", self.events.len()),
             parent_span_id: None,
             ts: self.timestamp.to_owned(),
@@ -239,6 +240,7 @@ impl Transcript<'_> {
                 .filter(|s| !s.is_empty())
                 .or_else(|| self.events.get(position)?.tool_name.clone());
             event.exit_code = Some(i32::from(result.is_error));
+            event.check_basis = tv_spec::CheckBasis::ToolStatus;
             self.events.push(event);
         }
         Ok(())

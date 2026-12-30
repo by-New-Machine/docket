@@ -525,6 +525,7 @@ impl SourceAdapter for PluginAdapter {
             .events
             .into_iter()
             .map(|e| RawAdapterEvent {
+                check_basis: tv_spec::CheckBasis::PluginExitCode,
                 span_id: e.span_id,
                 parent_span_id: e.parent_span_id,
                 ts: e.ts,
@@ -576,6 +577,11 @@ impl SourceAdapter for PluginAdapter {
             linked_native_ids: Vec::new(),
             parent_session_id,
             first_user_text,
+            outcome_origin: if payload.outcome.is_some() {
+                tv_spec::OutcomeOrigin::PluginReported
+            } else {
+                tv_spec::OutcomeOrigin::PluginDefault
+            },
             outcome: payload.outcome.unwrap_or_else(|| "success".to_owned()),
             raw_artifact: RawArtifactPayload {
                 artifact_id: format!("{}:{}", self.name, payload.native_id),

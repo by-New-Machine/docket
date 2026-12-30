@@ -137,6 +137,10 @@ fn codex_probes_numeric_versions_and_preserves_compressed_rollouts() -> TestResu
     assert_eq!(session.models, Vec::<String>::new());
     assert_eq!(session.events.len(), 4);
     assert_eq!(session.events[2].exit_code, Some(7));
+    assert_eq!(
+        session.events[2].check_basis,
+        tv_spec::CheckBasis::OutputText
+    );
     assert_eq!(session.events[2].parent_span_id.as_deref(), Some("codex:c"));
     assert_eq!(session.outcome, "failed");
     assert_eq!(
@@ -357,6 +361,10 @@ fn codex_error_without_a_tool_and_later_success() -> TestResult {
     assert_eq!(adapter.load_session("test")?.outcome, "failed");
     fs::write(&path, format!("{error}\n{success}\n"))?;
     assert_eq!(adapter.load_session("test")?.outcome, "success");
+    assert_eq!(
+        adapter.load_session("test")?.events[1].check_basis,
+        tv_spec::CheckBasis::ExitCode
+    );
     Ok(())
 }
 
@@ -382,13 +390,19 @@ fn opencode_missing_optional_columns_and_completed_nonzero_exit() -> TestResult 
     let session = adapter.load_session("id")?;
     assert_eq!(session.models, ["from-message"]);
     assert_eq!(session.events[1].exit_code, Some(2));
+    assert_eq!(session.events[1].check_basis, tv_spec::CheckBasis::ExitCode);
     assert_eq!(session.outcome, "failed");
     let conn = Connection::open(&db)?;
     conn.execute_batch(
         "INSERT INTO part VALUES ('q','m','id','{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"output\":\"\"}}');",
     )?;
     drop(conn);
-    assert_eq!(adapter.load_session("id")?.outcome, "success");
+    let updated = adapter.load_session("id")?;
+    assert_eq!(updated.outcome, "success");
+    assert_eq!(
+        updated.events[3].check_basis,
+        tv_spec::CheckBasis::ToolStatus
+    );
     Ok(())
 }
 

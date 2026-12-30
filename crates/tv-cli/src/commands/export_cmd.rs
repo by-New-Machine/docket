@@ -54,7 +54,7 @@ pub struct ExportArgs {
     /// Restrict export to this repository ID.
     #[arg(long)]
     pub repo: Option<String>,
-    /// Restrict export to this outcome.
+    /// Restrict export to this source-reported outcome.
     #[arg(long)]
     pub outcome: Option<String>,
     /// Export at most this many eligible cases.
@@ -63,6 +63,9 @@ pub struct ExportArgs {
     /// Grant export only if the vault has no policy.toml.
     #[arg(long)]
     pub allow_export: bool,
+    /// Private JSONL of independent verdicts for exact revisions (RLVR only).
+    #[arg(long, value_name = "FILE")]
+    pub assessments: Option<PathBuf>,
 }
 
 fn export_error(error: ExportError) -> (u8, String) {
@@ -83,6 +86,10 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
         allowed_rights: args.allow_rights.into_iter().map(Into::into).collect(),
     };
     request.validate().map_err(export_error)?;
+    let rlvr = matches!(request.format, ExportFormat::RlvrJsonl);
+    if !rlvr && args.assessments.is_some() {
+        return Err(invalid_argument("--assessments requires --format rlvr"));
+    }
     let validated_policy = paths.load_validated_policy().map_err(invalid_argument)?;
     let policy_allow_export = validated_policy
         .as_ref()
@@ -105,6 +112,16 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
     let (vault, keys) = open_primary(paths)?;
     let mut exporter = VaultTrajectoryExporter::new(index, vault, keys).with_filter(filter);
+    if rlvr {
+        let (records, source) = super::evidence_cmd::assessments(args.assessments)?;
+        let paths = paths.clone();
+        let original = validated_policy.as_ref().map(|(policy, _)| policy.clone());
+        exporter = exporter
+            .with_assessments(records)
+            .with_publication_guard(move || {
+                source.unchanged() && paths.load_policy().is_ok_and(|current| current == original)
+            });
+    }
     if let Some((policy, rules)) = validated_policy
         && (!policy.repo_rules().is_empty() || policy.explicit_unmatched_data_rights().is_some())
     {
@@ -120,8 +137,11 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     if as_json {
         return json_output(&report);
     }
+    let unassessed = report
+        .skipped_unassessed
+        .map_or_else(String::new, |n| format!(", {n} unassessed"));
     Ok(format!(
-        "Exported {} cases ({} events, {} skipped) to {}",
+        "Exported {} cases ({} events, {} skipped{unassessed}) to {}",
         report.exported_cases,
         report.exported_events,
         report.skipped_cases,

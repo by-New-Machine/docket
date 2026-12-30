@@ -178,6 +178,8 @@ tracevault improve eval --min-cases 1 --holdout-ratio 20
 
 Improvement proposals are Markdown drafts written for human review — TraceVault never edits target repositories or auto-applies changes.
 
+For RLVR, supply a [private assessment for each verified revision](docs/task-evidence.md). An export without an independent verdict skips that case and reports the count. It can produce an empty file.
+
 ### 4. Replicate ciphertext and inspect retention
 
 ```sh
@@ -216,6 +218,7 @@ Workstations can target a remote `tracevaultd` directly with `--vault-url https:
 | `collect` | Load, link, enforce path exclusions, redact, distill, stage, and index one session revision |
 | `upload-and-verify`, `scrub`, `purge-staging` | Encrypt and upload staged files to local/HTTP/cloud CAS, verify full restore (`--purge-staging` optional), scrub both key domains, or clear verified staging copies |
 | `search`, `read`, `tui` | Query SQLite FTS5, read framed sanitized views (`card`, `outline`, `events`, `blob`), or browse interactively |
+| `evidence` | Migrate or inspect sanitized check observations and compare them with independent assessments |
 | `export` | Write rights-filtered Parquet, ATIF-v1.6, SFT, DPO, RLVR, or SWE-bench datasets |
 | `improve` | Run `cluster`, `propose`, or `eval` over searchable failure cards |
 | `replicate`, `gc` | Replicate verified ciphertext to secondary storage; preview retention blockers (`gc` defaults to dry-run; `--execute` locked exit `2`) |
@@ -250,6 +253,7 @@ TraceVault is a 10-crate pure Rust 2024 workspace with `unsafe_code = "forbid"`,
 | Guide | What it covers |
 | :--- | :--- |
 | [Architecture](docs/architecture.md) | Process trust boundaries, end-to-end data flow, on-disk & CAS layouts, HTTP API |
+| [Task evidence](docs/task-evidence.md) | Local migration, check history, independent assessment format and RLVR rewards |
 | [Privacy and data rights](docs/privacy-and-data-rights.md) | `.archive-policy.toml`, monotonic ratcheting, `vault_only`, redaction gate, export authorization |
 | [Self-hosting](docs/self-hosting.md) | Deploying `tracevaultd` with systemd or Docker Compose, ZFS, Nginx TLS, replication, HTTP MCP |
 | [Plugin protocol](docs/plugin-protocol.md) | Writing a `tracevault-adapter-<name>` executable (plus [sample plugin](examples/plugins/tracevault-adapter-sample)) |

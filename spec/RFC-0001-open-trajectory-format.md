@@ -37,6 +37,8 @@ Logical relative layout under `cases/<case_id>/rev-<N>/`:
    - **`blobs/<digest>.txt`** — Offloaded event payloads exceeding `8_192` UTF-8 bytes, created **strictly after** linear-time Redaction Gate (`O(n)`).
 4. **`distilled/card.json`** — Deterministic structured summary (`CaseCard`: `goal`, `stack`, `what_worked`, `dead_ends`, `error_tags`, `verification_commands`, `metrics`). Derived exclusively from already-redacted events and metadata.
 
+New cards may include [task evidence](../docs/task-evidence.md) with the origin of the declared outcome, check counts, and links to the most recent 16 attempts by event sequence number. Readers must accept cards without this field. A missing origin is unknown. A legacy zero correction signal does not establish that a reviewer reported zero corrections. Independent verdicts and acceptance remain outside the case bundle.
+
 ## 4. Canonical Trace Event (`EventSpan`)
 
 Each line in `sanitized/events.jsonl` is a JSON object with:

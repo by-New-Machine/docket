@@ -355,6 +355,14 @@ impl SearchableCardSource for SqliteIndex {
 }
 
 impl IndexReader for ReadOnlySqliteIndex {
+    fn lock_publication(&self) -> Result<Option<crate::PublicationLock>, IndexError> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| IndexError::Storage("missing index directory".into()))?;
+        crate::PublicationLock::acquire(dir).map(Some)
+    }
+
     fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
         self.search(query)
     }
@@ -399,6 +407,10 @@ impl IndexReader for ReadOnlySqliteIndex {
 }
 
 impl IndexReader for SqliteIndex {
+    fn lock_publication(&self) -> Result<Option<crate::PublicationLock>, IndexError> {
+        self.inner.lock_publication()
+    }
+
     fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
         self.inner.search_fts(query)
     }

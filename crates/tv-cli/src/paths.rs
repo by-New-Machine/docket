@@ -36,6 +36,30 @@ pub(crate) fn read_regular_text(
     label: &str,
     private: bool,
 ) -> Result<Option<String>, String> {
+    let limit = if private { 64 * 1024 } else { 1024 * 1024 };
+    read_regular_bytes(path, label, private, limit)?
+        .map(|data| {
+            String::from_utf8(data).map_err(|_| format!("read {label} failed: invalid UTF-8"))
+        })
+        .transpose()
+}
+
+pub(crate) fn read_regular_bytes(
+    path: &Path,
+    label: &str,
+    private: bool,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    open_regular_file(path, label, private)?
+        .map(|file| read_bounded(&file, label, limit))
+        .transpose()
+}
+
+pub(crate) fn open_regular_file(
+    path: &Path,
+    label: &str,
+    private: bool,
+) -> Result<Option<fs::File>, String> {
     if private && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         checked_directory(parent, MissingDirectory::Allow)
             .map_err(|e| format!("invalid {label} parent: {e}"))?;
@@ -77,15 +101,26 @@ pub(crate) fn read_regular_text(
             ));
         }
     }
-    let limit = if private { 64 * 1024 } else { 1024 * 1024 };
-    let mut text = String::new();
-    file.take(limit + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("read {label} failed: {e}"))?;
-    if text.len() as u64 > limit {
+    Ok(Some(file))
+}
+
+pub(crate) fn read_bounded(file: &fs::File, label: &str, limit: u64) -> Result<Vec<u8>, String> {
+    if file
+        .metadata()
+        .map_err(|e| format!("stat {label} failed: {e}"))?
+        .len()
+        > limit
+    {
         return Err(format!("{label} exceeds {limit} bytes"));
     }
-    Ok(Some(text))
+    let mut data = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| format!("read {label} failed: {e}"))?;
+    if data.len() as u64 > limit {
+        return Err(format!("{label} exceeds {limit} bytes"));
+    }
+    Ok(data)
 }
 
 pub(crate) fn toml_diagnostic(label: &str, raw: &str, error: &toml::de::Error) -> String {

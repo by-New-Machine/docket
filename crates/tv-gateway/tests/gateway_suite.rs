@@ -83,6 +83,7 @@ fn build_test_manifest(
 
 fn sample_card(case_id: &CaseId) -> CaseCard {
     CaseCard {
+        evidence: None,
         case_id: case_id.clone(),
         title: format!("Fix TLS provenance {FORGED_FRAME}"),
         repo_id: Some("github.com/acme/demo".to_owned()),

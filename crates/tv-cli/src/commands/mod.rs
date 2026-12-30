@@ -1,5 +1,6 @@
 mod collect_cmd;
 mod discover_cmd;
+mod evidence_cmd;
 mod export_cmd;
 mod improve_cmd;
 mod query_cmd;
@@ -25,6 +26,7 @@ use tv_vault::AgeSanitizedKeyRing;
 pub use self::collect_cmd::CollectArgs;
 use self::collect_cmd::cmd_collect;
 pub use self::discover_cmd::{DiscoverArgs, Source, SourcePaths};
+pub use self::evidence_cmd::{EvidenceArgs, EvidenceCommand};
 pub use self::export_cmd::{CliExportFormat, ExportArgs};
 pub use self::improve_cmd::{ImproveArgs, ImproveCommand};
 pub use self::query_cmd::{ReadArgs, SearchArgs};
@@ -184,6 +186,8 @@ pub enum Command {
     Read(ReadArgs),
     /// Export verified, sanitized cases under an explicit rights policy.
     Export(ExportArgs),
+    /// Migrate or inspect sanitized observations and explicit local assessments.
+    Evidence(EvidenceArgs),
     /// Analyze failures, draft proposals or evaluate held-out cases.
     Improve(ImproveArgs),
     /// Preview cleanup blockers without deleting native sessions.
@@ -345,6 +349,7 @@ async fn execute(paths: &VaultPaths, command: Command, as_json: bool) -> Command
         Command::Search(args) => cmd_search(paths, args, as_json),
         Command::Read(args) => cmd_read(paths, &args, as_json).await,
         Command::Export(args) => export_cmd::run(paths, args, as_json).await,
+        Command::Evidence(args) => evidence_cmd::run(paths, args, as_json).await,
         Command::Improve(args) => improve_cmd::run(paths, &args, as_json),
         Command::Replicate(args) => replicate_cmd::run(paths, &args, as_json).await,
         Command::Gc { execute, .. } => cmd_gc(paths, execute, as_json),

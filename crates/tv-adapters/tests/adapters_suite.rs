@@ -29,6 +29,8 @@ mod clients;
 mod distiller;
 #[path = "adapters_suite/edge_cases.rs"]
 mod edge_cases;
+#[path = "adapters_suite/evidence.rs"]
+mod evidence;
 #[path = "adapters_suite/pre_flight.rs"]
 mod pre_flight;
 
@@ -341,6 +343,7 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
         linked_native_ids: Vec::new(),
         parent_session_id: None,
         first_user_text: String::new(),
+        outcome_origin: tv_spec::OutcomeOrigin::Unknown,
         outcome: "unknown".to_owned(),
         raw_artifact: RawArtifactPayload {
             artifact_id: "t3:utf8".to_owned(),
@@ -485,6 +488,7 @@ fn sample_session() -> Result<SourceSession, tv_spec::SpecError> {
         linked_native_ids: Vec::new(),
         parent_session_id: None,
         first_user_text: String::new(),
+        outcome_origin: tv_spec::OutcomeOrigin::Unknown,
         outcome: "success".into(),
         raw_artifact: RawArtifactPayload {
             artifact_id: "demo:sample".into(),
@@ -501,6 +505,7 @@ fn sample_session() -> Result<SourceSession, tv_spec::SpecError> {
 
 fn tool_event(id: &str, content: &str) -> RawAdapterEvent {
     RawAdapterEvent {
+        check_basis: tv_spec::CheckBasis::Unknown,
         span_id: id.into(),
         parent_span_id: None,
         ts: "2026-12-03T08:55:00Z".into(),

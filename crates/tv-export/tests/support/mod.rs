@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tv_export::VaultTrajectoryExporter;
 use tv_index::{DistilledRevisionWrite, IndexWriter, IndexedCaseSummary, SqliteIndex};
@@ -8,6 +11,7 @@ use tv_spec::{
     ArtifactState, CaseCard, CaseId, CaseManifest, Classification, DataRights, HexDigest64,
     KeyDomain, SafeRelPath, Sensitivity, SnapshotId,
 };
+use tv_vault::SanitizedKeyRing;
 use tv_vault::{AgeSanitizedKeyRing, OpenDalVault, VaultBackend, blake3_of, seal_sanitized_object};
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -17,6 +21,14 @@ pub const OPEN: &str = "case-open";
 pub const PRIVATE: &str = "case-private";
 pub const NDA: &str = "nda-canary";
 pub const SECRET: &str = "secret-canary";
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
 
 fn example_events(id: &str) -> String {
     let mut event = json!({
@@ -37,6 +49,7 @@ fn example_events(id: &str) -> String {
 
 pub struct Seed<'a> {
     pub id: &'a str,
+    pub repo: Option<&'a str>,
     pub rights: DataRights,
     pub sensitivity: Sensitivity,
     pub revision: u32,
@@ -52,6 +65,7 @@ impl<'a> Seed<'a> {
     pub fn open(id: &'a str) -> Self {
         Self {
             id,
+            repo: None,
             rights: DataRights::OwnOpen,
             sensitivity: Sensitivity::Normal,
             revision: 1,
@@ -107,6 +121,7 @@ impl Fixture {
     pub async fn seed(&self, seed: Seed<'_>) -> Result {
         let Seed {
             id,
+            repo,
             rights,
             sensitivity,
             revision,
@@ -117,14 +132,15 @@ impl Fixture {
             dead_ends,
             outcome,
         } = seed;
+        let repo = repo.unwrap_or(id);
         let card: CaseCard = serde_json::from_value(json!({
-            "case_id":id, "title":format!("Fix {id}"), "repo_id":id, "stack":[],
+            "case_id":id, "title":format!("Fix {id}"), "repo_id":repo, "stack":[],
             "goal":id, "outcome":outcome,"what_worked":what_worked,
             "dead_ends":dead_ends, "error_tags":["timeout"], "verification_commands":["cargo test"],
             "metrics":{"event_count":events.lines().count(),"tool_calls":0,"duration_sec":1,"models":[]}
         }))?;
         let mut objects = BTreeMap::new();
-        let sha = HexDigest64::parse("sha256", "a".repeat(64))?;
+        let sha = |bytes: &[u8]| HexDigest64::parse("sha256", sha256_hex(bytes));
         let mut hashes = BTreeMap::new();
         for (path, data) in [
             ("distilled/card.json", serde_json::to_vec(&card)?),
@@ -140,18 +156,28 @@ impl Fixture {
                 blake3_of(&data)?
             };
             objects.insert(SafeRelPath::parse(path)?, digest);
-            hashes.insert(SafeRelPath::parse(path)?, sha.clone());
+            hashes.insert(SafeRelPath::parse(path)?, sha(&data)?);
         }
         let manifest: CaseManifest = serde_json::from_value(json!({
             "schema_version":"0.2","case_id":id,"revision":revision,"allow_export":allow_export,"data_rights":rights,
-            "sensitivity":sensitivity,"link_confidence":"exact","project":{"repo_id":id},
+            "sensitivity":sensitivity,"link_confidence":"exact","project":{"repo_id":repo},
             "provenance":{"clients":["t3"]}, "signals":{"outcome":outcome,"verification_ran":true,
             "tests_passed":outcome=="success","human_corrections":0,"benchmark_candidate":false},
             "artifacts":[], "files_sha256":hashes,"files_blake3":objects
         }))?;
+        let bytes = serde_json::to_vec(&manifest)?;
+        if verified {
+            self.vault
+                .put_ref(
+                    manifest.case_id(),
+                    manifest.revision(),
+                    self.keys.encrypt_sanitized(&bytes)?,
+                )
+                .await?;
+        }
         let write = DistilledRevisionWrite {
             manifest,
-            manifest_sha256: sha,
+            manifest_sha256: sha(&bytes)?,
             card,
             sanitized_excerpt: id.to_owned(),
             created_at: "2026-12-03T09:00:00Z".to_owned(),
@@ -192,7 +218,9 @@ pub enum Veto {
     CasePolicy,
     RevisionPolicy,
     MissingProof,
+    BlankProof,
     NotRestored,
+    ChangedManifest(AtomicUsize, HexDigest64),
 }
 
 pub struct SplitIndex {
@@ -221,7 +249,7 @@ impl tv_index::IndexReader for SplitIndex {
     ) -> std::result::Result<Option<IndexedCaseSummary>, tv_index::IndexError> {
         let mut case = self.index.get_case(id)?;
         if let Some(record) = &mut case {
-            match self.veto {
+            match &self.veto {
                 Veto::SecretCase => {
                     record.classification =
                         Classification::new(DataRights::OwnOpen, Sensitivity::Secret);
@@ -240,7 +268,7 @@ impl tv_index::IndexReader for SplitIndex {
     ) -> std::result::Result<Option<tv_index::IndexedRevisionRecord>, tv_index::IndexError> {
         let mut rev = self.index.get_revision(id, revision)?;
         if let Some(record) = &mut rev {
-            match self.veto {
+            match &self.veto {
                 Veto::SecretRevision => {
                     record.classification =
                         Classification::new(DataRights::OwnOpen, Sensitivity::Secret);
@@ -251,7 +279,13 @@ impl tv_index::IndexReader for SplitIndex {
                 }
                 Veto::RevisionPolicy => record.allow_export = false,
                 Veto::MissingProof => record.verified_at = None,
+                Veto::BlankProof => record.verified_at = Some("  ".into()),
                 Veto::NotRestored => record.state = ArtifactState::UploadedPrimary,
+                Veto::ChangedManifest(reads, digest)
+                    if reads.fetch_add(1, Ordering::Relaxed) != 0 =>
+                {
+                    record.manifest_sha256 = digest.clone();
+                }
                 _ => {}
             }
         }

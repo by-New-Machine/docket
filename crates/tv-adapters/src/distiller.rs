@@ -334,6 +334,7 @@ impl CardDistiller for DeterministicCardDistiller {
             .count();
 
         CaseCard {
+            evidence: None,
             case_id: input.case_id.clone(),
             title: truncate_chars(input.title, 180),
             repo_id: input.repo_id.map(str::to_owned),

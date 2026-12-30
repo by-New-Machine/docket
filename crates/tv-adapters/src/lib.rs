@@ -2,6 +2,7 @@ pub mod blobs;
 pub mod claude;
 pub mod codex;
 pub mod distiller;
+mod evidence;
 pub mod gemini_cli;
 pub mod git_origin;
 pub mod hash;
@@ -12,6 +13,7 @@ pub mod plugin;
 pub mod policy_rules;
 pub mod sqlite_snapshot;
 pub mod t3;
+mod unique_keys;
 pub mod zed;
 
 use std::fs::{self, File, OpenOptions};
@@ -28,6 +30,7 @@ pub use codex::{
     CodexAdapter, CodexThreadSummary, RolloutLimits, has_unsafe_repo_path, normalize_repo_id,
 };
 pub use distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
+pub use evidence::CheckObserver;
 pub use gemini_cli::GeminiCliAdapter;
 pub use git_origin::{
     CwdOriginScan, canonicalize_deepest_ancestor, collect_repo_ids_for_cwd, infer_repo_id_from_cwd,
@@ -302,6 +305,7 @@ pub struct RawAdapterEvent {
     pub event_type: EventType,
     pub tool_name: Option<String>,
     pub exit_code: Option<i32>,
+    pub check_basis: tv_spec::CheckBasis,
     pub tokens: Option<u64>,
     pub duration_ms: Option<u64>,
     pub raw_content: String,
@@ -345,6 +349,7 @@ pub struct SourceSession {
     pub parent_session_id: Option<String>,
     pub first_user_text: String,
     pub outcome: String,
+    pub outcome_origin: tv_spec::OutcomeOrigin,
     pub raw_artifact: RawArtifactPayload,
     pub events: Vec<RawAdapterEvent>,
 }
