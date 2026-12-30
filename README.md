@@ -2,7 +2,7 @@
 
 Docket (formerly TraceVault) collects work from coding agents into a local archive. Find a past error across tools, open the exact event that produced it, or select sessions for analysis, training and evaluation. You can start on one machine without a server or a model API.
 
-**This guide follows the source in this checkout.** [Release v0.2.3](https://github.com/by-New-Machine/docket/releases/tag/v0.2.3) predates the rename to `docket`, event search, ATIF v2, the current plugin sandbox and independent RLVR assessments. This checkout reports `0.3.0`. Check `docket search --help`, `docket export --help` and `docket evidence --help` before using an installed binary. Use this checkout for the walkthrough.
+**This guide matches Docket `0.3.0`.** Earlier [v0.2.x releases](https://github.com/by-New-Machine/docket/releases) predate the rename from `tracevault`, event search, ATIF v2, per-case pseudonymization, content provenance, repo-grouped splits, and independent RLVR assessments. Check `docket --version` before using an installed binary.
 
 ## Try a synthetic session
 
