@@ -40,11 +40,6 @@ fn reject_group_or_world_writable(path: &Path, label: &str) -> Result<(), Improv
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn reject_group_or_world_writable(_path: &Path, _label: &str) -> Result<(), ImproveError> {
-    Ok(())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogRefreshState {
     pub etag: Option<String>,
@@ -83,6 +78,7 @@ impl ModelCatalog {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let dir = checked_directory(parent, MissingDirectory::Reject)?;
+        #[cfg(unix)]
         reject_group_or_world_writable(&dir, "directory permissions")?;
         let name = path
             .file_name()
@@ -158,6 +154,7 @@ impl ModelCatalog {
         }
         let catalog = Self::verified(payload, expected_sha256)?;
         let dir = checked_directory(dir, MissingDirectory::CreatePrivate)?;
+        #[cfg(unix)]
         reject_group_or_world_writable(&dir, "directory permissions")?;
         write_atomic(&dir, &dir.join("catalog.json"), payload)?;
         Ok(CatalogRefreshOutcome::Updated(CatalogRefreshState {
