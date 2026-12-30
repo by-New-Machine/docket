@@ -16,10 +16,12 @@ use tv_export::{
 use tv_index::{IndexReader, SqliteIndex};
 use tv_spec::{CaseId, DataRights, HexDigest64, RevisionNumber, Sensitivity, TrainingEligibility};
 
+#[cfg(unix)]
+use crate::request;
 use crate::support::{
     EscalatingKeys, Fixture, NDA, OPEN, PRIVATE, Result, SECRET, Seed, SplitIndex, Veto,
 };
-use crate::{enabled, explicit, request};
+use crate::{enabled, explicit};
 
 type ParquetRow = BTreeMap<String, Option<String>>;
 type ParquetSnapshot = (Vec<String>, Vec<ParquetRow>);
