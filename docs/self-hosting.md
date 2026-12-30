@@ -443,3 +443,38 @@ Rotate `write_token` and `mcp_read_token` independently (or rotate `docketd.env`
    ```
 3. Restart `docketd.service` (systemd), or run Compose `up --detach --force-recreate --wait` with the same override files.
 4. Update trusted clients over a secure channel, repeat the [receiver checks](#check-the-receiver), and confirm the old token now returns `401`.
+
+## macOS `launchd` background sync
+
+This applies to the workstation collector (`docket sync`), not the Linux `docketd` server.
+
+When scheduling `docket sync` from a `LaunchAgent` via a `mise` or Homebrew shim (unsigned or ad-hoc signed binary), macOS Background Task Management identifies the job by `ProgramArguments[0]`. Updating the tool replaces that binary and can re-trigger the "App Background Activity" notification on every upgrade. Wrapping the invocation with `/bin/sh -c 'exec ...'` keeps `ProgramArguments[0]` pinned to an Apple-signed system binary while replacing the shell process with `docket`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.docket.sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>exec "$HOME/.local/share/mise/shims/docket" sync --min-idle-minutes 10 --skip-errors</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>1800</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>
+```
+
+Save the file under `~/Library/LaunchAgents/dev.docket.sync.plist`, adjust the `docket` path (for example `/opt/homebrew/bin/docket` for Homebrew) and add `--upload` or an explicit `DOCKET_HOME` entry under `EnvironmentVariables` if needed. Validate and load it with:
+
+```sh
+plutil -lint ~/Library/LaunchAgents/dev.docket.sync.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.docket.sync.plist
+```

@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Never attach real session transcripts, client databases, vault keys, bearer tokens, or private local paths. Use synthetic inputs only.
+        Never paste real session transcripts, client databases, vault keys, bearer tokens, API keys, or private local paths. Public issues are never scraped into Docket training corpora; use synthetic inputs only.
   - type: textarea
     id: summary
     attributes:
