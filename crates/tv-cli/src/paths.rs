@@ -187,15 +187,28 @@ impl VaultPaths {
     /// Resolve explicit paths before environment overrides and platform defaults.
     #[must_use]
     pub fn resolve(override_home: Option<&Path>, override_vault_dir: Option<&Path>) -> Self {
+        let non_empty_env = |name: &str| {
+            env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        // ADR-0002: preserve access to legacy TraceVault archives via env and home fallbacks.
         let root = override_home
             .map(Path::to_path_buf)
-            .or_else(|| env::var_os("TRACEVAULT_HOME").map(PathBuf::from))
-            .or_else(|| env::var_os("CASE_VAULT_HOME").map(PathBuf::from))
+            .or_else(|| non_empty_env("DOCKET_HOME"))
+            .or_else(|| non_empty_env("TRACEVAULT_HOME"))
+            .or_else(|| non_empty_env("CASE_VAULT_HOME"))
             .unwrap_or_else(|| {
-                default_home_dir()
-                    .join(".local")
-                    .join("share")
-                    .join("tracevault")
+                let share = default_home_dir().join(".local").join("share");
+                let primary = share.join("docket");
+                if primary.symlink_metadata().is_ok() {
+                    return primary;
+                }
+                let legacy = share.join("tracevault");
+                if legacy.symlink_metadata().is_ok() {
+                    return legacy;
+                }
+                primary
             });
 
         let vault_dir = override_vault_dir.map_or_else(|| root.join("vault"), Path::to_path_buf);
@@ -241,6 +254,7 @@ impl VaultPaths {
 
     /// Read and validate an optional user policy, without echoing its contents.
     pub fn load_policy(&self) -> Result<Option<ArchivePolicy>, String> {
+        self.checked_root()?;
         read_regular_policy_file(&self.policy_file, "policy.toml")
     }
 
@@ -295,7 +309,7 @@ impl VaultPaths {
             Err(fs::TryLockError::WouldBlock) => {
                 return Err((
                     1,
-                    "another tracevault sync is already running (lock held: sync.lock)".into(),
+                    "another docket sync is already running (lock held: sync.lock)".into(),
                 ));
             }
             Err(fs::TryLockError::Error(e)) => {

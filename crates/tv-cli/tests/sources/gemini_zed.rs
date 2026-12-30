@@ -458,7 +458,7 @@ fn colliding_path_plugins_are_never_listed_or_executed() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
     let cli = CliFixture::new()?;
     for (name, _) in SOURCES {
-        let path = cli.path(&format!("tracevault-adapter-{name}"));
+        let path = cli.path(&format!("docket-adapter-{name}"));
         fs::write(&path, "#!/bin/sh\nprintf invoked > called\nexit 1\n")?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }

@@ -57,7 +57,7 @@ fn plugin_grants_refuse_volume_aliases_for_directories_and_token_files() -> Test
 fn plugin_staging_must_not_add_execute_access_for_the_owner() -> TestResult {
     let cli = CliFixture::new()?;
     cli.run(&["init"], 0)?;
-    let bin = cli.path("tracevault-adapter-fixture");
+    let bin = cli.path("docket-adapter-fixture");
     fs::write(&bin, "#!/bin/sh\nexit 0\n")?;
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o641))?;
     let error = Command::new(&bin)
@@ -72,7 +72,7 @@ fn plugin_staging_must_not_add_execute_access_for_the_owner() -> TestResult {
         &[
             "discover",
             "--plugin-bin",
-            "./tracevault-adapter-fixture",
+            "./docket-adapter-fixture",
             "--plugin-name",
             "fixture",
         ],

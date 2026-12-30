@@ -1,6 +1,6 @@
 [package]
 name = "tv-cli"
-description = "Standalone tracevault CLI, ratatui TUI, doctor, dry-run GC, and local stdio MCP"
+description = "Standalone docket CLI, ratatui TUI, doctor, dry-run GC, and local stdio MCP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [[bin]]
-name = "tracevault"
+name = "docket"
 path = "src/main.rs"
 
 [lints]
@@ -44,8 +44,8 @@ insta.workspace = true
 rusqlite.workspace = true
 
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/tracevault-v{ version }-{ target }{ archive-suffix }"
-bin-dir = "tracevault{ binary-ext }"
+pkg-url = "{ repo }/releases/download/v{ version }/docket-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "docket{ binary-ext }"
 pkg-fmt = "tgz"
 
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]

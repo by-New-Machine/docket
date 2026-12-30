@@ -16,7 +16,7 @@ fn skill_frontmatter(content: &str) -> Result<(&str, &str), Box<dyn std::error::
 
 #[test]
 fn skills_get_prints_spec_compliant_skill_without_creating_vault() -> TestResult {
-    let expected = fs::read_to_string(workspace_root().join("skills/tracevault/SKILL.md"))?;
+    let expected = fs::read_to_string(workspace_root().join("skills/docket/SKILL.md"))?;
     assert!(
         expected.lines().count() < 500,
         "SKILL.md should stay under 500 lines for progressive disclosure"
@@ -43,7 +43,7 @@ fn skills_get_prints_spec_compliant_skill_without_creating_vault() -> TestResult
             version = Some(val.trim().trim_matches('"'));
         }
     }
-    assert_eq!(name, Some("tracevault"));
+    assert_eq!(name, Some("docket"));
     let desc = description.unwrap_or_default();
     assert!(!desc.is_empty() && desc.chars().count() <= 1024);
     assert_eq!(license, Some("Apache-2.0"));
@@ -65,7 +65,7 @@ fn skills_get_prints_spec_compliant_skill_without_creating_vault() -> TestResult
         "blob_ref",
         "`search_cases` has **no `offset` parameter**",
         "`search_events`",
-        "tracevault search --events",
+        "docket search --events",
         "64-character lowercase",
         "missing/malformed `blob_ref`",
         "reject `blob_ref` on other views",
@@ -80,7 +80,7 @@ fn skills_get_prints_spec_compliant_skill_without_creating_vault() -> TestResult
     assert_eq!(raw, expected);
     let json_text = cli.run(&["--json", "skills", "get"], 0)?;
     let parsed: Value = serde_json::from_str(&json_text)?;
-    assert_eq!(parsed["name"], "tracevault");
+    assert_eq!(parsed["name"], "docket");
     assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(parsed["content"], expected);
     for shell in ["bash", "fish", "zsh", "elvish", "powershell"] {

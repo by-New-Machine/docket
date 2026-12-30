@@ -138,7 +138,7 @@ impl Runtime {
                 "--unshare-ipc",
                 "--unshare-uts",
                 "--hostname",
-                "tracevault-plugin",
+                "docket-plugin",
                 "--die-with-parent",
                 "--new-session",
                 "--cap-drop",

@@ -28,8 +28,7 @@ use render::ALERT;
 type Reader<V> = AgentReadGateway<ReadOnlySqliteIndex, V, AgeSanitizedKeyRing>;
 // One extra hit detects a following page without a separate count query.
 const CASE_PAGE_SIZE: u32 = 50;
-const ONBOARDING: &str =
-    "No cases indexed yet. Run tracevault collect or tracevault sync to add a case.";
+const ONBOARDING: &str = "No cases indexed yet. Run docket collect or docket sync to add a case.";
 
 /// Exclusive interaction mode for the terminal explorer.
 #[derive(Debug, Clone, PartialEq, Eq)]

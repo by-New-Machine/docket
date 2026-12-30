@@ -518,7 +518,7 @@ fn matcher_covers_protected_root(
     }
     excluded_roots.iter().any(|root| {
         matcher.is_match(root)
-            || ["__tracevault_probe__", "a", "0"].iter().any(|child| {
+            || ["__docket_probe__", "a", "0"].iter().any(|child| {
                 let probe = format!("{root}/{child}");
                 let nested = format!("{probe}/sub");
                 matcher.is_match(&probe) || matcher.is_match(&nested)

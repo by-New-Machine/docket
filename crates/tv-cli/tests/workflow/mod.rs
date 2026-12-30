@@ -72,7 +72,7 @@ fn doctor_checks_private_key_binding_and_policy_diagnostics() -> TestResult {
     let cli = CliFixture::new()?;
     cli.run(&["init"], 0)?;
     let output = || {
-        Command::new(env!("CARGO_BIN_EXE_tracevault"))
+        Command::new(env!("CARGO_BIN_EXE_docket"))
             .current_dir(cli.0.path())
             .args(["--vault-home", "home", "--json", "doctor"])
             .output()
@@ -195,8 +195,9 @@ fn discover_and_sync_builtins_skip_unchanged_and_retry_pending_uploads() -> Test
     let cli = CliFixture::new()?;
     let inputs = workspace_root().join("fixtures/t3-codex-basic/inputs");
     let run = |cmd, extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_tracevault"))
+        Command::new(env!("CARGO_BIN_EXE_docket"))
             .current_dir(cli.0.path())
+            .env_remove("DOCKET_HOME")
             .env("TRACEVAULT_HOME", "home")
             .args([cmd, "--json", "--source", "t3", "--t3-db"])
             .arg(inputs.join("t3/statev2.sqlite"))
@@ -303,12 +304,13 @@ fn concurrent_initialization_binds_a_single_key_pair() -> TestResult {
     let cli = CliFixture::new()?;
     let children = (0..4)
         .map(|_| {
-            Command::new(env!("CARGO_BIN_EXE_tracevault"))
+            Command::new(env!("CARGO_BIN_EXE_docket"))
                 .current_dir(cli.0.path())
                 .env("HOME", cli.0.path())
                 .env("USERPROFILE", cli.0.path())
                 .env("LOCALAPPDATA", cli.0.path().join("AppData").join("Local"))
-                .env("TRACEVAULT_HOME", "home")
+                .env("DOCKET_HOME", "home")
+                .env_remove("TRACEVAULT_HOME")
                 .args(["init", "--json"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -414,5 +416,161 @@ fn premature_backup_commands_do_not_leave_an_uninitializable_archive() -> TestRe
     tv_index::SqliteIndex::open(&cli.path("home/index.sqlite"))?;
     cli.run(&["init"], 0)?;
     assert_eq!(cli.json(&["doctor"])?["healthy"], true);
+    Ok(())
+}
+
+fn run_with_default_home(
+    home_root: &std::path::Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_docket"));
+    cmd.current_dir(home_root)
+        .env("HOME", home_root)
+        .env("USERPROFILE", home_root)
+        .env("LOCALAPPDATA", home_root.join("AppData").join("Local"))
+        .env_remove("DOCKET_HOME")
+        .env_remove("TRACEVAULT_HOME")
+        .env_remove("CASE_VAULT_HOME")
+        .env_remove("XDG_DATA_HOME");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args).output()
+}
+
+#[test]
+fn default_home_prefers_docket_falls_back_to_legacy() -> TestResult {
+    // 1. Fresh HOME creates ~/.local/share/docket.
+    let fresh = CliFixture::new()?;
+    let init = run_with_default_home(fresh.0.path(), &[], &["--json", "init"])?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let docket_dir = fresh.path(".local/share/docket");
+    assert!(docket_dir.join("vault/vault.meta.json").is_file());
+    assert!(!fresh.path(".local/share/tracevault").exists());
+
+    // 2. Existing ~/.local/share/tracevault is used automatically when ~/.local/share/docket is absent.
+    let legacy_fx = CliFixture::new()?;
+    let legacy_dir = legacy_fx.path(".local/share/tracevault");
+    let init_legacy = run_with_default_home(
+        legacy_fx.0.path(),
+        &[("TRACEVAULT_HOME", &legacy_dir.to_string_lossy())],
+        &["--json", "init"],
+    )?;
+    assert!(
+        init_legacy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_legacy.stderr)
+    );
+    let status = run_with_default_home(legacy_fx.0.path(), &[], &["--json", "status"])?;
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(parsed["vault_home"], legacy_dir.display().to_string());
+    assert!(!legacy_fx.path(".local/share/docket").exists());
+
+    // 3. Env precedence: DOCKET_HOME overrides TRACEVAULT_HOME and CASE_VAULT_HOME.
+    let env_docket = legacy_fx.path("env-docket");
+    let env_docket_s = env_docket.to_string_lossy().into_owned();
+    let legacy_s = legacy_dir.to_string_lossy().into_owned();
+    let init_env = run_with_default_home(
+        legacy_fx.0.path(),
+        &[
+            ("DOCKET_HOME", &env_docket_s),
+            ("TRACEVAULT_HOME", &legacy_s),
+            ("CASE_VAULT_HOME", &legacy_s),
+        ],
+        &["--json", "init"],
+    )?;
+    assert!(
+        init_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_env.stderr)
+    );
+    assert!(env_docket.join("vault/vault.meta.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn empty_docket_home_falls_back_and_symlinks_fail_closed() -> TestResult {
+    let legacy_fx = CliFixture::new()?;
+    let legacy_dir = legacy_fx.path(".local/share/tracevault");
+    let init_legacy = run_with_default_home(
+        legacy_fx.0.path(),
+        &[("TRACEVAULT_HOME", &legacy_dir.to_string_lossy())],
+        &["--json", "init"],
+    )?;
+    assert!(
+        init_legacy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_legacy.stderr)
+    );
+
+    // Empty DOCKET_HOME="" falls back instead of failing argument parsing.
+    let empty_env_status = run_with_default_home(
+        legacy_fx.0.path(),
+        &[("DOCKET_HOME", "")],
+        &["--json", "status"],
+    )?;
+    assert!(
+        empty_env_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty_env_status.stderr)
+    );
+    let empty_parsed: Value = serde_json::from_slice(&empty_env_status.stdout)?;
+    assert_eq!(empty_parsed["vault_home"], legacy_dir.display().to_string());
+    let empty_skills = run_with_default_home(
+        legacy_fx.0.path(),
+        &[("DOCKET_HOME", "")],
+        &["skills", "get"],
+    )?;
+    assert!(
+        empty_skills.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty_skills.stderr)
+    );
+
+    // Hostile symlinks (dangling and existing-target) at ~/.local/share/docket must fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let docket_link = legacy_fx.path(".local/share/docket");
+        symlink(legacy_fx.path("nonexistent-target"), &docket_link)?;
+        let rejected = run_with_default_home(legacy_fx.0.path(), &[], &["init"])?;
+        assert!(!rejected.status.success());
+        let stderr = String::from_utf8(rejected.stderr)?;
+        assert!(stderr.contains("invalid vault home"), "{stderr}");
+
+        fs::remove_file(&docket_link)?;
+        let existing_target = legacy_fx.path("existing-target");
+        fs::create_dir_all(&existing_target)?;
+        symlink(&existing_target, &docket_link)?;
+        let rejected_existing = run_with_default_home(legacy_fx.0.path(), &[], &["init"])?;
+        assert!(!rejected_existing.status.success());
+        let stderr_existing = String::from_utf8(rejected_existing.stderr)?;
+        assert!(
+            stderr_existing.contains("invalid vault home"),
+            "{stderr_existing}"
+        );
+
+        let rejected_discover = run_with_default_home(
+            legacy_fx.0.path(),
+            &[],
+            &["discover", "--source", "plugin", "--json"],
+        )?;
+        assert!(!rejected_discover.status.success());
+        let stderr_discover = String::from_utf8(rejected_discover.stderr)?;
+        assert!(
+            stderr_discover.contains("invalid vault home"),
+            "{stderr_discover}"
+        );
+    }
     Ok(())
 }

@@ -62,7 +62,7 @@ fn check_walkthrough(expected: &str) -> TestResult {
         .split_once("\n## Try a synthetic session\n")
         .ok_or("Restore the README walkthrough or update the test heading")?;
     let mut section = start.split("\n## ").next().unwrap_or_default();
-    for command in ["cargo build --locked -p tv-cli --bin tracevault", expected] {
+    for command in ["cargo build --locked -p tv-cli --bin docket", expected] {
         let block = format!("\n```sh\n{command}\n```\n");
         // A later copy or an HTML comment must not hide a broken first example.
         let (_, rest) = section
@@ -78,11 +78,12 @@ fn check_walkthrough(expected: &str) -> TestResult {
 
 // Only test-owned arguments reach the process. Markdown is never executed.
 fn verify_step(demo: &CliFixture, inputs: &Path, args: &[&str], expected: &str) -> TestResult {
-    let output = Command::new(env!("CARGO_BIN_EXE_tracevault"))
+    let output = Command::new(env!("CARGO_BIN_EXE_docket"))
         .current_dir(inputs)
         .env("HOME", demo.path(""))
         .env("USERPROFILE", demo.path(""))
-        .env("TRACEVAULT_HOME", demo.path("archive"))
+        .env("DOCKET_HOME", demo.path("archive"))
+        .env_remove("TRACEVAULT_HOME")
         .env_remove("CASE_VAULT_HOME")
         .env_remove("XDG_DATA_HOME")
         .env("PATH", demo.path(""))
@@ -173,9 +174,9 @@ fn readme_walkthrough_finds_an_error_in_a_successful_session() -> TestResult {
         r#"(
   set -eu
   umask 077
-  demo=$(mktemp -d "${{TMPDIR:-/tmp}}/tracevault.XXXXXXXX")
-  export HOME="${{demo:?}}" TRACEVAULT_HOME="$demo/archive"
-  tv="$PWD/target/debug/tracevault"
+  demo=$(mktemp -d "${{TMPDIR:-/tmp}}/docket.XXXXXXXX")
+  export HOME="${{demo:?}}" DOCKET_HOME="$demo/archive"
+  dk="$PWD/target/debug/docket"
   cd fixtures/t3-codex-basic/inputs
   case_id={CASE}
 "#
@@ -185,7 +186,7 @@ fn readme_walkthrough_finds_an_error_in_a_successful_session() -> TestResult {
             .join(" ")
             .replace(CASE, "\"$case_id\"")
             .replace(destination, "\"$HOME/events.parquet\"");
-        block.push_str("  \"$tv\" ");
+        block.push_str("  \"$dk\" ");
         block.push_str(&line);
         block.push('\n');
         verify_step(&demo, &inputs, args, expected)?;

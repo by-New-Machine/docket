@@ -31,7 +31,7 @@ pub enum Source {
     GeminiCli,
     /// Zed agent threads.
     Zed,
-    /// Executable tracevault-adapter-* plugins on PATH.
+    /// Executable docket-adapter-* plugins on PATH.
     Plugin,
 }
 
@@ -342,7 +342,7 @@ pub(super) fn run(paths: &VaultPaths, args: &DiscoverArgs, as_json: bool) -> Com
     if as_json {
         json_output(&rows)
     } else if rows.is_empty() {
-        Ok("No sessions found. Run tracevault doctor to check detected sources.".to_owned())
+        Ok("No sessions found. Run docket doctor to check detected sources.".to_owned())
     } else {
         Ok(rows
             .iter()

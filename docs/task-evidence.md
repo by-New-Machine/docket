@@ -1,6 +1,6 @@
 # Task evidence and RLVR rewards
 
-A plugin can report success when a task has no test results. A successful archive restore only establishes that the stored files can be recovered. TraceVault keeps four questions separate.
+A plugin can report success when a task has no test results. A successful archive restore only establishes that the stored files can be recovered. Docket keeps four questions separate.
 
 | Question | Where to look | Effect on RLVR |
 | --- | --- | --- |
@@ -17,21 +17,21 @@ A plugin can report success when a task has no test results. A successful archiv
 (
   set -euo pipefail
   umask 077
-  demo=$(mktemp -d "${TMPDIR:-/tmp}/tracevault-evidence.XXXXXXXX")
-  export HOME="${demo:?}" TRACEVAULT_HOME="$demo/archive"
-  tv="$PWD/target/debug/tracevault"
+  demo=$(mktemp -d "${TMPDIR:-/tmp}/docket-evidence.XXXXXXXX")
+  export HOME="${demo:?}" DOCKET_HOME="$demo/archive"
+  dk="$PWD/target/debug/docket"
   case_id=2026-12-03_t3_c7407531
-  "$tv" init
-  "$tv" collect --t3-thread t3:fixture-0001 \
+  "$dk" init
+  "$dk" collect --t3-thread t3:fixture-0001 \
     --t3-db fixtures/t3-codex-basic/inputs/t3/statev2.sqlite \
     --codex-dir fixtures/t3-codex-basic/inputs/codex --data-rights own-open
-  "$tv" upload-and-verify "$case_id" --purge-staging
-  "$tv" --json evidence migrate
-  "$tv" --json evidence migrate --apply
-  "$tv" --json evidence summary
-  "$tv" --json evidence show "$case_id" --revision 1 \
+  "$dk" upload-and-verify "$case_id" --purge-staging
+  "$dk" --json evidence migrate
+  "$dk" --json evidence migrate --apply
+  "$dk" --json evidence summary
+  "$dk" --json evidence show "$case_id" --revision 1 \
     | jq -ce '.assessment' > "$demo/unknown.jsonl"
-  "$tv" --json export --format rlvr --allow-rights own-open --allow-export \
+  "$dk" --json export --format rlvr --allow-rights own-open --allow-export \
     --case-id "$case_id" --output "$demo/unassessed.jsonl"
   test -f "$demo/unassessed.jsonl"
   test ! -s "$demo/unassessed.jsonl"
@@ -39,8 +39,8 @@ A plugin can report success when a task has no test results. A successful archiv
   # Simulate an independent failure and a human acceptance for this fixture only.
   jq -c '.verification = "failed" | .acceptance = "accepted"' \
     "$demo/unknown.jsonl" > "$demo/assessments.jsonl"
-  "$tv" --json evidence summary --assessments "$demo/assessments.jsonl"
-  "$tv" --json export --format rlvr --allow-rights own-open --allow-export \
+  "$dk" --json evidence summary --assessments "$demo/assessments.jsonl"
+  "$dk" --json export --format rlvr --allow-rights own-open --allow-export \
     --case-id "$case_id" --assessments "$demo/assessments.jsonl" \
     --output "$demo/assessed.jsonl"
   printf 'Demo directory: %s\n' "$demo"
@@ -52,10 +52,10 @@ The dry run finds one eligible revision. The migration stores observations, so i
 
 ## Migrate a local archive
 
-1. Run `tracevault --json evidence migrate`. It counts revisions, including historical versions, and tests encryption and decryption in memory. Inspect `eligible`, `skipped`, `legacy` and `would_change`. The command does not publish a file.
-2. Run `tracevault --json evidence migrate --apply` to publish the checked dataset next to the index. A successful change reports `changed: true`. Repeating it on the same inputs leaves the ciphertext unchanged.
-3. Run `tracevault --json evidence summary` for current coverage of the saved dataset. Rebuild after collecting new revisions or revoking access. Missing, stale or disallowed records do not contribute to the summary.
-4. Use `tracevault --json evidence show CASE_ID --revision N` to inspect one allowed version, including its assessment key. Without `--revision`, `evidence show` selects the newest verified revision returned by the index and then checks repository access. If that check fails, the command stops without trying an older version. An explicitly requested version must pass its own checks. If its saved observation is missing or stale, the command derives it in memory.
+1. Run `docket --json evidence migrate`. It counts revisions, including historical versions, and tests encryption and decryption in memory. Inspect `eligible`, `skipped`, `legacy` and `would_change`. The command does not publish a file.
+2. Run `docket --json evidence migrate --apply` to publish the checked dataset next to the index. A successful change reports `changed: true`. Repeating it on the same inputs leaves the ciphertext unchanged.
+3. Run `docket --json evidence summary` for current coverage of the saved dataset. Rebuild after collecting new revisions or revoking access. Missing, stale or disallowed records do not contribute to the summary.
+4. Use `docket --json evidence show CASE_ID --revision N` to inspect one allowed version, including its assessment key. Without `--revision`, `evidence show` selects the newest verified revision returned by the index and then checks repository access. If that check fails, the command stops without trying an older version. An explicitly requested version must pass its own checks. If its saved observation is missing or stale, the command derives it in memory.
 
 These commands require a local vault, its sanitized key, a private vault home and a complete v2 or v3 index. They use the current and original restrictions across the history and check the current repository policy for both the latest summary and the historical card. For each permitted index entry they verify the encrypted manifest reference with the sanitized key before using the sanitized card and event stream. A digest or identity mismatch aborts the operation. They never run commands found in a session. They use neither the raw key nor offloaded blobs. This migration supports only a local primary and does not create or populate a search index.
 
@@ -63,7 +63,7 @@ The separate `evidence-v1.age` holds case and revision keys, manifest and object
 
 ## Interpreting observations
 
-In `tracevault tui`, the card shows the label and its source when recorded. **No recognized checks** means the observer found no matching attempts. **Not recorded in this card** means the card lacks that evidence. Use `tracevault evidence show CASE_ID --revision N` to inspect a specific archived version.
+In `docket tui`, the card shows the label and its source when recorded. **No recognized checks** means the observer found no matching attempts. **Not recorded in this card** means the card lacks that evidence. Use `docket evidence show CASE_ID --revision N` to inspect a specific archived version.
 
 Tool activity and check results answer different questions. New cards count each explicit tool invocation once, even if the reply is missing. A native T3 command combines the invocation and its result in one record. A custom redaction marker in the name of this T3 record preserves the activity count without identifying a check. A separate reply adds no call. Older cards can include replies in their stored count. The outline and events views count invocations on the displayed page. ATIF v2 exports count them across the entire event stream, including for older archives. Neither operation rewrites the card.
 
@@ -86,6 +86,6 @@ Start from the `.assessment` object returned by `evidence show` for that exact r
 - `human_corrections` is optional. Leave it absent or null for an unknown count. Zero explicitly means none.
 - Use one UTF-8 JSON object per line, up to 1,024 bytes each, 16,384 records and 4 MiB total. Duplicate case and revision pairs, unexpected fields and malformed records reject the file.
 
-Keep the file outside the session and plugin inputs. Use an owner-only directory and a regular file with mode `0600` on Unix. Links are rejected on Unix. The file is trusted on the owner's explicit selection. TraceVault checks identity and format and cannot authenticate the author's independence. Pass `--assessments FILE` each time to `evidence show`, `evidence summary` or `export --format rlvr`. No default assessment file is loaded or imported.
+Keep the file outside the session and plugin inputs. Use an owner-only directory and a regular file with mode `0600` on Unix. Links are rejected on Unix. The file is trusted on the owner's explicit selection. Docket checks identity and format and cannot authenticate the author's independence. Pass `--assessments FILE` each time to `evidence show`, `evidence summary` or `export --format rlvr`. No default assessment file is loaded or imported.
 
 The [export policy](privacy-and-data-rights.md) still applies. The exporter checks the selected revision against the assessment. Missing, unknown and mismatched verdicts count towards `skipped_unassessed` within `skipped_cases` and do not consume the export limit. The export can contain zero rows. The migration file is optional for export. See [ADR-0001](adr/0001-independent-task-assessments.md) for the decision.

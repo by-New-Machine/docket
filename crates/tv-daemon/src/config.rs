@@ -1,10 +1,11 @@
 use std::{
-    env,
+    env, io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
 use secrecy::SecretString;
+use tv_spec::is_allowed_local_disk_path;
 
 use crate::{DaemonError, auth::load_token_file};
 
@@ -94,10 +95,10 @@ pub struct DaemonArgs {
     /// Name the secondary backend in replication proofs.
     #[arg(long, default_value = DEFAULT_SECONDARY_ID)]
     secondary_backend_id: String,
-    /// Read the legacy token for both /v1/* and /mcp from this environment variable.
-    #[arg(long, value_name = "VAR", default_value = "TRACEVAULTD_TOKEN",
+    /// Read the legacy token for both /v1/* and /mcp from this environment variable (default: `DOCKETD_TOKEN`, fallback: `TRACEVAULTD_TOKEN`).
+    #[arg(long, value_name = "VAR",
         conflicts_with_all = ["auth_token_file", "write_token_env", "write_token_file", "mcp_read_token_env", "mcp_read_token_file"])]
-    auth_token_env: String,
+    auth_token_env: Option<String>,
     /// Read the legacy token for both /v1/* and /mcp from a private file.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["write_token_env", "write_token_file", "mcp_read_token_env", "mcp_read_token_file"])]
     auth_token_file: Option<PathBuf>,
@@ -121,6 +122,15 @@ fn read_env(name: &str) -> Result<SecretString, DaemonError> {
         .map_err(|_| DaemonError::Token)
 }
 
+fn read_default_legacy_token() -> Result<SecretString, DaemonError> {
+    // ADR-0002: fall back to TRACEVAULTD_TOKEN only when DOCKETD_TOKEN is unset.
+    match env::var("DOCKETD_TOKEN") {
+        Ok(value) => Ok(SecretString::from(value)),
+        Err(env::VarError::NotPresent) => read_env("TRACEVAULTD_TOKEN"),
+        Err(env::VarError::NotUnicode(_)) => Err(DaemonError::Token),
+    }
+}
+
 fn scoped_token(
     name: Option<&str>,
     path: Option<&Path>,
@@ -131,6 +141,28 @@ fn scoped_token(
         (None, None) => Ok(None),
         (Some(_), Some(_)) => Err(DaemonError::Token),
     }
+}
+
+fn resolve_default_home() -> Result<PathBuf, DaemonError> {
+    let base = env::home_dir()
+        .filter(|p| is_allowed_local_disk_path(p))
+        .ok_or(DaemonError::Path)?;
+    let share = base.join(".local").join("share");
+    let primary = share.join("docket");
+    match primary.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => return Err(DaemonError::Path),
+        Ok(_) => return Ok(primary),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let legacy = share.join("tracevault");
+    match legacy.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => return Err(DaemonError::Path),
+        Ok(_) => return Ok(legacy),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(primary)
 }
 
 impl DaemonArgs {
@@ -151,15 +183,26 @@ impl DaemonArgs {
             }
         } else if let Some(path) = self.auth_token_file {
             DaemonAuthMode::Legacy(load_token_file(&path)?)
+        } else if let Some(var) = self.auth_token_env {
+            DaemonAuthMode::Legacy(read_env(&var)?)
         } else {
-            DaemonAuthMode::Legacy(read_env(&self.auth_token_env)?)
+            DaemonAuthMode::Legacy(read_default_legacy_token()?)
         };
-        let home = self
+        let non_empty_env = |name: &str| {
+            env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        // ADR-0002: preserve access to legacy TraceVault archives via env and home fallbacks.
+        let home = match self
             .vault_home
-            .or_else(|| env::var_os("TRACEVAULT_HOME").map(PathBuf::from))
-            .or_else(|| env::var_os("CASE_VAULT_HOME").map(PathBuf::from))
-            .or_else(|| env::home_dir().map(|p| p.join(".local").join("share").join("tracevault")))
-            .ok_or(DaemonError::Path)?;
+            .or_else(|| non_empty_env("DOCKET_HOME"))
+            .or_else(|| non_empty_env("TRACEVAULT_HOME"))
+            .or_else(|| non_empty_env("CASE_VAULT_HOME"))
+        {
+            Some(home) => home,
+            None => resolve_default_home()?,
+        };
         let mut cfg = DaemonConfig::with_auth(home, auth);
         cfg.bind = self.bind;
         if let Some(dir) = self.vault_dir {

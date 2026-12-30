@@ -58,12 +58,12 @@ fn run_harness_with_shell(
         "-File",
         &harness.to_string_lossy(),
     ]);
-    cmd.env_remove("TRACEVAULT_VERSION");
-    cmd.env_remove("TRACEVAULT_INSTALL_DIR");
-    cmd.env_remove("TRACEVAULT_VERIFY_ATTESTATION");
+    cmd.env_remove("DOCKET_VERSION");
+    cmd.env_remove("DOCKET_INSTALL_DIR");
+    cmd.env_remove("DOCKET_VERIFY_ATTESTATION");
     cmd.env("USERPROFILE", tmp);
     if let Some(dir) = install_dir {
-        cmd.env("TRACEVAULT_INSTALL_DIR", dir);
+        cmd.env("DOCKET_INSTALL_DIR", dir);
     }
     if let Some(prefix) = prepend_path {
         let current = std::env::var_os("PATH").unwrap_or_default();
@@ -101,7 +101,7 @@ fn create_zip_fixture(
         "Add-Type -AssemblyName System.IO.Compression.FileSystem\n\
          $z = [System.IO.Compression.ZipFile]::Open('{}', [System.IO.Compression.ZipArchiveMode]::Create)\n\
          try {{\n\
-           [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, '{}', 'tracevault.exe') | Out-Null\n\
+           [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, '{}', 'docket.exe') | Out-Null\n\
            $l = $z.CreateEntry('LICENSE')\n\
            $ls = $l.Open()\n\
            $lb = [Text.Encoding]::UTF8.GetBytes('Apache-2.0')\n\
@@ -167,7 +167,7 @@ fn mock_web_request(
              $targetLoc = '{}'\n\
              {redirect_block}\
            }}\n\
-           if ($Uri.StartsWith('https://github.com/by-New-Machine/tracevault/releases/download/') -and $Uri.EndsWith('.zip')) {{\n\
+           if ($Uri.StartsWith('https://github.com/by-New-Machine/docket/releases/download/') -and $Uri.EndsWith('.zip')) {{\n\
              $targetLoc = 'https://release-assets.githubusercontent.com/dl/archive.zip'\n\
              {redirect_block}\
            }}\n\
@@ -209,10 +209,10 @@ impl InstallFixture {
         assert!(!shells.is_empty(), "expected pwsh or powershell.exe");
         let primary_shell = shells[0];
         let tmp = TempDir::new()?;
-        let bin = PathBuf::from(env!("CARGO_BIN_EXE_tracevault"));
+        let bin = PathBuf::from(env!("CARGO_BIN_EXE_docket"));
         let version = env!("CARGO_PKG_VERSION");
         let tag = format!("v{version}");
-        let archive_name = format!("tracevault-{tag}-x86_64-pc-windows-msvc.zip");
+        let archive_name = format!("docket-{tag}-x86_64-pc-windows-msvc.zip");
         let zip_path = tmp.path().join(&archive_name);
         let sha = create_zip_fixture(primary_shell, tmp.path(), &zip_path, &bin, None)?;
         let sums_path = tmp.path().join("SHA256SUMS.txt");
@@ -234,7 +234,7 @@ impl InstallFixture {
     fn mock_ok(&self) -> String {
         mock_web_request(
             &format!(
-                "https://github.com/by-New-Machine/tracevault/releases/tag/{}",
+                "https://github.com/by-New-Machine/docket/releases/tag/{}",
                 self.tag
             ),
             &self.zip_path,
@@ -246,7 +246,7 @@ impl InstallFixture {
     fn mock_ps51_err(&self) -> String {
         mock_web_request(
             &format!(
-                "https://github.com/by-New-Machine/tracevault/releases/tag/{}",
+                "https://github.com/by-New-Machine/docket/releases/tag/{}",
                 self.tag
             ),
             &self.zip_path,
@@ -277,20 +277,20 @@ fn install_ps1_installs_and_upgrades_across_available_shells() -> TestResult {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let installed = install_dir.join("tracevault.exe");
+        let installed = install_dir.join("docket.exe");
         assert!(installed.is_file());
         let ver = Command::new(&installed).arg("--version").output()?;
         assert!(ver.status.success());
         assert_eq!(
             String::from_utf8(ver.stdout)?.trim(),
-            format!("tracevault {}", fx.version)
+            format!("docket {}", fx.version)
         );
 
         let out2 = run_harness_with_shell(
             shell,
             fx.tmp.path(),
             &mock_ps51_err,
-            &[("TRACEVAULT_VERSION", &fx.tag)],
+            &[("DOCKET_VERSION", &fx.tag)],
             Some(&install_dir),
             None,
         )?;
@@ -320,8 +320,8 @@ fn install_ps1_enforces_attestation_and_tag_guards() -> TestResult {
         fx.tmp.path(),
         &mock_ok,
         &[
-            ("TRACEVAULT_VERSION", &fx.tag),
-            ("TRACEVAULT_VERIFY_ATTESTATION", "1"),
+            ("DOCKET_VERSION", &fx.tag),
+            ("DOCKET_VERIFY_ATTESTATION", "1"),
         ],
         Some(&fx.tmp.path().join("att-ok-bin")),
         Some(&gh_ok_dir),
@@ -337,8 +337,8 @@ fn install_ps1_enforces_attestation_and_tag_guards() -> TestResult {
         fx.tmp.path(),
         &mock_ok,
         &[
-            ("TRACEVAULT_VERSION", &fx.tag),
-            ("TRACEVAULT_VERIFY_ATTESTATION", "1"),
+            ("DOCKET_VERSION", &fx.tag),
+            ("DOCKET_VERIFY_ATTESTATION", "1"),
         ],
         Some(&fx.tmp.path().join("att-fail-bin")),
         Some(&gh_fail_dir),
@@ -348,7 +348,7 @@ fn install_ps1_enforces_attestation_and_tag_guards() -> TestResult {
         !fx.tmp
             .path()
             .join("att-fail-bin")
-            .join("tracevault.exe")
+            .join("docket.exe")
             .exists()
     );
 
@@ -357,7 +357,7 @@ fn install_ps1_enforces_attestation_and_tag_guards() -> TestResult {
             fx.primary_shell,
             fx.tmp.path(),
             &mock_ok,
-            &[("TRACEVAULT_VERSION", bad_tag)],
+            &[("DOCKET_VERSION", bad_tag)],
             Some(&fx.tmp.path().join("bad-tag-bin")),
             None,
         )?;
@@ -377,14 +377,14 @@ fn install_ps1_enforces_redirect_and_http_error_guards() -> TestResult {
         (
             "http-bin",
             format!(
-                "http://github.com/by-New-Machine/tracevault/releases/tag/{}",
+                "http://github.com/by-New-Machine/docket/releases/tag/{}",
                 fx.tag
             ),
         ),
         (
             "evil-host-bin",
             format!(
-                "https://evil.example/by-New-Machine/tracevault/releases/tag/{}",
+                "https://evil.example/by-New-Machine/docket/releases/tag/{}",
                 fx.tag
             ),
         ),
@@ -411,7 +411,7 @@ fn install_ps1_enforces_redirect_and_http_error_guards() -> TestResult {
         fx.primary_shell,
         fx.tmp.path(),
         mock_http_error,
-        &[("TRACEVAULT_VERSION", &fx.tag)],
+        &[("DOCKET_VERSION", &fx.tag)],
         Some(&fx.tmp.path().join("http-404-bin")),
         None,
     )?;
@@ -426,7 +426,7 @@ fn install_ps1_enforces_redirect_and_http_error_guards() -> TestResult {
 fn install_ps1_rejects_bad_checksums_archives_and_version_mismatch() -> TestResult {
     let fx = InstallFixture::new()?;
     let redirect = format!(
-        "https://github.com/by-New-Machine/tracevault/releases/tag/{}",
+        "https://github.com/by-New-Machine/docket/releases/tag/{}",
         fx.tag
     );
 
@@ -434,7 +434,7 @@ fn install_ps1_rejects_bad_checksums_archives_and_version_mismatch() -> TestResu
         (
             "missing-sha-bin",
             format!(
-                "{}  tracevault-{}-x86_64-unknown-linux-gnu.tar.gz\n",
+                "{}  docket-{}-x86_64-unknown-linux-gnu.tar.gz\n",
                 fx.sha, fx.tag
             ),
         ),
@@ -458,12 +458,12 @@ fn install_ps1_rejects_bad_checksums_archives_and_version_mismatch() -> TestResu
             fx.primary_shell,
             fx.tmp.path(),
             &mock,
-            &[("TRACEVAULT_VERSION", &fx.tag)],
+            &[("DOCKET_VERSION", &fx.tag)],
             Some(&out_dir),
             None,
         )?;
         assert!(!res.status.success(), "expected refusal for {label}");
-        assert!(!out_dir.join("tracevault.exe").exists());
+        assert!(!out_dir.join("docket.exe").exists());
     }
 
     for (label, extra_name) in [
@@ -486,20 +486,20 @@ fn install_ps1_rejects_bad_checksums_archives_and_version_mismatch() -> TestResu
             fx.primary_shell,
             fx.tmp.path(),
             &mock,
-            &[("TRACEVAULT_VERSION", &fx.tag)],
+            &[("DOCKET_VERSION", &fx.tag)],
             Some(&out_dir),
             None,
         )?;
         assert!(!res.status.success(), "expected refusal for {label}");
-        assert!(!out_dir.join("tracevault.exe").exists());
+        assert!(!out_dir.join("docket.exe").exists());
     }
 
     let wrong_tag = "v9.9.9";
-    let wrong_name = format!("tracevault-{wrong_tag}-x86_64-pc-windows-msvc.zip");
+    let wrong_name = format!("docket-{wrong_tag}-x86_64-pc-windows-msvc.zip");
     let wrong_sums = fx.tmp.path().join("WRONGSUMS.txt");
     fs::write(&wrong_sums, format!("{}  {wrong_name}\n", fx.sha))?;
     let mock_wrong_ver = mock_web_request(
-        &format!("https://github.com/by-New-Machine/tracevault/releases/tag/{wrong_tag}"),
+        &format!("https://github.com/by-New-Machine/docket/releases/tag/{wrong_tag}"),
         &fx.zip_path,
         &wrong_sums,
         false,
@@ -508,11 +508,68 @@ fn install_ps1_rejects_bad_checksums_archives_and_version_mismatch() -> TestResu
         fx.primary_shell,
         fx.tmp.path(),
         &mock_wrong_ver,
-        &[("TRACEVAULT_VERSION", wrong_tag)],
+        &[("DOCKET_VERSION", wrong_tag)],
         Some(&fx.tmp.path().join("wrong-ver-bin")),
         None,
     )?;
     assert!(!res.status.success());
+    Ok(())
+}
+
+#[test]
+fn install_ps1_rejects_non_regular_zip_entries() -> TestResult {
+    let fx = InstallFixture::new()?;
+    let redirect = format!(
+        "https://github.com/by-New-Machine/docket/releases/tag/{}",
+        fx.tag
+    );
+    for (label, attr_expr) in [
+        ("fifo-entry", "(0x1000 -shl 16)"),
+        ("dos-dir-entry", "0x10"),
+    ] {
+        let bad_zip = fx.tmp.path().join(format!("{label}.zip"));
+        let ps = format!(
+            "Add-Type -AssemblyName System.IO.Compression.FileSystem\n\
+             $z = [System.IO.Compression.ZipFile]::Open('{}', [System.IO.Compression.ZipArchiveMode]::Create)\n\
+             try {{\n\
+               $e = [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, '{}', 'docket.exe')\n\
+               $e.ExternalAttributes = {attr_expr}\n\
+             }} finally {{ $z.Dispose() }}\n\
+             $sha = [System.Security.Cryptography.SHA256]::Create()\n\
+             $fs = [System.IO.File]::OpenRead('{}')\n\
+             try {{ [System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant() }} finally {{ $fs.Dispose(); $sha.Dispose() }}\n",
+            bad_zip.display().to_string().replace('\'', "''"),
+            fx.bin.display().to_string().replace('\'', "''"),
+            bad_zip.display().to_string().replace('\'', "''"),
+        );
+        let helper = fx.tmp.path().join(format!("mk-{label}.ps1"));
+        fs::write(&helper, ps)?;
+        let out = Command::new(fx.primary_shell)
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &helper.to_string_lossy(),
+            ])
+            .output()?;
+        assert!(out.status.success());
+        let bad_sha = String::from_utf8(out.stdout)?.trim().to_owned();
+        let bad_sums = fx.tmp.path().join(format!("{label}-SUMS.txt"));
+        fs::write(&bad_sums, format!("{bad_sha}  {}\n", fx.archive_name))?;
+        let mock = mock_web_request(&redirect, &bad_zip, &bad_sums, false);
+        let out_dir = fx.tmp.path().join(format!("{label}-bin"));
+        let res = run_harness_with_shell(
+            fx.primary_shell,
+            fx.tmp.path(),
+            &mock,
+            &[("DOCKET_VERSION", &fx.tag)],
+            Some(&out_dir),
+            None,
+        )?;
+        assert!(!res.status.success(), "expected refusal for {label}");
+        assert!(!out_dir.join("docket.exe").exists());
+    }
     Ok(())
 }
 
@@ -534,10 +591,7 @@ fn install_ps1_rejects_unsafe_install_dirs_and_junctions() -> TestResult {
             fx.primary_shell,
             fx.tmp.path(),
             &mock_ok,
-            &[
-                ("TRACEVAULT_VERSION", &fx.tag),
-                ("TRACEVAULT_INSTALL_DIR", bad_dir),
-            ],
+            &[("DOCKET_VERSION", &fx.tag), ("DOCKET_INSTALL_DIR", bad_dir)],
             None,
             None,
         )?;
@@ -564,7 +618,7 @@ fn install_ps1_rejects_unsafe_install_dirs_and_junctions() -> TestResult {
         fx.primary_shell,
         fx.tmp.path(),
         &mock_ok,
-        &[("TRACEVAULT_VERSION", &fx.tag)],
+        &[("DOCKET_VERSION", &fx.tag)],
         Some(&junc_dir.join("bin")),
         None,
     )?;
@@ -572,6 +626,6 @@ fn install_ps1_rejects_unsafe_install_dirs_and_junctions() -> TestResult {
         !res.status.success(),
         "expected refusal for junction ancestor"
     );
-    assert!(!real_target.join("bin").join("tracevault.exe").exists());
+    assert!(!real_target.join("bin").join("docket.exe").exists());
     Ok(())
 }

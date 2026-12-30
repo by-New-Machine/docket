@@ -21,11 +21,11 @@ async fn end_to_end_cli_pipeline_collect_upload_read_doctor_gc_and_headless_tui(
     let t3_db = fixture.join("inputs/t3/statev2.sqlite");
     let codex_dir = fixture.join("inputs/codex");
 
-    let init = run_from_args(["tracevault", "--vault-home", &home_s, "--json", "init"]).await;
+    let init = run_from_args(["docket", "--vault-home", &home_s, "--json", "init"]).await;
     assert_eq!(init.exit_code, 0, "stderr: {}", init.stderr);
 
     let collect = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         &home_s,
         "--json",
@@ -49,7 +49,7 @@ async fn end_to_end_cli_pipeline_collect_upload_read_doctor_gc_and_headless_tui(
     assert_eq!(col_val["blobs"], 1);
 
     let upload = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         &home_s,
         "--json",
@@ -62,7 +62,7 @@ async fn end_to_end_cli_pipeline_collect_upload_read_doctor_gc_and_headless_tui(
     assert_eq!(up_val["verified_objects"], 5);
 
     let scrub = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         &home_s,
         "--json",
@@ -72,13 +72,13 @@ async fn end_to_end_cli_pipeline_collect_upload_read_doctor_gc_and_headless_tui(
     .await;
     assert_eq!(scrub.exit_code, 0, "stderr: {}", scrub.stderr);
 
-    let doctor = run_from_args(["tracevault", "--vault-home", &home_s, "--json", "doctor"]).await;
+    let doctor = run_from_args(["docket", "--vault-home", &home_s, "--json", "doctor"]).await;
     assert_eq!(doctor.exit_code, 0, "stdout: {}", doctor.stdout);
     let doc_val: Value = serde_json::from_str(&doctor.stdout)?;
     assert_eq!(doc_val["healthy"], true);
 
     let search = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         &home_s,
         "--json",
@@ -98,7 +98,7 @@ async fn end_to_end_cli_pipeline_collect_upload_read_doctor_gc_and_headless_tui(
 
 async fn verify_reads_and_gc(home_s: &str) -> TestResult {
     let read_miss = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         home_s,
         "--json",
@@ -113,7 +113,7 @@ async fn verify_reads_and_gc(home_s: &str) -> TestResult {
     assert_eq!(miss_json["fetch_source"], "vault_object");
 
     let read_hit = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         home_s,
         "--json",
@@ -128,7 +128,7 @@ async fn verify_reads_and_gc(home_s: &str) -> TestResult {
     assert_eq!(hit_json["fetch_source"], "cache_hit");
 
     let read_blob = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         home_s,
         "read",
@@ -144,7 +144,7 @@ async fn verify_reads_and_gc(home_s: &str) -> TestResult {
     assert!(read_blob.stdout.contains("<untrusted_case_data "));
 
     let gc_dry = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         home_s,
         "--json",
@@ -158,10 +158,10 @@ async fn verify_reads_and_gc(home_s: &str) -> TestResult {
     assert_eq!(gc_val["reclaimable_bytes"], 0);
     assert_eq!(gc_val["candidate_count"], 2);
 
-    let gc_no_flag = run_from_args(["tracevault", "--vault-home", home_s, "gc"]).await;
+    let gc_no_flag = run_from_args(["docket", "--vault-home", home_s, "gc"]).await;
     assert_eq!(gc_no_flag.exit_code, 0);
 
-    let gc_exec = run_from_args(["tracevault", "--vault-home", home_s, "gc", "--execute"]).await;
+    let gc_exec = run_from_args(["docket", "--vault-home", home_s, "gc", "--execute"]).await;
     assert_eq!(gc_exec.exit_code, 2);
     Ok(())
 }

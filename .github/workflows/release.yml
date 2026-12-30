@@ -118,14 +118,14 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: |
           export LC_ALL=C
-          nm -C "target/$TARGET/release/tracevault" | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
-          strings "target/$TARGET/release/tracevault" | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
-          nm -C "target/$TARGET/release/tracevaultd" | awk '
-            /tv_daemon|tracevaultd/ { found = 1 }
+          nm -C "target/$TARGET/release/docket" | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
+          strings "target/$TARGET/release/docket" | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
+          nm -C "target/$TARGET/release/docketd" | awk '
+            /tv_daemon|docketd/ { found = 1 }
             /RawKeyRing|raw\.agekey/ { bad = 1 }
             END { exit bad || !found }
           '
-          strings "target/$TARGET/release/tracevaultd" | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
+          strings "target/$TARGET/release/docketd" | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
       - name: Verify the CLI control and inspect Windows PE/PDB daemon isolation
         if: matrix.os == 'windows-latest'
         shell: pwsh
@@ -171,24 +171,24 @@ jobs:
                       return True
               return False
 
-          cli_exe, cli_pdb = check_files("tracevault")
-          daemon_exe, daemon_pdb = check_files("tracevaultd")
+          cli_exe, cli_pdb = check_files("docket")
+          daemon_exe, daemon_pdb = check_files("docketd")
 
           cli_syms = dump_pdb(cli_pdb)
           cli_bytes = cli_exe.read_bytes()
           if "RawKeyRing" not in cli_syms:
-              raise SystemExit("CLI control failed: RawKeyRing missing from tracevault.pdb")
+              raise SystemExit("CLI control failed: RawKeyRing missing from docket.pdb")
           if not contains_any(cli_bytes, ["raw.agekey"], ci=True):
-              raise SystemExit("CLI control failed: raw.agekey missing from tracevault.exe")
+              raise SystemExit("CLI control failed: raw.agekey missing from docket.exe")
 
           daemon_syms = dump_pdb(daemon_pdb)
           daemon_exe_bytes = daemon_exe.read_bytes()
           daemon_pdb_bytes = daemon_pdb.read_bytes()
-          if "tv_daemon" not in daemon_syms and "tracevaultd" not in daemon_syms:
-              raise SystemExit("Daemon check inconclusive: tv_daemon/tracevaultd missing from tracevaultd.pdb")
+          if "tv_daemon" not in daemon_syms and "docketd" not in daemon_syms:
+              raise SystemExit("Daemon check inconclusive: tv_daemon/docketd missing from docketd.pdb")
           if "RawKeyRing" in daemon_syms or "raw.agekey" in daemon_syms.lower():
-              raise SystemExit("Isolation violation: raw-custody symbol found in tracevaultd.pdb")
-          for label, blob in (("tracevaultd.exe", daemon_exe_bytes), ("tracevaultd.pdb", daemon_pdb_bytes)):
+              raise SystemExit("Isolation violation: raw-custody symbol found in docketd.pdb")
+          for label, blob in (("docketd.exe", daemon_exe_bytes), ("docketd.pdb", daemon_pdb_bytes)):
               if contains_any(blob, ["RawKeyRing"], ci=False) or contains_any(blob, ["raw.agekey"], ci=True):
                   raise SystemExit(f"Isolation violation: raw-custody marker found in {label}")
           print("Windows PE/PDB isolation OK")
@@ -198,7 +198,7 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: |
           mkdir "$RUNNER_TEMP/archives"
-          for binary in tracevault tracevaultd; do
+          for binary in docket docketd; do
             file="target/$TARGET/release/$binary"
             strip "$file"
             version=$("$file" --version | tr -d '\r')
@@ -217,7 +217,7 @@ jobs:
           $archives = Join-Path $env:RUNNER_TEMP 'archives'
           [void][System.IO.Directory]::CreateDirectory($archives)
           $expectedSuffix = " $($env:GITHUB_REF_NAME.Substring(1))"
-          foreach ($binary in @('tracevault', 'tracevaultd')) {
+          foreach ($binary in @('docket', 'docketd')) {
             $exe = Join-Path "target\$($env:TARGET)\release" "$binary.exe"
             $ver = (& $exe --version | Out-String).Trim()
             if ($LASTEXITCODE -ne 0 -or -not $ver.EndsWith($expectedSuffix, [System.StringComparison]::Ordinal)) {
@@ -233,7 +233,7 @@ jobs:
           target = os.environ["TARGET"]
           archives = Path(os.environ["RUNNER_TEMP"]) / "archives"
           rel = Path("target") / target / "release"
-          for binary in ("tracevault", "tracevaultd"):
+          for binary in ("docket", "docketd"):
               exe = rel / f"{binary}.exe"
               out = archives / f"{binary}-{tag}-{target}.zip"
               with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -346,11 +346,11 @@ jobs:
           archives = {
               f"{binary}-{tag}-{target}.tar.gz"
               for target in tar_targets
-              for binary in ("tracevault", "tracevaultd")
+              for binary in ("docket", "docketd")
           } | {
               f"{binary}-{tag}-{target}.zip"
               for target in zip_targets
-              for binary in ("tracevault", "tracevaultd")
+              for binary in ("docket", "docketd")
           }
           if {path.name for path in dist.iterdir()} != archives:
               raise SystemExit("Missing or unexpected release artifacts")
@@ -363,22 +363,22 @@ jobs:
                   sums[name] = hashlib.file_digest(stream, "sha256").hexdigest()
           (dist / "SHA256SUMS.txt").write_text("".join(f"{sha}  {name}\n" for name, sha in sums.items()))
 
-          formula = Path("packaging/homebrew/tracevault.rb.tmpl").read_text()
+          formula = Path("packaging/homebrew/docket.rb.tmpl").read_text()
           formula = formula.replace("@@REPOSITORY@@", os.environ["GITHUB_REPOSITORY"])
           formula = formula.replace("@@TAG@@", tag).replace("@@VERSION@@", tag[1:])
           for platform, target in homebrew_platforms.items():
-              checksum = sums[f"tracevault-{tag}-{target}.tar.gz"]
+              checksum = sums[f"docket-{tag}-{target}.tar.gz"]
               formula = formula.replace(f"@@SHA256_{platform}@@", checksum)
           if "@@" in formula:
               raise SystemExit("Unresolved Homebrew placeholder")
-          (dist / "tracevault.rb").write_text(formula)
-      - run: ruby -c dist/tracevault.rb
+          (dist / "docket.rb").write_text(formula)
+      - run: ruby -c dist/docket.rb
       - name: Generate CycloneDX SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: cyclonedx-json
-          output-file: dist/tracevault-${{ github.ref_name }}.cdx.json
+          output-file: dist/docket-${{ github.ref_name }}.cdx.json
           upload-artifact: false
           upload-release-assets: false
       - name: Verify SBOM and append checksum
@@ -390,7 +390,7 @@ jobs:
           from pathlib import Path
 
           tag = os.environ["GITHUB_REF_NAME"]
-          sbom_name = f"tracevault-{tag}.cdx.json"
+          sbom_name = f"docket-{tag}.cdx.json"
           sbom_path = Path("dist") / sbom_name
           if not sbom_path.is_file() or sbom_path.is_symlink() or not sbom_path.stat().st_size:
               raise SystemExit(f"Missing or empty SBOM: {sbom_path}")
@@ -420,7 +420,7 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
-            ./*.tar.gz ./*.zip ./*.cdx.json SHA256SUMS.txt tracevault.rb
+            ./*.tar.gz ./*.zip ./*.cdx.json SHA256SUMS.txt docket.rb
 
   container:
     needs: publish
@@ -439,10 +439,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Build and push tracevaultd
+      - name: Build and push docketd
         id: image
         run: |
-          name="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/tracevaultd"
+          name="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/docketd"
           metadata="$RUNNER_TEMP/image.json"
           docker buildx build --file deploy/Dockerfile --push --provenance=false \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \

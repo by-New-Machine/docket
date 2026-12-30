@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A read-only TraceVault adapter for one synthetic coding session."""
+"""A read-only Docket adapter for one synthetic coding session."""
 
 import json
 import sys
@@ -63,7 +63,7 @@ def main(args):
     elif len(args) == 2 and args[0] == "load":
         sys.exit("Unknown session. Run discover to list available sessions.")
     else:
-        sys.exit("Usage: tracevault-adapter-sample discover | load <native_id>")
+        sys.exit("Usage: docket-adapter-sample discover | load <native_id>")
 
 
 if __name__ == "__main__":

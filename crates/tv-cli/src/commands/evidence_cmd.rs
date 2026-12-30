@@ -267,9 +267,10 @@ async fn summary(
     path: Option<PathBuf>,
     as_json: bool,
 ) -> CommandResult {
-    let data = store.current.as_ref().ok_or_else(|| {
-        failure("no local evidence, run tracevault evidence migrate --apply first")
-    })?;
+    let data = store
+        .current
+        .as_ref()
+        .ok_or_else(|| failure("no local evidence, run docket evidence migrate --apply first"))?;
     let (set, assertions) = assessments(path)?;
     let mut totals = Totals::new(source.total);
     let mut decisions = Decisions::default();

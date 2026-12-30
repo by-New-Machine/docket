@@ -144,7 +144,7 @@ if command -v shellcheck >/dev/null 2>&1; then
 else
   warn_skip shellcheck
 fi
-sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/tracevault.rb.tmpl | ruby -c >/dev/null
+sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/docket.rb.tmpl | ruby -c >/dev/null
 ruby -ryaml -e 'Dir[".github/{workflows,actions/*}/*.yml", ".dive-ci"].each { |f| YAML.load_file(f) }'
 if command -v actionlint >/dev/null 2>&1; then
   actionlint .github/workflows/*.yml
@@ -171,13 +171,13 @@ fi
 
 if command -v duckdb >/dev/null 2>&1; then
   step "Independent DuckDB Parquet export verification"
-  cargo build --locked -p tv-cli --bin tracevault
+  cargo build --locked -p tv-cli --bin docket
   python3 - <<'PY'
 import json, os, subprocess, tempfile
 from pathlib import Path
 
 root = Path(".").resolve()
-cli = root / "target" / "debug" / "tracevault"
+cli = root / "target" / "debug" / "docket"
 inputs = root / "fixtures" / "t3-codex-basic" / "inputs"
 
 with tempfile.TemporaryDirectory(prefix="tv-duckdb-") as td:
@@ -239,10 +239,10 @@ if [[ "$MODE" == "deep" ]]; then
   done
   CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p tv-cli
   CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p tv-daemon
-  LC_ALL=C nm -C target/release/tracevault | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
-  LC_ALL=C strings target/release/tracevault | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
-  LC_ALL=C nm -C target/release/tracevaultd | awk '/tv_daemon|tracevaultd/ { found = 1 } /RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !found }'
-  LC_ALL=C strings target/release/tracevaultd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
+  LC_ALL=C nm -C target/release/docket | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
+  LC_ALL=C strings target/release/docket | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
+  LC_ALL=C nm -C target/release/docketd | awk '/tv_daemon|docketd/ { found = 1 } /RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !found }'
+  LC_ALL=C strings target/release/docketd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
 
   if command -v cargo-llvm-cov >/dev/null 2>&1; then
     step "Deep assurance: workspace coverage summary"
@@ -264,13 +264,13 @@ if [[ "$MODE" == "deep" ]]; then
     warn_skip semgrep
   fi
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    step "Deep assurance: tracevaultd container smoke test"
-    docker buildx build --file deploy/Dockerfile --load --tag tracevaultd:ci .
-    docker run --rm tracevaultd:ci --version
-    "$ROOT/scripts/container-smoke.sh" tracevaultd:ci
+    step "Deep assurance: docketd container smoke test"
+    docker buildx build --file deploy/Dockerfile --load --tag docketd:ci .
+    docker run --rm docketd:ci --version
+    "$ROOT/scripts/container-smoke.sh" docketd:ci
     if command -v dive >/dev/null 2>&1; then
-      step "Deep assurance: tracevaultd container efficiency (dive)"
-      dive --ci --ci-config .dive-ci tracevaultd:ci
+      step "Deep assurance: docketd container efficiency (dive)"
+      dive --ci --ci-config .dive-ci docketd:ci
     else
       warn_skip dive
     fi
@@ -279,4 +279,4 @@ if [[ "$MODE" == "deep" ]]; then
   fi
 fi
 
-printf '\nALL TRACEVAULT CHECKS PASSED (%s)\n' "$MODE"
+printf '\nALL DOCKET CHECKS PASSED (%s)\n' "$MODE"

@@ -24,7 +24,7 @@ fn corrupt_one_sanitized_object(home: &std::path::Path) -> TestResult {
 
 async fn upload_nda(home: &str, id: &str) {
     let output = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         home,
         "--json",
@@ -63,7 +63,7 @@ async fn cli_enforces_repo_policy_exclusive_flags_corrupt_cas_recovery_and_tampe
     )?;
 
     let both_sources = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         &home_s,
         "collect",
@@ -76,7 +76,7 @@ async fn cli_enforces_repo_policy_exclusive_flags_corrupt_cas_recovery_and_tampe
     assert_eq!(both_sources.exit_code, 2);
 
     let collect_nda = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         &home_s,
         "--json",
@@ -102,12 +102,11 @@ async fn cli_enforces_repo_policy_exclusive_flags_corrupt_cas_recovery_and_tampe
     upload_nda(&home_s, &nda_cid).await;
     corrupt_one_sanitized_object(&home)?;
 
-    let scrub_fail =
-        run_from_args(["tracevault", "--vault-home", &home_s, "scrub", &nda_cid]).await;
+    let scrub_fail = run_from_args(["docket", "--vault-home", &home_s, "scrub", &nda_cid]).await;
     assert_ne!(scrub_fail.exit_code, 0);
 
     upload_nda(&home_s, &nda_cid).await;
-    let scrub_ok = run_from_args(["tracevault", "--vault-home", &home_s, "scrub", &nda_cid]).await;
+    let scrub_ok = run_from_args(["docket", "--vault-home", &home_s, "scrub", &nda_cid]).await;
     assert_eq!(scrub_ok.exit_code, 0, "stderr: {}", scrub_ok.stderr);
 
     let ref_path = home
@@ -119,28 +118,19 @@ async fn cli_enforces_repo_policy_exclusive_flags_corrupt_cas_recovery_and_tampe
     fs::write(&ref_path, fake_ct)?;
 
     let scrub_tampered =
-        run_from_args(["tracevault", "--vault-home", &home_s, "scrub", &nda_cid]).await;
+        run_from_args(["docket", "--vault-home", &home_s, "scrub", &nda_cid]).await;
     assert_ne!(scrub_tampered.exit_code, 0);
     assert!(scrub_tampered.stderr.contains("sha256 mismatch"));
 
-    let read_nda = run_from_args(["tracevault", "--vault-home", &home_s, "read", &nda_cid]).await;
+    let read_nda = run_from_args(["docket", "--vault-home", &home_s, "read", &nda_cid]).await;
     assert_ne!(read_nda.exit_code, 0);
     Ok(())
 }
 
 async fn populate_cache(home: &str, id: &str) {
-    let upload = run_from_args(["tracevault", "--vault-home", home, "upload-and-verify", id]).await;
+    let upload = run_from_args(["docket", "--vault-home", home, "upload-and-verify", id]).await;
     assert_eq!(upload.exit_code, 0, "stderr: {}", upload.stderr);
-    let read = run_from_args([
-        "tracevault",
-        "--vault-home",
-        home,
-        "read",
-        id,
-        "--view",
-        "card",
-    ])
-    .await;
+    let read = run_from_args(["docket", "--vault-home", home, "read", id, "--view", "card"]).await;
     assert_eq!(read.exit_code, 0, "stderr: {}", read.stderr);
 }
 
@@ -151,7 +141,7 @@ async fn collect_escalation_purges_cache_and_upload_rejects_intermediate_staging
     let home = tmp.path().join("vault-home");
     let home_s = home.to_string_lossy().into_owned();
     assert_eq!(
-        run_from_args(["tracevault", "--vault-home", &home_s, "init"])
+        run_from_args(["docket", "--vault-home", &home_s, "init"])
             .await
             .exit_code,
         0
@@ -164,7 +154,7 @@ async fn collect_escalation_purges_cache_and_upload_rejects_intermediate_staging
         "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-12-03T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Cache purge check\"}}\n",
     )?;
     let c1 = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         &home_s,
         "--json",
@@ -186,7 +176,7 @@ async fn collect_escalation_purges_cache_and_upload_rejects_intermediate_staging
     assert!(home.join("cache").join(&cid).exists());
 
     let c2 = run_from_args([
-        "tracevault",
+        "docket",
         "--vault-home",
         &home_s,
         "collect",
@@ -208,7 +198,7 @@ async fn collect_escalation_purges_cache_and_upload_rejects_intermediate_staging
         fs::rename(&case_stage, &moved_stage)?;
         std::os::unix::fs::symlink(&moved_stage, &case_stage)?;
         let up_symlink = run_from_args([
-            "tracevault",
+            "docket",
             "--vault-home",
             &home_s,
             "upload-and-verify",
@@ -229,8 +219,7 @@ async fn doctor_and_init_reject_uninitialized_broad_perms_corrupt_meta_and_dupli
     let tmp = TempDir::new()?;
     let uninit = tmp.path().join("uninitialized-home");
     let uninit_s = uninit.to_string_lossy().into_owned();
-    let doc_uninit =
-        run_from_args(["tracevault", "--vault-home", &uninit_s, "--json", "doctor"]).await;
+    let doc_uninit = run_from_args(["docket", "--vault-home", &uninit_s, "--json", "doctor"]).await;
     assert_ne!(doc_uninit.exit_code, 0);
     assert!(!uninit.exists());
     let doc_report: serde_json::Value = serde_json::from_str(&doc_uninit.stdout)?;
@@ -253,7 +242,7 @@ async fn doctor_and_init_reject_uninitialized_broad_perms_corrupt_meta_and_dupli
     let home = tmp.path().join("vault-home");
     let home_s = home.to_string_lossy().into_owned();
     assert_eq!(
-        run_from_args(["tracevault", "--vault-home", &home_s, "init"])
+        run_from_args(["docket", "--vault-home", &home_s, "init"])
             .await
             .exit_code,
         0
@@ -263,26 +252,26 @@ async fn doctor_and_init_reject_uninitialized_broad_perms_corrupt_meta_and_dupli
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(home.join("keys"), fs::Permissions::from_mode(0o755))?;
         let doc_broad =
-            run_from_args(["tracevault", "--vault-home", &home_s, "--json", "doctor"]).await;
+            run_from_args(["docket", "--vault-home", &home_s, "--json", "doctor"]).await;
         assert_ne!(doc_broad.exit_code, 0);
     }
 
     let bad_meta = tmp.path().join("bad-meta-home");
     let bad_meta_s = bad_meta.to_string_lossy().into_owned();
     assert_eq!(
-        run_from_args(["tracevault", "--vault-home", &bad_meta_s, "init"])
+        run_from_args(["docket", "--vault-home", &bad_meta_s, "init"])
             .await
             .exit_code,
         0
     );
     fs::write(bad_meta.join("vault/vault.meta.json"), b"{corrupt-json")?;
-    let init_corrupt = run_from_args(["tracevault", "--vault-home", &bad_meta_s, "init"]).await;
+    let init_corrupt = run_from_args(["docket", "--vault-home", &bad_meta_s, "init"]).await;
     assert_ne!(init_corrupt.exit_code, 0);
 
     let same_key_home = tmp.path().join("same-key-home");
     let same_key_s = same_key_home.to_string_lossy().into_owned();
     assert_eq!(
-        run_from_args(["tracevault", "--vault-home", &same_key_s, "init"])
+        run_from_args(["docket", "--vault-home", &same_key_s, "init"])
             .await
             .exit_code,
         0
@@ -291,7 +280,7 @@ async fn doctor_and_init_reject_uninitialized_broad_perms_corrupt_meta_and_dupli
         same_key_home.join("keys/sanitized.agekey"),
         same_key_home.join("keys/raw.agekey"),
     )?;
-    let init_dup = run_from_args(["tracevault", "--vault-home", &same_key_s, "init"]).await;
+    let init_dup = run_from_args(["docket", "--vault-home", &same_key_s, "init"]).await;
     assert_ne!(init_dup.exit_code, 0);
     Ok(())
 }

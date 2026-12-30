@@ -1,6 +1,6 @@
-# TraceVault roadmap
+# Docket roadmap
 
-TraceVault's first job is to collect useful work records, store them efficiently and make them easy to find, inspect and reuse. The owner chooses the sources, access rules and how much data stays on the workstation. The same collection can help recover a solution, prepare training and evaluation datasets, or identify improvements to the development environment.
+Docket's first job is to collect useful work records, store them efficiently and make them easy to find, inspect and reuse. The owner chooses the sources, access rules and how much data stays on the workstation. The same collection can help recover a solution, prepare training and evaluation datasets, or identify improvements to the development environment.
 
 This page distinguishes capabilities in this checkout from work still under consideration. See the [changelog](../CHANGELOG.md) for tagged versions and the [walkthrough](../README.md#try-a-synthetic-session) for a reproducible example.
 
@@ -10,11 +10,11 @@ This page distinguishes capabilities in this checkout from work still under cons
 | --- | --- | --- |
 | [Collect](working-with-data.md#choose-a-source) | Six native adapters, explicitly selected plugin inputs, incremental sync and chunked Codex rollouts | Client coverage depends on the available source records. Plugin execution requires supported isolation on macOS or Linux. |
 | [Store and verify](architecture.md#from-session-to-revision) | Separate raw and sanitized key domains, deduplicated objects, verification, replication and verified staging removal | Client originals remain on disk. A copy of the object store lacks keys and the search index. |
-| [Find past work](working-with-data.md#find-a-case-and-open-the-right-revision) | Card and event search, terminal browsing across pages, repository filters, targeted reads and a [bundled agent guide](../skills/tracevault/SKILL.md) | Event indexing is bounded. An older archive can lack event rows. The server requires its own index snapshot for MCP. |
+| [Find past work](working-with-data.md#find-a-case-and-open-the-right-revision) | Card and event search, terminal browsing across pages, repository filters, targeted reads and a [bundled agent guide](../skills/docket/SKILL.md) | Event indexing is bounded. An older archive can lack event rows. The server requires its own index snapshot for MCP. |
 | [Reuse permitted data](working-with-data.md#choose-an-export-format) | Parquet, ATIF v1.6 and v2 outputs, supervised examples, preference pairs, verifiable rewards and benchmark candidates | Redaction needs review. Rewards require a matching [independent assessment](task-evidence.md). External trainer and benchmark compatibility varies. |
 | [Review recurring work](working-with-data.md#analyze-past-work) | Failure clusters, proposal drafts, held-out tag coverage and offline cost estimates | These commands do not execute proposals, measure their causal effect or reconcile provider bills. |
 
-The [improvement library](../crates/tv-improve/src/lib.rs) also contains trajectory comparison, trigger measurement, a simulated driver, protected paths and an evaluation loop. Those library interfaces are distinct from the four `tracevault improve` commands. There is no unattended process that rewrites the owner's environment.
+The [improvement library](../crates/tv-improve/src/lib.rs) also contains trajectory comparison, trigger measurement, a simulated driver, protected paths and an evaluation loop. Those library interfaces are distinct from the four `docket improve` commands. There is no unattended process that rewrites the owner's environment.
 
 ## Priorities for the archive
 

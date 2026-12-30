@@ -10,7 +10,7 @@ use crate::{
     support::{Server, initialize_request},
 };
 
-const DAEMON: &str = env!("CARGO_BIN_EXE_tracevaultd");
+const DAEMON: &str = env!("CARGO_BIN_EXE_docketd");
 const WRITER: &str = "9876543210abcdef9876543210abcdef";
 const LEGACY: &str = "abcdef0123456789abcdef0123456789";
 
@@ -24,7 +24,8 @@ fn daemon(tmp: &TempDir) -> Command {
     let mut command = Command::new(DAEMON);
     command
         .env_remove("RUST_LOG")
-        .env("TRACEVAULTD_TOKEN", LEGACY)
+        .env_remove("TRACEVAULTD_TOKEN")
+        .env("DOCKETD_TOKEN", LEGACY)
         .arg("--vault-home")
         .arg(tmp.path());
     command
@@ -110,7 +111,7 @@ async fn env_tokens_isolate_each_scope_and_legacy_file_allows_both() -> Result {
         let file = token_file(TOKEN)?;
         let mut cmd = daemon(&tmp);
         match flag {
-            "" => cmd.env("TRACEVAULTD_TOKEN", TOKEN),
+            "" => cmd.env("DOCKETD_TOKEN", TOKEN),
             "--auth-token-file" => cmd.arg(flag).arg(file.path()),
             _ => cmd.env("TEST_TOKEN", TOKEN).arg(flag).arg("TEST_TOKEN"),
         };
@@ -141,7 +142,7 @@ fn rejects(cmd: &mut Command, code: i32) -> Result {
     if code == 1 {
         assert_eq!(
             message.trim(),
-            "tracevaultd: invalid bearer token configuration"
+            "docketd: invalid bearer token configuration"
         );
     } else {
         assert!(message.contains("cannot be used with"));
@@ -231,6 +232,7 @@ async fn token_file_limit_includes_line_endings() -> Result {
 async fn probe(addr: std::net::SocketAddr) -> Result<i32> {
     let output = tokio::task::spawn_blocking(move || {
         Command::new(DAEMON)
+            .env_remove("DOCKETD_TOKEN")
             .env_remove("TRACEVAULTD_TOKEN")
             .args(["healthcheck", "--timeout-secs", "2", "--url"])
             .arg(format!("http://{addr}/healthz"))
@@ -251,5 +253,123 @@ async fn healthcheck_reports_live_and_closed_ports_without_credentials() -> Resu
     let closed = TcpSocket::new_v4()?;
     closed.bind("127.0.0.1:0".parse()?)?;
     assert_eq!(probe(closed.local_addr()?).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_legacy_token_prefers_docketd_token_and_falls_back_only_when_unset() -> Result {
+    let tmp = TempDir::new()?;
+    seed(&config(&tmp)?)?;
+
+    // Fallback to TRACEVAULTD_TOKEN succeeds when DOCKETD_TOKEN is unset.
+    let mut fallback_cmd = daemon(&tmp);
+    fallback_cmd
+        .env_remove("DOCKETD_TOKEN")
+        .env("TRACEVAULTD_TOKEN", TOKEN);
+    let (server, _) = Server::launch(&mut fallback_cmd)?;
+    assert_eq!(server.request("GET", "/v1/refs", b"").await?.status, 200);
+    drop(server);
+
+    // Invalid DOCKETD_TOKEN must fail closed even if TRACEVAULTD_TOKEN is valid.
+    rejects(
+        daemon(&tmp)
+            .env("DOCKETD_TOKEN", "too-short")
+            .env("TRACEVAULTD_TOKEN", TOKEN),
+        1,
+    )?;
+
+    // Explicit --auth-token-env must never fall back to legacy tokens.
+    rejects(
+        daemon(&tmp)
+            .env("DOCKETD_TOKEN", TOKEN)
+            .env("TRACEVAULTD_TOKEN", TOKEN)
+            .env_remove("CUSTOM_MISSING_TOKEN")
+            .args(["--auth-token-env", "CUSTOM_MISSING_TOKEN"]),
+        1,
+    )?;
+
+    // Binary --version identifies docketd.
+    let ver = Command::new(DAEMON).arg("--version").output()?;
+    assert!(ver.status.success());
+    assert!(
+        String::from_utf8(ver.stdout)?.starts_with("docketd "),
+        "expected docketd --version prefix"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn default_home_prefers_docket_falls_back_to_tracevault_and_rejects_symlinks() -> Result {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tv_daemon::DaemonConfig;
+
+    let tmp = TempDir::new()?;
+    let share = tmp.path().join(".local").join("share");
+    let primary = share.join("docket");
+    let legacy = share.join("tracevault");
+    fs::create_dir_all(&legacy)?;
+    seed(&DaemonConfig::new(legacy.clone(), TOKEN.into()))?;
+
+    let default_cmd = || {
+        let mut cmd = Command::new(DAEMON);
+        cmd.env("HOME", tmp.path())
+            .env("DOCKETD_TOKEN", TOKEN)
+            .env_remove("RUST_LOG")
+            .env_remove("DOCKET_HOME")
+            .env_remove("TRACEVAULT_HOME")
+            .env_remove("CASE_VAULT_HOME")
+            .env_remove("TRACEVAULTD_TOKEN");
+        cmd
+    };
+
+    // 1. Falls back to existing ~/.local/share/tracevault without creating ~/.local/share/docket.
+    let mut cmd = default_cmd();
+    let (server, _) = Server::launch(&mut cmd)?;
+    let refs = server.request("GET", "/v1/refs", b"").await?;
+    assert_eq!(refs.status, 200);
+    assert!(String::from_utf8(refs.body)?.contains(CASE));
+    drop(server);
+    assert!(!primary.exists());
+
+    // 2. Prefers ~/.local/share/docket once present.
+    fs::create_dir_all(&primary)?;
+    let mut cmd = default_cmd();
+    let (server, _) = Server::launch(&mut cmd)?;
+    let refs = server.request("GET", "/v1/refs", b"").await?;
+    assert_eq!(refs.status, 200);
+    assert!(!String::from_utf8(refs.body)?.contains(CASE));
+    drop(server);
+
+    let rejects_path = |command: &mut Command| -> Result {
+        let output = command.output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout.as_slice(), b"");
+        assert_eq!(
+            String::from_utf8(output.stderr)?.trim(),
+            "docketd: invalid vault path"
+        );
+        Ok(())
+    };
+
+    // 3. Rejects both existing-target and dangling symlinks at ~/.local/share/docket.
+    let existing_target = tmp.path().join("redirect-target");
+    fs::create_dir_all(&existing_target)?;
+    fs::remove_dir_all(&primary)?;
+    symlink(&existing_target, &primary)?;
+    rejects_path(&mut default_cmd())?;
+    fs::remove_file(&primary)?;
+    symlink(tmp.path().join("missing-target"), &primary)?;
+    rejects_path(&mut default_cmd())?;
+    fs::remove_file(&primary)?;
+
+    // 4. Rejects both existing-target and dangling symlinks at ~/.local/share/tracevault.
+    fs::remove_dir_all(&legacy)?;
+    symlink(&existing_target, &legacy)?;
+    rejects_path(&mut default_cmd())?;
+    fs::remove_file(&legacy)?;
+    symlink(tmp.path().join("missing-target"), &legacy)?;
+    rejects_path(&mut default_cmd())?;
     Ok(())
 }

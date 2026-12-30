@@ -32,42 +32,42 @@ The CLI verifies decrypted objects against the manifest on upload and scrub. Thi
 The [`raw-custody` Cargo feature](crates/tv-vault/Cargo.toml) gates `RawKeyRing`, `AgeRawKeyRing`, and all raw encryption/decryption functions. Only [`tv-cli`](crates/tv-cli/Cargo.toml) enables it. [`tv-daemon`](crates/tv-daemon/Cargo.toml) must **never** compile with `raw-custody`, even when operators omit `raw.agekey` at runtime. CI and release builds also verify that `tv-daemon` never pulls in cloud or SSH transport crates (`russh`, `ssh-key`, `services-sftp`, `services-s3`, `aws-lc`).
 
 > [!IMPORTANT]
-> **Always build `tv-cli` and `tv-daemon` in separate Cargo invocations.** Cargo [unifies dependency features](https://doc.rust-lang.org/cargo/reference/resolver.html#features) across all selected workspace packages in a single build, which can link raw-key code into `tracevaultd`.
+> **Always build `tv-cli` and `tv-daemon` in separate Cargo invocations.** Cargo [unifies dependency features](https://doc.rust-lang.org/cargo/reference/resolver.html#features) across all selected workspace packages in a single build, which can link raw-key code into `docketd`.
 
 ```sh
 cargo build --release --locked -p tv-cli
 cargo build --release --locked -p tv-daemon
 ```
 
-Before stripping, signing, or publishing binaries, verify the [per-package feature trees](CONTRIBUTING.md#verify-release-isolation) and inspect the unstripped `tracevaultd` artifact on a Unix host with `nm -C` and `strings` (using unstripped `tracevault` as the positive control). Any `strip` step must run **only after** `nm -C` verification succeeds:
+Before stripping, signing, or publishing binaries, verify the [per-package feature trees](CONTRIBUTING.md#verify-release-isolation) and inspect the unstripped `docketd` artifact on a Unix host with `nm -C` and `strings` (using unstripped `docket` as the positive control). Any `strip` step must run **only after** `nm -C` verification succeeds:
 
 ```bash
 (
   set -euo pipefail
   export LC_ALL=C
-  nm -C target/release/tracevault | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
-  strings target/release/tracevault | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
-  nm -C target/release/tracevaultd | awk '
-    /tv_daemon|tracevaultd/ { found = 1 }
+  nm -C target/release/docket | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
+  strings target/release/docket | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
+  nm -C target/release/docketd | awk '
+    /tv_daemon|docketd/ { found = 1 }
     /RawKeyRing|raw\.agekey/ { bad = 1 }
     END { exit bad || !found }
   '
-  strings target/release/tracevaultd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
+  strings target/release/docketd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
 )
 ```
 
-A missing symbol table, failed tool, or missing positive control makes the check inconclusive. Any matching symbol or string in `tracevaultd` blocks release. Note that `"raw_custody": false` on `GET /healthz` is a compile-time constant in the router and does **not** prove how a binary was built.
+A missing symbol table, failed tool, or missing positive control makes the check inconclusive. Any matching symbol or string in `docketd` blocks release. Note that `"raw_custody": false` on `GET /healthz` is a compile-time constant in the router and does **not** prove how a binary was built.
 
 ---
 
 ## Release attestation verification
 
-The [current release workflow](.github/workflows/release.yml) prepares separate `tracevault` and `tracevaultd` archives. Its targets are macOS ARM64, Linux ARM64 GNU, Linux x86-64 GNU and musl, and Windows x86-64 MSVC. It checks Windows PE and PDB files before creating ZIPs without debug files. The generated Homebrew formula installs the CLI only, on macOS ARM64 and the two GNU Linux targets.
+The [current release workflow](.github/workflows/release.yml) prepares separate `docket` and `docketd` archives. Its targets are macOS ARM64, Linux ARM64 GNU, Linux x86-64 GNU and musl, and Windows x86-64 MSVC. It checks Windows PE and PDB files before creating ZIPs without debug files. The generated Homebrew formula installs the CLI only, on macOS ARM64 and the two GNU Linux targets.
 
-The workflow generates checksums for archives and a CycloneDX software bill of materials (SBOM). It requests [build attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) for those archives and the SBOM. The checksum list and formula are separate assets. A later job builds and attests a container image by digest. Check what actually published for your tag. For instance, [v0.2.3](https://github.com/by-New-Machine/tracevault/releases/tag/v0.2.3) has no CycloneDX asset.
+The workflow generates checksums for archives and a CycloneDX software bill of materials (SBOM). It requests [build attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) for those archives and the SBOM. The checksum list and formula are separate assets. A later job builds and attests a container image by digest. Check what actually published for your tag. For instance, [v0.2.3](https://github.com/by-New-Machine/tracevault/releases/tag/v0.2.3) (published under the legacy `by-New-Machine/tracevault` repository) has no CycloneDX asset.
 
 > [!IMPORTANT]
-> The [shell installer](install.sh) and [PowerShell installer](install.ps1) use the current repository, [by-New-Machine/tracevault](https://github.com/by-New-Machine/tracevault). Their provenance check is optional. Do not rely on a redirect or on matching version text to establish who published a binary. Stop if the expected identity, tag or digest cannot be verified.
+> The [shell installer](install.sh) and [PowerShell installer](install.ps1) use the current repository, [by-New-Machine/docket](https://github.com/by-New-Machine/docket). Their provenance check is optional. Do not rely on a redirect or on matching version text to establish who published a binary. Stop if the expected identity, tag or digest cannot be verified.
 
 ### Verify one archive
 
@@ -76,8 +76,8 @@ Use a fresh private directory. Download only the intended archive and `SHA256SUM
 ```bash
 (
   set -eu
-  repo=by-New-Machine/tracevault
-  archive="tracevaultd-${tag:?set the verified release tag}-x86_64-unknown-linux-gnu.tar.gz"
+  repo=by-New-Machine/docket
+  archive="docketd-${tag:?set the verified release tag}-x86_64-unknown-linux-gnu.tar.gz"
   gh attestation verify "$archive" --repo "$repo" \
     --signer-workflow "$repo/.github/workflows/release.yml" \
     --source-ref "refs/tags/$tag"
@@ -89,13 +89,13 @@ On macOS, use `shasum -a 256 "$archive"` in the block. Compare all 64 hex digits
 
 ### Verify a container
 
-Use the exact published digest with the intended repository, workflow and tag. For the current workflow the image path is `ghcr.io/by-new-machine/tracevaultd`. The image tag replaces a release tag's `+` with `_`. The workflow does not promise a multi-platform image.
+Use the exact published digest with the intended repository, workflow and tag. For the current workflow the image path is `ghcr.io/by-new-machine/docketd`. The image tag replaces a release tag's `+` with `_`. The workflow does not promise a multi-platform image.
 
 ```bash
 (
   set -eu
-  repo=by-New-Machine/tracevault
-  image="ghcr.io/by-new-machine/tracevaultd@${digest:?set the full sha256 digest}"
+  repo=by-New-Machine/docket
+  image="ghcr.io/by-new-machine/docketd@${digest:?set the full sha256 digest}"
   gh attestation verify "oci://$image" --repo "$repo" \
     --signer-workflow "$repo/.github/workflows/release.yml" \
     --source-ref "refs/tags/${tag:?set the verified release tag}"
@@ -116,11 +116,11 @@ The mode, hard-link and device/inode checks below are Unix-specific. On Windows,
 | :--- | :--- |
 | **Local storage** | [LocalFsVault](crates/tv-vault/src/local_fs.rs) and [filesystem checks](crates/tv-vault/src/fs_guard.rs) back the CLI and daemon. Managed Unix opens can tighten existing directory and file permissions to `0700` and `0600`. Read-only checks can reject overly permissive paths. The implementation checks file identity, rejects links on protected paths and syncs files and parent directories during publication. |
 | **Keys, staging & cache** | [Packager](crates/tv-adapters/src/packager.rs) and [cache](crates/tv-index/src/cache.rs) validate every path component below their root and reject symlinks. Key loaders verify a non-symlink parent directory, reject group/other access on Unix, cap key size at **64 KiB**, and compare `(dev, ino)` of the open file descriptor with the checked entry. Cache accepts `sanitized/` and `distilled/` paths only and checks every read against the indexed digest. |
-| **Verified staging purge** | `tracevault upload-and-verify CASE_ID --purge-staging`, `tracevault sync --source codex --upload --purge-staging`, and `tracevault purge-staging --case-id CASE_ID` ([`staging.rs`](crates/tv-cli/src/commands/staging.rs)) remove staging directories **only** after a revision reaches `RestoredVerified` (or later) and its `manifest.json` SHA-256 and file tree validate with zero unexpected entries, symlinks, or hard links. Omitting `--case-id` from `purge-staging` broadens the scope to all cases. These commands do not remove native sessions. |
+| **Verified staging purge** | `docket upload-and-verify CASE_ID --purge-staging`, `docket sync --source codex --upload --purge-staging`, and `docket purge-staging --case-id CASE_ID` ([`staging.rs`](crates/tv-cli/src/commands/staging.rs)) remove staging directories **only** after a revision reaches `RestoredVerified` (or later) and its `manifest.json` SHA-256 and file tree validate with zero unexpected entries, symlinks, or hard links. Omitting `--case-id` from `purge-staging` broadens the scope to all cases. These commands do not remove native sessions. |
 | **`vault_only` index blanking** | When a case is collected or ratcheted to `vault_only` (`client_nda` or `secret`), [`tv-index`](crates/tv-index/src/sqlite/writer.rs) sets `allow_export = 0`, `title = '[vault_only]'`, `card_json = '{}'`, `error_tags_json = '[]'`, `sanitized_excerpt = ''`, and `parent_session_id = NULL` while deleting the `cases_fts`, `events_fts`, and `event_fts_map` rows (with FTS5 `secure-delete` enabled) in the same SQLite transaction. |
 | **Read-only SQLite snapshots** | [Client adapters](crates/tv-adapters/src/sqlite_snapshot.rs) never issue application writes to source databases. Up to the default **512 MiB** DB+WAL threshold they use a stable private copy or SQLite's online backup API. Larger live WAL databases (with `-shm` and no rollback journal) use a read-only `PRAGMA query_only = ON` MVCC snapshot inside `BEGIN DEFERRED` / `ROLLBACK`. Larger idle databases without sidecars use `?immutable=1` reads and recheck file state (`size`, `mtime`, `inode`) and sidecar absence before and after reading; concurrent mutations fail closed. |
 | **TUI panic safety** | Release builds compile with `panic = "abort"`, so `Drop` alone cannot clean up the terminal. [`tui.rs`](crates/tv-cli/src/tui.rs) installs a `std::panic::set_hook` wrapper (`PanicGuard`) that restores raw mode, alternate screen, and cursor visibility before delegating, and restores the prior hook on normal exit. |
-| **Deletion lock** | `tracevault gc` defaults to read-only dry-run mode (`--dry-run`) and only reports retention candidates and blockers. Actual deletion is locked even after verification and replication: passing `--execute` exits with status `2` and touches neither staging nor native sessions. |
+| **Deletion lock** | `docket gc` defaults to read-only dry-run mode (`--dry-run`) and only reports retention candidates and blockers. Actual deletion is locked even after verification and replication: passing `--execute` exits with status `2` and touches neither staging nor native sessions. |
 
 ---
 
@@ -143,7 +143,7 @@ Treat every string returned from an archived session — tool output, error trac
 | Control | Behavior |
 | :--- | :--- |
 | **Scoped tokens (recommended)** | Configure distinct credentials via `--write-token-env` / `--write-token-file` (authorizes `/v1/*` CAS and replication routes only) and `--mcp-read-token-env` / `--mcp-read-token-file` (authorizes `/mcp` only). Presenting a valid token on the wrong route group returns `403 Forbidden`; configuring identical write and MCP read tokens is rejected at startup. |
-| **Legacy combined token** | When neither scoped token is configured, `--auth-token-env` (default `TRACEVAULTD_TOKEN`) or `--auth-token-file` authorizes both `/v1/*` and `/mcp`. Grant it only to trusted clients. |
+| **Legacy combined token** | When neither scoped token is configured, `--auth-token-env` (default `DOCKETD_TOKEN`, falling back to `TRACEVAULTD_TOKEN` when unset) or `--auth-token-file` authorizes both `/v1/*` and `/mcp`. Grant it only to trusted clients. |
 | **Token files** | [Token loading](crates/tv-daemon/src/auth.rs) rejects files over 4 KiB and strips trailing CR/LF. Tokens must have at least 32 bytes and contain no whitespace or control characters. [Path checks](crates/tv-daemon/src/paths.rs) require regular files. On Unix they must have one link and no group or other permissions. Use `0600` or `0400`. |
 | **Constant-time verification** | Only `GET /healthz` is public. Every other route requires exactly one `Authorization: Bearer <token>` header (exact `Bearer` casing). Auth compares BLAKE3 digests and token lengths in constant time (`401` on invalid/missing credentials), strips `Authorization` before routing, and adds `Cache-Control: no-store`. |
 | **Same-Origin guard** | If an `Origin` header is present, the [router](crates/tv-daemon/src/server.rs) requires a single `http`/`https` origin with root path, no query string, and an authority matching `Host` case-insensitively; mismatches return `403`. |
@@ -151,4 +151,4 @@ Treat every string returned from an archived session — tool output, error trac
 | **Proof cap & key binding** | `PUT /v1/proofs/{case_id}/{revision}` enforces a **64 KiB** limit and valid JSON (reads enforce the same cap). When `sanitized.agekey` is loaded, startup and `PUT /v1/vault/meta` verify that `vault.meta.json`'s `sanitized_recipient` matches the key and `raw_recipient` differs (`409 Conflict` on mismatch). |
 | **Index replacement** | [ReloadingIndex](crates/tv-daemon/src/server/gateway.rs) checks the snapshot for changes around index reads. On Unix it reopens a changed snapshot and rejects inode replacement with a nonempty `-wal` or `-journal`. On Windows it opens the index anew for each read. Supply a standalone snapshot and follow the [replacement procedure](docs/self-hosting.md#enable-read-only-mcp). |
 
-Keep the default `127.0.0.1:8787` bind and terminate TLS at a hardened reverse proxy for remote access. See [Self-hosting](docs/self-hosting.md) and [Privacy and data rights](docs/privacy-and-data-rights.md) before exposing `tracevaultd`.
+Keep the default `127.0.0.1:8787` bind and terminate TLS at a hardened reverse proxy for remote access. See [Self-hosting](docs/self-hosting.md) and [Privacy and data rights](docs/privacy-and-data-rights.md) before exposing `docketd`.

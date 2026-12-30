@@ -120,7 +120,7 @@ fn resolve_addrs(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketA
     let (tx, rx) = mpsc::sync_channel(1);
     let owned_host = host.to_owned();
     std::thread::Builder::new()
-        .name("tracevaultd-healthcheck-dns".into())
+        .name("docketd-healthcheck-dns".into())
         .spawn(move || {
             let result = (owned_host.as_str(), port)
                 .to_socket_addrs()

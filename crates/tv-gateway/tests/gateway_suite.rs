@@ -296,7 +296,7 @@ impl McpClient {
                 }),
             )
             .await?;
-        assert_eq!(init["result"]["serverInfo"]["name"], "tracevault");
+        assert_eq!(init["result"]["serverInfo"]["name"], "docket");
         let instructions = init
             .pointer("/result/instructions")
             .and_then(serde_json::Value::as_str)

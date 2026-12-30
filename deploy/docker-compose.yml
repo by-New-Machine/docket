@@ -1,5 +1,5 @@
 services:
-  tracevaultd:
+  docketd:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -7,14 +7,14 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
     environment:
-      TRACEVAULTD_TOKEN: "${TRACEVAULTD_TOKEN:?set a >=32-byte random token}"
+      DOCKETD_TOKEN: "${DOCKETD_TOKEN:?set a >=32-byte random token}"
     # For scoped tokens, replace environment with these settings and enable secrets below.
     # secrets: [write_token, mcp_read_token]
     # command:
     #   - --bind
     #   - 0.0.0.0:8787
     #   - --vault-home
-    #   - /var/lib/tracevault
+    #   - /var/lib/docket
     #   - --write-token-file
     #   - /run/secrets/write_token
     #   - --mcp-read-token-file
@@ -25,8 +25,8 @@ services:
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     volumes:
-      - primary:/var/lib/tracevault
-      - secondary:/var/lib/tracevault-secondary
+      - primary:/var/lib/docket
+      - secondary:/var/lib/docket-secondary
     restart: unless-stopped
 
 volumes:
@@ -36,6 +36,6 @@ volumes:
 # Compose bind-mounts these files. Use distinct 0400 files owned by UID 10001.
 # secrets:
 #   write_token:
-#     file: /etc/tracevault/write_token
+#     file: /etc/docket/write_token
 #   mcp_read_token:
-#     file: /etc/tracevault/mcp_read_token
+#     file: /etc/docket/mcp_read_token

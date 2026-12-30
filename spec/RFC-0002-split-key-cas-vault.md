@@ -56,6 +56,6 @@ Use the [Rust traits](../crates/tv-vault/src/lib.rs) for signatures and return t
 
 ## 6. Deployment and deferred work
 
-The `tracevault` CLI supports local filesystem storage, a remote HTTP receiver and [configured cloud backends](../crates/tv-cli/src/backend/config.rs) for S3, WebDAV and Google Drive. The `tracevaultd` daemon uses a filesystem primary and can copy to a distinct filesystem secondary. It can serve HTTP MCP with a sanitized key, an authorized read token and a separately supplied SQLite snapshot.
+The `docket` CLI supports local filesystem storage, a remote HTTP receiver and [configured cloud backends](../crates/tv-cli/src/backend/config.rs) for S3, WebDAV and Google Drive. The `docketd` daemon uses a filesystem primary and can copy to a distinct filesystem secondary. It can serve HTTP MCP with a sanitized key, an authorized read token and a separately supplied SQLite snapshot.
 
 Packed revision uploads, an SFTP backend in the CLI and restic migration are draft proposals. They are unavailable as storage selections in this checkout.

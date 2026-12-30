@@ -73,7 +73,7 @@ async fn http_config_resolves_relative_credentials_and_keeps_failures_private() 
         let (server, result) = timeout(Duration::from_secs(8), async {
             tokio::join!(
                 metadata(&listener, status, body),
-                tv_cli::run_from_args(["tracevault", "--vault-home", path, "--json", "init"])
+                tv_cli::run_from_args(["docket", "--vault-home", path, "--json", "init"])
             )
         })
         .await?;

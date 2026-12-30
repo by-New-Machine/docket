@@ -1,8 +1,8 @@
-# TraceVault
+# Docket
 
 Security profiles: core, desktop-cli, infrastructure
 
-Local-first encrypted AI session archive (`tv-cli`, `tv-daemon`, `tv-vault`, `tv-spec`, `tv-export`).
+Local-first encrypted AI session archive (`docket` / `docketd`; internal workspace crates `tv-cli`, `tv-daemon`, `tv-vault`, `tv-spec`, `tv-export` until Phase 3 crate rename).
 
 ## Verification
 

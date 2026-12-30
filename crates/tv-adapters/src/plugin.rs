@@ -25,7 +25,7 @@ use crate::{
     SourceSession,
 };
 
-const PLUGIN_PREFIX: &str = "tracevault-adapter-";
+const PLUGIN_PREFIX: &str = "docket-adapter-";
 const MAX_PLUGIN_STDOUT_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPE_JOIN_GRACE: Duration = Duration::from_millis(200);

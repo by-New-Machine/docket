@@ -11,7 +11,7 @@ use crate::exporter::Trajectory;
 use crate::tar_writer::ZstdTarWriter;
 use crate::{ATIF_V2_SCHEMA_VERSION, ExportError};
 
-const EXPORTER_NAME: &str = "tracevault";
+const EXPORTER_NAME: &str = "docket";
 const EXPORTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Serialize)]
@@ -25,17 +25,17 @@ struct AtifMetaEnvelope<'a> {
 struct AtifMetaBody<'a> {
     schema_version: &'static str,
     document_type: &'static str,
-    extensions: TraceVaultMetaExtensions<'a>,
+    extensions: DocketMetaExtensions<'a>,
 }
 
 #[derive(Serialize)]
-struct TraceVaultMetaExtensions<'a> {
-    #[serde(rename = "dev.tracevault")]
-    dev_tracevault: TraceVaultMeta<'a>,
+struct DocketMetaExtensions<'a> {
+    #[serde(rename = "dev.docket")]
+    dev_docket: DocketMeta<'a>,
 }
 
 #[derive(Serialize)]
-struct TraceVaultMeta<'a> {
+struct DocketMeta<'a> {
     exporter: &'a str,
     exporter_version: &'a str,
 }
@@ -54,7 +54,7 @@ struct AtifV2Trajectory {
     agent: AtifAgent,
     steps: Vec<AtifStep>,
     final_metrics: AtifFinalMetrics,
-    extensions: TraceVaultTrajectoryExtensions,
+    extensions: DocketTrajectoryExtensions,
 }
 
 #[derive(Serialize)]
@@ -77,7 +77,7 @@ struct AtifStep {
     reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     actions: Vec<AtifAction>,
-    extensions: TraceVaultStepExtensions,
+    extensions: DocketStepExtensions,
 }
 
 #[derive(Serialize)]
@@ -95,17 +95,17 @@ struct AtifAction {
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
-    extensions: TraceVaultActionExtensions,
+    extensions: DocketActionExtensions,
 }
 
 #[derive(Serialize)]
-struct TraceVaultActionExtensions {
-    #[serde(rename = "dev.tracevault")]
-    dev_tracevault: TraceVaultActionMeta,
+struct DocketActionExtensions {
+    #[serde(rename = "dev.docket")]
+    dev_docket: DocketActionMeta,
 }
 
 #[derive(Serialize)]
-struct TraceVaultActionMeta {
+struct DocketActionMeta {
     seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     result_seq: Option<u64>,
@@ -117,13 +117,13 @@ struct TraceVaultActionMeta {
 }
 
 #[derive(Serialize)]
-struct TraceVaultStepExtensions {
-    #[serde(rename = "dev.tracevault")]
-    dev_tracevault: TraceVaultStepMeta,
+struct DocketStepExtensions {
+    #[serde(rename = "dev.docket")]
+    dev_docket: DocketStepMeta,
 }
 
 #[derive(Serialize)]
-struct TraceVaultStepMeta {
+struct DocketStepMeta {
     seq: u64,
     span_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,13 +147,13 @@ struct AtifFinalMetrics {
 }
 
 #[derive(Serialize)]
-struct TraceVaultTrajectoryExtensions {
-    #[serde(rename = "dev.tracevault")]
-    dev_tracevault: TraceVaultTrajectoryMeta,
+struct DocketTrajectoryExtensions {
+    #[serde(rename = "dev.docket")]
+    dev_docket: DocketTrajectoryMeta,
 }
 
 #[derive(Serialize)]
-struct TraceVaultTrajectoryMeta {
+struct DocketTrajectoryMeta {
     case_id: String,
     revision: RevisionNumber,
     data_rights: DataRights,
@@ -213,8 +213,8 @@ fn write_meta_line(output: &mut impl Write) -> Result<(), ExportError> {
         meta: AtifMetaBody {
             schema_version: ATIF_V2_SCHEMA_VERSION,
             document_type: "trajectories",
-            extensions: TraceVaultMetaExtensions {
-                dev_tracevault: TraceVaultMeta {
+            extensions: DocketMetaExtensions {
+                dev_docket: DocketMeta {
                     exporter: EXPORTER_NAME,
                     exporter_version: EXPORTER_VERSION,
                 },
@@ -246,15 +246,15 @@ fn push_event(
         if action.duration_ms.is_none() {
             action.duration_ms = event.duration_ms;
         }
-        action.extensions.dev_tracevault.result_seq = Some(event.seq.get());
-        action.extensions.dev_tracevault.result_blob_ref = event.blob_ref;
+        action.extensions.dev_docket.result_seq = Some(event.seq.get());
+        action.extensions.dev_docket.result_blob_ref = event.blob_ref;
         pending_calls.insert(parent_id.to_owned(), None);
         return;
     }
 
     let step_idx = steps.len();
-    let step_ext = TraceVaultStepExtensions {
-        dev_tracevault: TraceVaultStepMeta {
+    let step_ext = DocketStepExtensions {
+        dev_docket: DocketStepMeta {
             seq: event.seq.get(),
             span_id: event.span_id.clone(),
             parent_span_id: event.parent_span_id.clone(),
@@ -275,8 +275,8 @@ fn push_event(
             status: None,
             exit_code: event.exit_code,
             duration_ms: event.duration_ms,
-            extensions: TraceVaultActionExtensions {
-                dev_tracevault: TraceVaultActionMeta {
+            extensions: DocketActionExtensions {
+                dev_docket: DocketActionMeta {
                     seq: event.seq.get(),
                     result_seq: None,
                     source: event.source,
@@ -352,8 +352,8 @@ fn build_trajectory(
                 duration_sec: card.metrics.duration_sec,
                 total_tokens: card.metrics.total_tokens,
             },
-            extensions: TraceVaultTrajectoryExtensions {
-                dev_tracevault: TraceVaultTrajectoryMeta {
+            extensions: DocketTrajectoryExtensions {
+                dev_docket: DocketTrajectoryMeta {
                     case_id: card.case_id.as_str().to_owned(),
                     revision: data.revision,
                     data_rights: data.rights,

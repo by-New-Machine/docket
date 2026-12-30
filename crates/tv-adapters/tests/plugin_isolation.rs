@@ -184,11 +184,11 @@ fn inputs_are_ordered_private_snapshots_shared_with_load_and_clones() -> TestRes
         "selected",
         r#"
 set -eu
-[ "$TV_PLUGIN_INPUT_COUNT" = 2 ]
-[ "$TV_PLUGIN_INPUT_0" = ./input-0 ] && [ "$TV_PLUGIN_INPUT_1" = ./input-1 ] || exit 6
-read -r a < "$TV_PLUGIN_INPUT_0"
-read -r b < "$TV_PLUGIN_INPUT_1"
-if printf x >> "$TV_PLUGIN_INPUT_0"; then exit 7; fi
+[ "$DOCKET_PLUGIN_INPUT_COUNT" = 2 ]
+[ "$DOCKET_PLUGIN_INPUT_0" = ./input-0 ] && [ "$DOCKET_PLUGIN_INPUT_1" = ./input-1 ] || exit 6
+read -r a < "$DOCKET_PLUGIN_INPUT_0"
+read -r b < "$DOCKET_PLUGIN_INPUT_1"
+if printf x >> "$DOCKET_PLUGIN_INPUT_0"; then exit 7; fi
 printf '{"native_id":"probe","title":"%s-%s","events":[]}\n' "$a" "$b"
 "#,
     )?;
