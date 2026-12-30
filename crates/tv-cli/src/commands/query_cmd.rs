@@ -149,7 +149,7 @@ pub(super) async fn cmd_status(paths: &VaultPaths, as_json: bool) -> Result<Stri
         json_output(&payload)
     } else {
         Ok(format!(
-            "tracevault home: {}\ncases: {} (searchable: {}, vault_only: {})\nrevisions: {} (verified: {})",
+            "docket home: {}\ncases: {} (searchable: {}, vault_only: {})\nrevisions: {} (verified: {})",
             paths.root.display(),
             stats.total_cases,
             stats.searchable_cases,
@@ -424,7 +424,7 @@ pub(super) fn cmd_gc(
 ) -> Result<String, (u8, String)> {
     if execute {
         return Err(invalid_argument(
-            "gc --execute is disabled. Run tracevault gc to preview cleanup blockers.",
+            "gc --execute is disabled. Run docket gc to preview cleanup blockers.",
         ));
     }
     let idx = SqliteIndex::open_readonly(&paths.index_db).map_err(|e| (1, e.to_string()))?;

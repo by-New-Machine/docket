@@ -25,7 +25,7 @@ pub struct SecondaryArgs {
     /// Copy ciphertext into a separate local vault.
     #[arg(long, value_name = "PATH", conflicts_with = "secondary_url")]
     pub secondary_dir: Option<PathBuf>,
-    /// Copy ciphertext to a separate tracevaultd endpoint.
+    /// Copy ciphertext to a separate docketd endpoint.
     #[arg(long, value_name = "URL")]
     pub secondary_url: Option<String>,
     /// Read the secondary token from this environment variable.

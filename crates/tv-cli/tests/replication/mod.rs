@@ -16,7 +16,7 @@ fn concurrent_copies(
 ) -> TestValue<[Output; 2]> {
     let start = Barrier::new(2);
     let run = |cli: &CliFixture| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tracevault"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_docket"));
         command
             .current_dir(cli.0.path())
             .args(["--vault-home", "home", "replicate", CASE, "--secondary-dir"])

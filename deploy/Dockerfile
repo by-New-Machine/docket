@@ -10,34 +10,34 @@ SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 RUN <<'BUILD'
 cargo tree --locked -p tv-daemon -e features -f '{p} {f}' |
     awk '/raw-custody|russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 } END { exit bad || !NR }'
-cargo build --release --locked -p tv-daemon --bin tracevaultd
+cargo build --release --locked -p tv-daemon --bin docketd
 export LC_ALL=C
-nm -C target/release/tracevaultd | awk '
-    /tv_daemon|tracevaultd/ { found = 1 }
+nm -C target/release/docketd | awk '
+    /tv_daemon|docketd/ { found = 1 }
     /RawKeyRing|raw\.agekey/ { bad = 1 }
     END { exit bad || !found }
 '
-strings target/release/tracevaultd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
-strip target/release/tracevaultd
+strings target/release/docketd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
+strip target/release/docketd
 BUILD
 
 FROM debian:bookworm-slim
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update --error-on=any && apt-get install -y --no-install-recommends ca-certificates \
-    && groupadd --system --gid 10001 tracevault \
-    && useradd --system --uid 10001 --gid tracevault --home-dir /var/lib/tracevault \
-        --no-create-home --shell /usr/sbin/nologin tracevault \
-    && install -d -o tracevault -g tracevault -m 0700 /var/lib/tracevault \
-        /var/lib/tracevault/keys /var/lib/tracevault-secondary
-COPY --from=builder /build/target/release/tracevaultd /usr/local/libexec/tracevaultd
-COPY --chmod=0755 <<'ENTRY' /usr/local/bin/tracevaultd
+    && groupadd --system --gid 10001 docket \
+    && useradd --system --uid 10001 --gid docket --home-dir /var/lib/docket \
+        --no-create-home --shell /usr/sbin/nologin docket \
+    && install -d -o docket -g docket -m 0700 /var/lib/docket \
+        /var/lib/docket/keys /var/lib/docket-secondary
+COPY --from=builder /build/target/release/docketd /usr/local/libexec/docketd
+COPY --chmod=0755 <<'ENTRY' /usr/local/bin/docketd
 #!/bin/sh
 umask 0077
-exec /usr/local/libexec/tracevaultd "$@"
+exec /usr/local/libexec/docketd "$@"
 ENTRY
 USER 10001:10001
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/tracevaultd", "healthcheck"]
-ENTRYPOINT ["/usr/local/bin/tracevaultd"]
-CMD ["--bind", "0.0.0.0:8787", "--vault-home", "/var/lib/tracevault", "--auth-token-env", "TRACEVAULTD_TOKEN"]
+    CMD ["/usr/local/bin/docketd", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/docketd"]
+CMD ["--bind", "0.0.0.0:8787", "--vault-home", "/var/lib/docket"]

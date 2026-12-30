@@ -72,7 +72,7 @@ fn export_error(error: ExportError) -> (u8, String) {
     match error {
         ExportError::RightsViolation | ExportError::EmptyRightsFilter => invalid_argument(error),
         ExportError::UnverifiedRevision(id) => failure(format!(
-            "case {id} has no verified revision. Run tracevault upload-and-verify {id} first."
+            "case {id} has no verified revision. Run docket upload-and-verify {id} first."
         )),
         ExportError::CaseNotFound(id) => failure(format!("case not found: {id}")),
         _ => failure(error),

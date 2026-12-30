@@ -80,7 +80,7 @@ Every Case and Revision carries two orthogonal classifications:
 
 ## 6. Project Archive Policy (`.archive-policy.toml`)
 
-Repositories may ship a `.archive-policy.toml` file (or use `<vault_home>/policy.toml`, default `~/.local/share/tracevault/policy.toml`) to declare default data rights and redaction overrides before collection:
+Repositories may ship a `.archive-policy.toml` file (or use `<vault_home>/policy.toml`, default `~/.local/share/docket/policy.toml`, falling back to an existing `~/.local/share/tracevault`) to declare default data rights and redaction overrides before collection:
 
 ```toml
 schema_version = "0.2"

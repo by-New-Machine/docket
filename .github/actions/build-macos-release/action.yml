@@ -56,19 +56,19 @@ runs:
       shell: bash
       run: |
         export LC_ALL=C
-        nm -C "target/$TARGET/release/tracevault" | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
-        strings "target/$TARGET/release/tracevault" | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
-        nm -C "target/$TARGET/release/tracevaultd" | awk '
-          /tv_daemon|tracevaultd/ { found = 1 }
+        nm -C "target/$TARGET/release/docket" | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
+        strings "target/$TARGET/release/docket" | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
+        nm -C "target/$TARGET/release/docketd" | awk '
+          /tv_daemon|docketd/ { found = 1 }
           /RawKeyRing|raw\.agekey/ { bad = 1 }
           END { exit bad || !found }
         '
-        strings "target/$TARGET/release/tracevaultd" | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
+        strings "target/$TARGET/release/docketd" | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
     - name: Strip, ad-hoc sign, smoke-test and package macOS executables
       shell: bash
       run: |
         mkdir "$RUNNER_TEMP/archives"
-        for binary in tracevault tracevaultd; do
+        for binary in docket docketd; do
           file="target/$TARGET/release/$binary"
           strip "$file"
           codesign --force --sign - "$file"

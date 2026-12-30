@@ -5,7 +5,7 @@ use super::{CommandResult, json_output};
 
 const SKILL_MD: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../skills/tracevault/SKILL.md"
+    "/../../skills/docket/SKILL.md"
 ));
 
 /// Print the version-matched agent skill document.
@@ -18,14 +18,14 @@ pub struct SkillsArgs {
 /// Skill document operations.
 #[derive(Debug, Subcommand)]
 pub enum SkillsCommand {
-    /// Print SKILL.md for this tracevault version to standard output.
+    /// Print SKILL.md for this docket version to standard output.
     Get,
 }
 
 pub(super) fn run(args: &SkillsArgs, as_json: bool) -> CommandResult {
     match args.command {
         SkillsCommand::Get if as_json => json_output(&json!({
-            "name": "tracevault",
+            "name": "docket",
             "version": env!("CARGO_PKG_VERSION"),
             "content": SKILL_MD,
         })),

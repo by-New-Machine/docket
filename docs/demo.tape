@@ -1,7 +1,7 @@
 # Run from the repository root. Add the absolute target/debug directory to PATH
-# so this checkout's tracevault remains available after changing directories.
+# so this checkout's docket remains available after changing directories.
 Output dist/demo.gif
-Require tracevault
+Require docket
 
 Set Shell "bash"
 Set Width 1600
@@ -13,40 +13,40 @@ Set TypingSpeed 18ms
 
 Hide
 Env HISTFILE "/dev/null"
-Type@1ms 'demo=$(mktemp -d /tmp/tracevault-demo.XXXXXXXX) || exit 1'
+Type@1ms 'demo=$(mktemp -d /tmp/docket-demo.XXXXXXXX) || exit 1'
 Enter
-Type@1ms 'export HOME="${demo:?}" TRACEVAULT_HOME="$demo/archive"'
+Type@1ms 'export HOME="${demo:?}" DOCKET_HOME="$demo/archive"'
 Enter
 Type@1ms 'set -e; inputs=fixtures/t3-codex-basic/inputs; mkdir -p "$HOME/.t3/userdata"'
 Enter
 Type@1ms 'cp "$inputs/t3/statev2.sqlite" "$HOME/.t3/userdata/"; cp -R "$inputs/codex" "$HOME/.codex"'
 Enter
-Type@1ms 'cd "$HOME"; tracevault init >/dev/null; PS1="demo> "; clear'
+Type@1ms 'cd "$HOME"; docket init >/dev/null; PS1="demo> "; clear'
 Enter
 Wait+Line /^demo> *$/
 Show
 
-Type "tracevault discover --source t3"
+Type "docket discover --source t3"
 Enter
 Wait+Line /^demo> *$/
 Sleep 1s
 
-Type "tracevault collect --t3-thread t3:fixture-0001 --data-rights own-open"
+Type "docket collect --t3-thread t3:fixture-0001 --data-rights own-open"
 Enter
 Wait+Line /^demo> *$/
 Sleep 1.3s
 
-Type "tracevault upload-and-verify 2026-12-03_t3_c7407531"
+Type "docket upload-and-verify 2026-12-03_t3_c7407531"
 Enter
 Wait+Line /^demo> *$/
 Sleep 1.4s
 
-Type "tracevault search TLS"
+Type "docket search TLS"
 Enter
 Wait+Line /^demo> *$/
 Sleep 1.2s
 
-Type "tracevault tui"
+Type "docket tui"
 Enter
 Wait+Screen /Card/
 Sleep 1.5s
@@ -55,7 +55,7 @@ Sleep 1.4s
 Type "q"
 Wait+Line /^demo> *$/
 
-Type "tracevault export --format parquet --output cases.parquet --allow-rights own-open --allow-export"
+Type "docket export --format parquet --output cases.parquet --allow-rights own-open --allow-export"
 Enter
 Wait+Line /^demo> *$/
 Sleep 2s

@@ -103,11 +103,11 @@ impl Sandbox {
             .env("PYTHONNOUSERSITE", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env(
-                "TV_PLUGIN_INPUT_COUNT",
+                "DOCKET_PLUGIN_INPUT_COUNT",
                 self.config.inputs.len().to_string(),
             );
         for i in 0..self.config.inputs.len() {
-            command.env(format!("TV_PLUGIN_INPUT_{i}"), format!("./input-{i}"));
+            command.env(format!("DOCKET_PLUGIN_INPUT_{i}"), format!("./input-{i}"));
         }
         Ok(command)
     }

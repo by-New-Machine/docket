@@ -18,7 +18,7 @@ use crate::paths::VaultPaths;
 pub(super) fn existing_index(paths: &VaultPaths) -> CommandResult<SqliteIndex> {
     if !paths.index_db.try_exists().map_err(failure)? {
         return Err(failure(
-            "archive index is missing. Run tracevault collect or tracevault sync first.",
+            "archive index is missing. Run docket collect or docket sync first.",
         ));
     }
     SqliteIndex::open(&paths.index_db).map_err(failure)

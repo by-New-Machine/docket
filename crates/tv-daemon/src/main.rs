@@ -9,8 +9,10 @@ use tv_daemon::{DaemonError, DaemonState, build_router, config::DaemonArgs};
 
 #[derive(Parser)]
 #[command(
+    name = "docketd",
+    bin_name = "docketd",
     version,
-    about = "TraceVault ciphertext receiver, secondary replication and sanitized MCP gateway",
+    about = "Docket ciphertext receiver, secondary replication and sanitized MCP gateway",
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
@@ -43,7 +45,7 @@ async fn serve(args: DaemonArgs) -> Result<(), DaemonError> {
     let daemon_only = filter_fn(|metadata| {
         matches!(
             metadata.target().split("::").next(),
-            Some("tracevaultd" | "tv_daemon")
+            Some("docketd" | "tv_daemon")
         )
     });
     tracing_subscriber::registry()
@@ -70,7 +72,7 @@ async fn serve(args: DaemonArgs) -> Result<(), DaemonError> {
         mcp_enabled = state.mcp_enabled(),
         secondary_configured = state.secondary_configured(),
         token_mode = %state.token_mode(),
-        "tracevaultd listening"
+        "docketd listening"
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -98,7 +100,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("tracevaultd: {e}");
+            eprintln!("docketd: {e}");
             ExitCode::FAILURE
         }
     }

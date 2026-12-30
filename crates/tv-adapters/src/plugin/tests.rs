@@ -110,7 +110,7 @@ fn plugin_timeout_notifies_the_group_then_reaps_an_unresponsive_descendant() -> 
 fn plugin_deadline_covers_orphans_holding_either_pipe() -> TestResult {
     for redirection in ["", ">/dev/null", "2>/dev/null"] {
         let tmp = TempDir::new()?;
-        let binary = tmp.path().join("tracevault-adapter-fork");
+        let binary = tmp.path().join("docket-adapter-fork");
         let script = format!(
             "#!/bin/sh\n[ \"$1\" = probe ] && exit 0\nsleep 3 {redirection} &\nprintf '%s' \"$!\" > \"$0.pid\"\nexit 0\n"
         );
@@ -134,7 +134,7 @@ fn plugin_deadline_covers_orphans_holding_either_pipe() -> TestResult {
 #[test]
 fn plugin_timeout_does_not_deadlock_when_setsid_grandchild_holds_pipe_open() -> TestResult {
     let tmp = TempDir::new()?;
-    let binary = tmp.path().join("tracevault-adapter-escaped");
+    let binary = tmp.path().join("docket-adapter-escaped");
     // Spawn a child in a new session that keeps stdout open for 2s so PGID kill cannot reach it.
     let script = "#!/bin/sh\n\
          python3 -c 'import subprocess; subprocess.Popen([\"sleep\", \"2\"], start_new_session=True)'\n\

@@ -3,12 +3,12 @@ set -euo pipefail
 
 umask 0077
 
-IMAGE="${1:-tracevaultd:ci}"
+IMAGE="${1:-docketd:ci}"
 RUN_ID="$$-$(date +%s)"
-VOLUME="tracevaultd-smoke-vol-${RUN_ID}"
-CONTAINER_A="tracevaultd-smoke-a-${RUN_ID}"
-CONTAINER_B="tracevaultd-smoke-b-${RUN_ID}"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tracevaultd-smoke.XXXXXX")"
+VOLUME="docketd-smoke-vol-${RUN_ID}"
+CONTAINER_A="docketd-smoke-a-${RUN_ID}"
+CONTAINER_B="docketd-smoke-b-${RUN_ID}"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/docketd-smoke.XXXXXX")"
 ACTIVE_CONTAINER=""
 INFLIGHT_PID=""
 
@@ -19,7 +19,7 @@ cleanup() {
     wait "$INFLIGHT_PID" 2>/dev/null || true
   fi
   if [[ $rc -ne 0 && -n "$ACTIVE_CONTAINER" ]]; then
-    echo "=== tracevaultd container logs (${ACTIVE_CONTAINER}) ===" >&2
+    echo "=== docketd container logs (${ACTIVE_CONTAINER}) ===" >&2
     docker logs "$ACTIVE_CONTAINER" >&2 || true
   fi
   docker rm -f "$CONTAINER_A" "$CONTAINER_B" >/dev/null 2>&1 || true
@@ -30,11 +30,11 @@ cleanup() {
 trap cleanup EXIT
 
 # Generate a high-entropy 32-byte (64-hex) bearer token without ever printing it.
-TRACEVAULTD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-export TRACEVAULTD_TOKEN
+DOCKETD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export DOCKETD_TOKEN
 
 AUTH_CFG="${TMP_DIR}/curl-auth.cfg"
-printf 'header = "Authorization: Bearer %s"\n' "$TRACEVAULTD_TOKEN" >"$AUTH_CFG"
+printf 'header = "Authorization: Bearer %s"\n' "$DOCKETD_TOKEN" >"$AUTH_CFG"
 chmod 600 "$AUTH_CFG"
 
 CURL_LIMITS=(--connect-timeout 5 --max-time 15)
@@ -77,12 +77,12 @@ start_daemon() {
     --security-opt=no-new-privileges:true \
     --tmpfs /tmp:mode=0700,noexec,nosuid,uid=10001,gid=10001 \
     -p 127.0.0.1::8787 \
-    -v "${VOLUME}:/var/lib/tracevault" \
-    -e TRACEVAULTD_TOKEN \
+    -v "${VOLUME}:/var/lib/docket" \
+    -e DOCKETD_TOKEN \
     "$IMAGE" \
     --bind 0.0.0.0:8787 \
-    --vault-home /var/lib/tracevault \
-    --auth-token-env TRACEVAULTD_TOKEN >/dev/null
+    --vault-home /var/lib/docket \
+    --auth-token-env DOCKETD_TOKEN >/dev/null
 }
 
 host_port_of() {
@@ -103,7 +103,7 @@ wait_healthy() {
   local port="$2"
   local body=""
   for _ in $(seq 1 40); do
-    if docker exec "$name" /usr/local/bin/tracevaultd healthcheck >/dev/null 2>&1 \
+    if docker exec "$name" /usr/local/bin/docketd healthcheck >/dev/null 2>&1 \
       && body="$(curl -fsS --connect-timeout 2 --max-time 5 "http://127.0.0.1:${port}/healthz" 2>/dev/null)"; then
       python3 - "$body" <<'PY'
 import json, sys
@@ -115,7 +115,7 @@ PY
     fi
     sleep 0.25
   done
-  echo "tracevaultd container ${name} did not become healthy within 10s" >&2
+  echo "docketd container ${name} did not become healthy within 10s" >&2
   return 1
 }
 
@@ -178,12 +178,12 @@ curl -fsS "${CURL_LIMITS[@]}" -K "$AUTH_CFG" -o "${TMP_DIR}/obj1-before.age" \
   "http://127.0.0.1:${PORT_A}/v1/objects/sanitized/${OBJ1_DIGEST}"
 cmp -s "${TMP_DIR}/obj1.age" "${TMP_DIR}/obj1-before.age"
 
-meta_stat="$(docker exec "$CONTAINER_A" stat -c '%u:%g %a' /var/lib/tracevault/vault/vault.meta.json)"
+meta_stat="$(docker exec "$CONTAINER_A" stat -c '%u:%g %a' /var/lib/docket/vault/vault.meta.json)"
 if [[ "$meta_stat" != "10001:10001 600" ]]; then
   echo "unexpected vault.meta.json ownership/mode: ${meta_stat}" >&2
   exit 1
 fi
-vault_stat="$(docker exec "$CONTAINER_A" stat -c '%u:%g %a' /var/lib/tracevault/vault)"
+vault_stat="$(docker exec "$CONTAINER_A" stat -c '%u:%g %a' /var/lib/docket/vault)"
 if [[ "$vault_stat" != "10001:10001 700" ]]; then
   echo "unexpected vault dir ownership/mode: ${vault_stat}" >&2
   exit 1
@@ -263,7 +263,7 @@ case "$inflight_status" in
     ;;
 esac
 
-leftover_tmp="$(docker exec "$CONTAINER_B" find /var/lib/tracevault/vault/.tmp -mindepth 1)"
+leftover_tmp="$(docker exec "$CONTAINER_B" find /var/lib/docket/vault/.tmp -mindepth 1)"
 if [[ -n "$leftover_tmp" ]]; then
   echo "unexpected leftover temp files after SIGTERM recovery: ${leftover_tmp}" >&2
   exit 1

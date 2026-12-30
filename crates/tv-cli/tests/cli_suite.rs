@@ -42,7 +42,7 @@ impl CliFixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tracevault"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_docket"));
         command
             .current_dir(self.0.path())
             .env("HOME", self.0.path())
@@ -165,7 +165,7 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
     let cli = CliFixture::new()?;
     let help = cli.run(&["--help"], 0)?;
     assert!(!help.lines().any(|line| line.trim().is_empty()));
-    assert!(help.contains("TRACEVAULT_HOME"));
+    assert!(help.contains("DOCKET_HOME"));
     insta::assert_snapshot!("help", help);
     documented(&tv_cli::Cli::command());
     for subcommand in ["discover", "sync", "collect", "doctor"] {
@@ -181,7 +181,7 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
         let output = cli.run(&["completions", name], 0)?;
         assert!(
             [
-                "tracevault",
+                "docket",
                 "upload-and-verify",
                 "gemini-dir",
                 "zed-db",

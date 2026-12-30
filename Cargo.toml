@@ -18,8 +18,8 @@ version = "0.2.3"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
-repository = "https://github.com/by-New-Machine/tracevault"
-documentation = "https://github.com/by-New-Machine/tracevault/tree/main/docs"
+repository = "https://github.com/by-New-Machine/docket"
+documentation = "https://github.com/by-New-Machine/docket/tree/main/docs"
 keywords = ["ai-agents", "archive", "encryption", "mcp", "cli"]
 categories = ["command-line-utilities", "cryptography", "development-tools"]
 

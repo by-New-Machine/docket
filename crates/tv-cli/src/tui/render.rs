@@ -23,7 +23,7 @@ fn panel(title: impl Into<Line<'static>>) -> Block<'static> {
 }
 
 fn header(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    let mut title = Line::from(Span::styled(" tracevault ", Style::new().fg(ACCENT).bold()));
+    let mut title = Line::from(Span::styled(" docket ", Style::new().fg(ACCENT).bold()));
     if app.repo.is_some() && app.tab != DetailTab::GcDryRun {
         let scope = app
             .hits

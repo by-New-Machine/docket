@@ -30,9 +30,10 @@ async fn onboarding_survives_reload_and_small_terminals() -> TestResult {
     let mut app = TuiApp::new(reader.index().stats()?, Vec::new());
     for action in [Refresh::Detail, Refresh::Reload] {
         app.refresh(&reader, action).await;
-        assert!(screen(&app, 150, 22)?.contains(
-            "No cases indexed yet. Run tracevault collect or tracevault sync to add a case."
-        ));
+        assert!(
+            screen(&app, 150, 22)?
+                .contains("No cases indexed yet. Run docket collect or docket sync to add a case.")
+        );
     }
     assert!(screen(&app, 24, 7)?.contains("Resize terminal"));
     assert_eq!(press(&mut app, 'j'), Refresh::None);

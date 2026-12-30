@@ -270,7 +270,7 @@ jobs:
           sh -n install.sh
           bash -n scripts/check scripts/container-smoke.sh scripts/setup-hooks .githooks/pre-push
           shellcheck install.sh scripts/check scripts/container-smoke.sh scripts/setup-hooks .githooks/pre-push
-          sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/tracevault.rb.tmpl | ruby -c
+          sed 's/@@[A-Z0-9_]*@@/placeholder/g' packaging/homebrew/docket.rb.tmpl | ruby -c
           ruby -ryaml -e 'Dir[".github/{workflows,actions/*}/*.yml", ".dive-ci"].each { |f| YAML.load_file(f) }'
           python3 -c 'import tomllib; tomllib.load(open("osv-scanner.toml", "rb"))'
           docker run --rm -v "$PWD:/repo:ro" -w /repo \
@@ -387,14 +387,14 @@ jobs:
       - name: Verify the CLI control and inspect the unstripped daemon
         run: |
           export LC_ALL=C
-          nm -C target/release/tracevault | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
-          strings target/release/tracevault | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
-          nm -C target/release/tracevaultd | awk '
-            /tv_daemon|tracevaultd/ { found = 1 }
+          nm -C target/release/docket | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
+          strings target/release/docket | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
+          nm -C target/release/docketd | awk '
+            /tv_daemon|docketd/ { found = 1 }
             /RawKeyRing|raw\.agekey/ { bad = 1 }
             END { exit bad || !found }
           '
-          strings target/release/tracevaultd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
+          strings target/release/docketd | awk '/RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !NR }'
 
   container-check:
     needs: changes
@@ -405,16 +405,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build, smoke-test and inspect tracevaultd container
+      - name: Build, smoke-test and inspect docketd container
         run: |
-          docker buildx build --file deploy/Dockerfile --load --tag tracevaultd:ci .
-          docker run --rm tracevaultd:ci --version
-          ./scripts/container-smoke.sh tracevaultd:ci
+          docker buildx build --file deploy/Dockerfile --load --tag docketd:ci .
+          docker run --rm docketd:ci --version
+          ./scripts/container-smoke.sh docketd:ci
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$PWD/.dive-ci:/ci/.dive-ci:ro" \
             wagoodman/dive@sha256:f1886e6c32c094fc41a623c1989f5cb3e48aa766da5f0be233f911fc1d85ce10 \
-            --ci --ci-config /ci/.dive-ci tracevaultd:ci
+            --ci --ci-config /ci/.dive-ci docketd:ci
 
   ci-gate:
     needs: [changes, hygiene, checks, checks-macos, checks-macos-fallback, msrv, cargo-deny, release-isolation, container-check]

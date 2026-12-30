@@ -44,20 +44,18 @@ pub(crate) use evidence_cmd::checked_recent_links;
 /// Archive coding sessions, verify encrypted backups and search sanitized cases.
 #[derive(Debug, Parser)]
 #[command(
-    name = "tracevault",
-    bin_name = "tracevault",
+    name = "docket",
+    bin_name = "docket",
     version,
     help_template = "{about}\n{usage-heading} {usage}\nCommands:\n{subcommands}\nOptions:\n{options}\n"
 )]
 pub struct Cli {
-    /// Set the directory for keys, index, staging and configuration.
     #[arg(
         long,
         global = true,
-        env = "TRACEVAULT_HOME",
         display_order = 900,
-        hide_env_values = true,
-        value_name = "PATH"
+        value_name = "PATH",
+        help = "Set the directory for keys, index, staging and configuration [env: DOCKET_HOME]"
     )]
     pub vault_home: Option<PathBuf>,
     /// Use a local encrypted vault at PATH (default: <vault-home>/vault).
@@ -312,7 +310,7 @@ fn open_sanitized_gateway(
 
 fn completions(shell: Shell) -> CommandResult {
     let mut buffer = Vec::new();
-    clap_complete::generate(shell, &mut Cli::command(), "tracevault", &mut buffer);
+    clap_complete::generate(shell, &mut Cli::command(), "docket", &mut buffer);
     String::from_utf8(buffer).map_err(failure)
 }
 
@@ -324,7 +322,7 @@ async fn execute(paths: &VaultPaths, command: Command, as_json: bool) -> Command
                 json_output(&meta)
             } else {
                 Ok(format!(
-                    "Initialized tracevault at {}\n  sanitized recipient: {}\n  raw recipient:       {}",
+                    "Initialized docket at {}\n  sanitized recipient: {}\n  raw recipient:       {}",
                     paths.root.display(),
                     meta.sanitized_recipient,
                     meta.raw_recipient

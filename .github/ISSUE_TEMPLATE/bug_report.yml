@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible defect in tracevault or tracevaultd
+description: Report a reproducible defect in docket or docketd
 labels: ["bug"]
 body:
   - type: markdown
@@ -30,7 +30,7 @@ body:
     id: env
     attributes:
       label: Environment
-      description: TraceVault version/commit, OS, architecture, Rust version.
-      placeholder: "tracevault 0.2.0, macOS 15 arm64, rustc 1.95+"
+      description: Docket version/commit, OS, architecture, Rust version.
+      placeholder: "docket 0.3.0, macOS 15 arm64, rustc 1.95+"
     validations:
       required: true

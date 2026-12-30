@@ -12,7 +12,7 @@ use crate::paths::{VaultPaths, read_regular_text, toml_diagnostic};
 /// Optional HTTP connection and credential sources for the primary vault.
 #[derive(Args, Clone, Default)]
 pub struct VaultOptions {
-    /// Connect to a tracevaultd HTTP(S) endpoint instead of local storage.
+    /// Connect to a docketd HTTP(S) endpoint instead of local storage.
     #[arg(
         long = "vault-url",
         display_order = 902,

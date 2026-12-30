@@ -288,7 +288,7 @@ fn claude_opencode_and_plugin_adapters_load_sessions_and_respect_monotonic_class
     #[cfg(unix)]
     let plugin_bin = {
         use std::os::unix::fs::PermissionsExt;
-        let bin = tmp.path().join("tracevault-adapter-demo");
+        let bin = tmp.path().join("docket-adapter-demo");
         let script = "#!/bin/sh\nif [ \"$1\" = \"discover\" ]; then\n  printf '{\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"updated_at\":\"2026-12-03T10:00:00Z\"}\\n'\nelse\n  printf '{\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"created_at\":\"2026-12-03T10:00:00Z\",\"events\":[{\"span_id\":\"demo:1\",\"ts\":\"2026-12-03T10:00:00Z\",\"actor\":\"user\",\"type\":\"message\",\"content\":\"Hi from plugin\"}]}'\nfi\n";
         fs::write(&bin, script)?;
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
@@ -296,7 +296,7 @@ fn claude_opencode_and_plugin_adapters_load_sessions_and_respect_monotonic_class
     };
     #[cfg(windows)]
     let plugin_bin = {
-        let bin = tmp.path().join("tracevault-adapter-demo.cmd");
+        let bin = tmp.path().join("docket-adapter-demo.cmd");
         let script = "@echo off\r\nif \"%~1\"==\"discover\" (\r\n  echo {\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"updated_at\":\"2026-12-03T10:00:00Z\"}\r\n) else (\r\n  echo {\"native_id\":\"p1\",\"title\":\"Demo Plugin\",\"created_at\":\"2026-12-03T10:00:00Z\",\"events\":[{\"span_id\":\"demo:1\",\"ts\":\"2026-12-03T10:00:00Z\",\"actor\":\"user\",\"type\":\"message\",\"content\":\"Hi from plugin\"}]}\r\n)\r\n";
         fs::write(&bin, script)?;
         bin
@@ -395,14 +395,14 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
     #[cfg(unix)]
     let hang_bin = {
         use std::os::unix::fs::PermissionsExt;
-        let bin = tmp.path().join("tracevault-adapter-hang");
+        let bin = tmp.path().join("docket-adapter-hang");
         fs::write(&bin, "#!/bin/sh\nexec /bin/sleep 5\n")?;
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
         bin
     };
     #[cfg(windows)]
     let hang_bin = {
-        let bin = tmp.path().join("tracevault-adapter-hang.cmd");
+        let bin = tmp.path().join("docket-adapter-hang.cmd");
         fs::write(&bin, "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n")?;
         bin
     };
@@ -915,7 +915,7 @@ fn plugin_verbose_stderr_over_capture_cap_succeeds_without_epipe() -> TestResult
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new()?;
-    let binary = tmp.path().join("tracevault-adapter-noisy");
+    let binary = tmp.path().join("docket-adapter-noisy");
     let script = "#!/bin/sh\n\
         i=0\n\
         line='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n\

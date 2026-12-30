@@ -1,22 +1,22 @@
 # Adapter plugin protocol
 
-Write a standalone executable plugin to ingest coding-agent sessions from any custom tool into TraceVault. Read this guide when implementing a plugin adapter or wiring one into `tracevault discover`, `tracevault sync`, or `tracevault collect`.
+Write a standalone executable plugin to ingest coding-agent sessions from any custom tool into Docket. Read this guide when implementing a plugin adapter or wiring one into `docket discover`, `docket sync`, or `docket collect`.
 
 > [!IMPORTANT]
-> TraceVault requires OS isolation for every plugin launch. A plugin that looked for sessions under the user's home directory now needs explicit input files. Windows can list plugin names with `tracevault doctor` but refuses execution. If a plugin is on `PATH`, even an unfiltered `discover` or `sync` can fail there. Select one built-in source, for example `tracevault discover --source codex`. There is no flag to bypass isolation.
+> Docket requires OS isolation for every plugin launch. A plugin that looked for sessions under the user's home directory now needs explicit input files. Windows can list plugin names with `docket doctor` but refuses execution. If a plugin is on `PATH`, even an unfiltered `discover` or `sync` can fail there. Select one built-in source, for example `docket discover --source codex`. There is no flag to bypass isolation.
 
-The [adapter](../crates/tv-adapters/src/plugin.rs) starts a separate process for each operation. The [sample plugin](../examples/plugins/tracevault-adapter-sample) emits synthetic data and needs no input files. Use TraceVault for both operations so that the isolation policy applies.
+The [adapter](../crates/tv-adapters/src/plugin.rs) starts a separate process for each operation. The [sample plugin](../examples/plugins/docket-adapter-sample) emits synthetic data and needs no input files. Use Docket for both operations so that the isolation policy applies.
 
 ## Protocol overview
 
 | Subcommand | Purpose | Stdout format | Invoked by |
 | --- | --- | --- | --- |
-| `discover` | Enumerate available sessions | UTF-8 NDJSON (one object per nonblank line) | `tracevault discover`, `tracevault sync`, and `SourceAdapter::discover` |
-| `load <native_id>` | Return one complete session | Single UTF-8 JSON object | `tracevault collect`, `tracevault sync`, and `SourceAdapter::load_session` |
+| `discover` | Enumerate available sessions | UTF-8 NDJSON (one object per nonblank line) | `docket discover`, `docket sync`, and `SourceAdapter::discover` |
+| `load <native_id>` | Return one complete session | Single UTF-8 JSON object | `docket collect`, `docket sync`, and `SourceAdapter::load_session` |
 
 ## Discovery and selection
 
-Name the executable `tracevault-adapter-<name>`. Names match `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli` and `zed` for built-in adapters. Use a stable, distinct name and `native_id`, since both affect the [case ID](../crates/tv-adapters/src/linker.rs).
+Name the executable `docket-adapter-<name>`. Names match `^[a-z0-9_-]{1,48}$`. The CLI reserves `t3`, `codex`, `claude`, `opencode`, `gemini-cli` and `zed` for built-in adapters. Use a stable, distinct name and `native_id`, since both affect the [case ID](../crates/tv-adapters/src/linker.rs).
 
 - [Automatic discovery](../crates/tv-adapters/src/plugin.rs) searches absolute local `PATH` entries in order and keeps the first executable per name. It sorts results by name. Windows recognizes `.exe`, `.cmd` and `.bat` in that priority order within each directory.
 - [Doctor](../crates/tv-cli/src/doctor.rs) reports non-reserved plugin names. It checks files and execute access without invoking any plugin.
@@ -30,11 +30,11 @@ Name the executable `tracevault-adapter-<name>`. Names match `^[a-z0-9_-]{1,48}$
 (
   set -eu
   umask 077
-  demo=$(mktemp -d "${TMPDIR:-/tmp}/tracevault-plugin.XXXXXXXX")
-  export HOME="${demo:?}" TRACEVAULT_HOME="$demo/archive"
-  tv="$PWD/target/debug/tracevault"
-  "$tv" discover --plugin-bin examples/plugins/tracevault-adapter-sample --plugin-name sample
-  "$tv" collect --plugin-bin examples/plugins/tracevault-adapter-sample \
+  demo=$(mktemp -d "${TMPDIR:-/tmp}/docket-plugin.XXXXXXXX")
+  export HOME="${demo:?}" DOCKET_HOME="$demo/archive"
+  dk="$PWD/target/debug/docket"
+  "$dk" discover --plugin-bin examples/plugins/docket-adapter-sample --plugin-name sample
+  "$dk" collect --plugin-bin examples/plugins/docket-adapter-sample \
     --plugin-name sample --plugin-session sample-001
   printf 'Demo directory: %s\n' "$demo"
 )
@@ -47,15 +47,15 @@ The sample advertises `sample-001`. The second command stages that session and p
 Choose the executable by path (for example `./my-adapter`) and repeat `--plugin-input FILE` for each selected session file. This works with `discover`, `sync` and `collect`. An adapter that expects two JSONL files could be invoked as follows.
 
 ```sh
-tracevault sync --plugin-bin ./my-adapter --plugin-name my-tool \
+docket sync --plugin-bin ./my-adapter --plugin-name my-tool \
   --plugin-input ./first.jsonl --plugin-input ./second.jsonl
 ```
 
-The child receives `TV_PLUGIN_INPUT_COUNT=2`, `TV_PLUGIN_INPUT_0=./input-0` and `TV_PLUGIN_INPUT_1=./input-1`. Read these paths relative to the initial working directory. The launcher passes no original filename, sibling directory or host working directory. All selected files are available to **every operation on this adapter**, including discovery. Use separate invocations to keep sets of files apart. A plugin can return anything it reads in its protocol output. Grant only data it may process and archive.
+The child receives `DOCKET_PLUGIN_INPUT_COUNT=2`, `DOCKET_PLUGIN_INPUT_0=./input-0` and `DOCKET_PLUGIN_INPUT_1=./input-1`. Read these paths relative to the initial working directory. The launcher passes no original filename, sibling directory or host working directory. All selected files are available to **every operation on this adapter**, including discovery. Use separate invocations to keep sets of files apart. A plugin can return anything it reads in its protocol output. Grant only data it may process and archive.
 
 The [snapshot code](../crates/tv-adapters/src/plugin/sandbox/snapshot.rs) accepts up to 16 regular inputs totaling at most 128 MiB. The executable has a separate 128 MiB limit. Discovery checks the caller's execute access. Staging checks the opened executable again. Linux uses `/proc/self/fd/0` in a trusted process. macOS checks the file descriptor and verifies the named file in a pinned working directory before asking the OS to evaluate access, including ACLs. An executable symlink is allowed only without input grants.
 
-The launcher rejects directories, final input symlinks, multiply linked files, parent traversal in inputs, virtual device paths, protected vault paths and the two case-insensitive filenames `raw.agekey` and `sanitized.agekey`. It checks the identity of protected files and directories as well as their paths. The CLI excludes configured bearer token files and secondary paths supplied for this sync from input grants. Other credential filenames are not automatically recognized. Keep secrets outside the system runtime.
+The launcher rejects directories, final input symlinks, multiply linked files, parent traversal in inputs, virtual device paths, protected vault paths (both `docket` and legacy `tracevault` paths, such as `~/.local/share/docket` and `~/.local/share/tracevault`) and the two case-insensitive filenames `raw.agekey` and `sanitized.agekey`. It checks the identity of protected files and directories as well as their paths. The CLI excludes configured bearer token files and secondary paths supplied for this sync from input grants. Other credential filenames are not automatically recognized. Keep secrets outside the system runtime.
 
 The first operation makes private plaintext copies under the system temporary directory. Operations and clones on the same adapter reuse that snapshot. Create a new adapter to read updates. Rust callers can grant files with `PluginSandboxConfig::with_input_files` and add protected paths with `with_deny_read_paths`. Normal cleanup runs when the last clone drops. A machine crash or failure of the cleanup process can leave private copies behind. The boundary assumes a trusted OS, runtime installation and owner account.
 
@@ -139,7 +139,7 @@ Return one UTF-8 JSON object (compact or pretty-printed) whose `native_id` exact
 | `source_path` | `string \| null` | Optional, nullable | Missing or `null` becomes the executable path supplied to the adapter. |
 
 > [!NOTE]
-> - **Project policy lookup:** Set `cwd` to the session's actual working directory—TraceVault uses it to walk for a [project policy](privacy-and-data-rights.md) and enforce `exclude_paths`.
+> - **Project policy lookup:** Set `cwd` to the session's actual working directory—Docket uses it to walk for a [project policy](privacy-and-data-rights.md) and enforce `exclude_paths`.
 > - **UTC timestamps:** Emit consistent RFC 3339 UTC timestamps with uniform precision. The plugin decoder accepts timestamp strings without rejecting unknown layouts; event ordering parses RFC 3339 timestamps into UTC instants (sorting chronologically even across mixed fractional-second precisions or offsets), and a missing or malformed date prefix in `created_at` gives the case ID a `1970-01-01` prefix.
 
 ### Event fields
@@ -173,7 +173,7 @@ The adapter [normalizes](../crates/tv-adapters/src/codex.rs) `repo_id` from a re
 ### Raw artifact retention
 
 > [!IMPORTANT]
-> The typed decoder ignores unknown JSON fields, but TraceVault keeps the **entire original `load` response** in the raw artifact—including unknown fields and any credentials present before normalization.
+> The typed decoder ignores unknown JSON fields, but Docket keeps the **entire original `load` response** in the raw artifact—including unknown fields and any credentials present before normalization.
 
 | Property | Value / rule |
 | --- | --- |

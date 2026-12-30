@@ -56,12 +56,12 @@ fn explicit_opencode_schema_errors_are_visible_in_discover_and_doctor() -> TestR
 fn plugin_watermark_skips_load_reloads_changes_and_never_echoes_stderr() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
     let cli = CliFixture::new()?;
-    let bin = cli.path("tracevault-adapter-fixture");
+    let bin = cli.path("docket-adapter-fixture");
     let script = r#"#!/bin/sh
 set -eu
-[ "$TV_PLUGIN_INPUT_COUNT" = 1 ]
-[ "$TV_PLUGIN_INPUT_0" = ./input-0 ]
-read -r stamp load < "$TV_PLUGIN_INPUT_0"
+[ "$DOCKET_PLUGIN_INPUT_COUNT" = 1 ]
+[ "$DOCKET_PLUGIN_INPUT_0" = ./input-0 ]
+read -r stamp load < "$DOCKET_PLUGIN_INPUT_0"
 if [ "$1" = discover ]; then
     printf '{"native_id":"a1","title":"Fixture","updated_at":"%s"}\n' "$stamp"
 else
@@ -71,12 +71,12 @@ fi
 "#;
     fs::write(&bin, script)?;
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
-    let other = cli.path("tracevault-adapter-unselected");
+    let other = cli.path("docket-adapter-unselected");
     fs::write(&other, "#!/bin/sh\nexit 82\n")?;
     fs::set_permissions(&other, fs::Permissions::from_mode(0o700))?;
     let extra: &[&str] = &[
         "--plugin-bin",
-        "./tracevault-adapter-fixture",
+        "./docket-adapter-fixture",
         "--plugin-name",
         "fixture",
         "--plugin-input",
@@ -152,10 +152,10 @@ fn plugin_collect_reads_only_its_grant_and_cannot_write() -> TestResult {
     assert!(raw_key.is_file());
     fs::write(cli.path("chosen"), "selected\n")?;
 
-    let bin = cli.path("tracevault-adapter-probe");
+    let bin = cli.path("docket-adapter-probe");
     let script = format!(
         "#!/bin/sh\n\
-         read -r value < \"$TV_PLUGIN_INPUT_0\" || exit 10\n\
+         read -r value < \"$DOCKET_PLUGIN_INPUT_0\" || exit 10\n\
          [ \"$value\" = selected ] || exit 13\n\
          if read -r line < '{}'; then exit 11; fi\n\
          if printf x > '{}'; then exit 12; fi\n\
@@ -190,9 +190,154 @@ fn plugin_collect_reads_only_its_grant_and_cannot_write() -> TestResult {
 }
 
 #[cfg(unix)]
+#[test]
+fn plugin_sandbox_denies_both_docket_and_legacy_tracevault_archives() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let cli = CliFixture::new()?;
+    let docket_secret = cli.path(".local/share/docket/keys/raw.agekey");
+    let legacy_secret = cli.path(".local/share/tracevault/keys/raw.agekey");
+    let env_legacy_secret = cli.path("legacy-env/keys/raw.agekey");
+    for path in [&docket_secret, &legacy_secret, &env_legacy_secret] {
+        let parent = path.parent().ok_or("missing parent")?;
+        fs::create_dir_all(parent)?;
+        fs::write(path, "synthetic-private-marker\n")?;
+    }
+    let bin = cli.path("docket-adapter-dual-probe");
+    let escape = |p: &std::path::Path| p.to_string_lossy().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\n\
+         leaked=''\n\
+         for p in '{}' '{}' '{}'; do\n\
+           if read -r _ < \"$p\" 2>/dev/null; then leaked=\"${{leaked}}$p,\"; fi\n\
+         done\n\
+         printf '{{\"native_id\":\"p1\",\"title\":\"%s\"}}\\n' \"${{leaked:-denied}}\"\n",
+        escape(&docket_secret),
+        escape(&legacy_secret),
+        escape(&env_legacy_secret),
+    );
+    fs::write(&bin, script)?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+
+    // Positive control outside sandbox confirms the script can read all three files.
+    let control = std::process::Command::new(&bin).output()?;
+    assert!(control.status.success());
+    let control_row: Value = serde_json::from_slice(&control.stdout)?;
+    assert_ne!(control_row["title"], "denied");
+
+    // Sandboxed plugin invoked via docket CLI must be denied all three paths.
+    let out = cli
+        .command()
+        .env("TRACEVAULT_HOME", cli.path("legacy-env"))
+        .args([
+            "discover",
+            "--source",
+            "plugin",
+            "--json",
+            "--plugin-bin",
+            bin.to_str().ok_or("utf8 path")?,
+            "--plugin-name",
+            "dual-probe",
+        ])
+        .output()?;
+    if isolation_unavailable(&out, 1)? {
+        return Ok(());
+    }
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(rows[0]["title"], "denied");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_input_rejects_docket_and_legacy_regular_files_even_without_home() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let cli = CliFixture::new()?;
+    let bin = cli.path("docket-adapter-input-probe");
+    fs::write(&bin, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+
+    let docket_policy = cli.path(".local/share/docket/policy.toml");
+    let legacy_policy = cli.path(".local/share/tracevault/policy.toml");
+    let env_legacy_policy = cli.path("legacy-env/policy.toml");
+    let xdg_legacy_policy = cli.path("xdg-data/tracevault/policy.toml");
+    for path in [
+        &docket_policy,
+        &legacy_policy,
+        &env_legacy_policy,
+        &xdg_legacy_policy,
+    ] {
+        let parent = path.parent().ok_or("missing parent")?;
+        fs::create_dir_all(parent)?;
+        fs::write(path, "schema_version = \"0.2\"\n")?;
+    }
+    for protected in [
+        &docket_policy,
+        &legacy_policy,
+        &env_legacy_policy,
+        &xdg_legacy_policy,
+    ] {
+        let denied_input = cli
+            .command()
+            .env("TRACEVAULT_HOME", cli.path("legacy-env"))
+            .env("XDG_DATA_HOME", cli.path("xdg-data"))
+            .args([
+                "discover",
+                "--source",
+                "plugin",
+                "--json",
+                "--plugin-bin",
+                bin.to_str().ok_or("utf8 path")?,
+                "--plugin-name",
+                "input-probe",
+                "--plugin-input",
+                protected.to_str().ok_or("utf8 path")?,
+            ])
+            .output()?;
+        assert!(
+            !denied_input.status.success(),
+            "expected refusal for protected --plugin-input {}",
+            protected.display()
+        );
+    }
+
+    // With HOME unset, CLI falls back to cwd; legacy archive in cwd must still be denied.
+    let no_home_denied = cli
+        .command()
+        .current_dir(cli.0.path())
+        .env_remove("HOME")
+        .env_remove("DOCKET_HOME")
+        .env_remove("TRACEVAULT_HOME")
+        .env_remove("CASE_VAULT_HOME")
+        .args([
+            "discover",
+            "--source",
+            "plugin",
+            "--json",
+            "--plugin-bin",
+            bin.to_str().ok_or("utf8 path")?,
+            "--plugin-name",
+            "input-probe",
+            "--plugin-input",
+            legacy_policy.to_str().ok_or("utf8 path")?,
+        ])
+        .output()?;
+    assert!(
+        !no_home_denied.status.success(),
+        "expected refusal for cwd legacy --plugin-input when HOME is unset"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 fn isolation_unavailable(out: &std::process::Output, expected: i32) -> super::TestValue<bool> {
     if out.status.success()
         || cfg!(target_os = "macos")
+        || std::env::var_os("DOCKET_TEST_REQUIRE_SANDBOX").is_some()
         || std::env::var_os("TRACEVAULT_TEST_REQUIRE_SANDBOX").is_some()
     {
         return Ok(false);
@@ -415,7 +560,7 @@ os.execv(sys.argv[1], sys.argv[1:])",
         "low,high,env"
     );
     let isolated = run(
-        env!("CARGO_BIN_EXE_tracevault"),
+        env!("CARGO_BIN_EXE_docket"),
         &[&["--vault-home", "home"][..], &discover].concat(),
     )?;
     if cfg!(target_os = "linux") && !isolated.status.success() {
@@ -438,14 +583,14 @@ os.execv(sys.argv[1], sys.argv[1:])",
 fn plugin_fail_closed_before_running_windows_commands() -> TestResult {
     let cli = CliFixture::new()?;
     fs::write(
-        cli.path("tracevault-adapter-probe.cmd"),
+        cli.path("docket-adapter-probe.cmd"),
         "@echo off\r\necho ran>marker\r\n",
     )?;
     for (command, code) in [("discover", 1), ("sync", 1), ("collect", 2)] {
         let mut args = vec![
             command,
             "--plugin-bin",
-            "./tracevault-adapter-probe.cmd",
+            "./docket-adapter-probe.cmd",
             "--plugin-name",
             "probe",
         ];

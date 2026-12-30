@@ -157,8 +157,8 @@ async fn atif_v2_jsonl_writes_meta_header_and_unified_colocated_actions() -> Res
     assert_eq!(lines[0]["meta"]["schema_version"], ATIF_V2_SCHEMA_VERSION);
     assert_eq!(lines[0]["meta"]["document_type"], "trajectories");
     assert_eq!(
-        lines[0]["meta"]["extensions"]["dev.tracevault"]["exporter"],
-        "tracevault"
+        lines[0]["meta"]["extensions"]["dev.docket"]["exporter"],
+        "docket"
     );
 
     let traj = lines[1..]
@@ -190,7 +190,7 @@ async fn atif_v2_jsonl_writes_meta_header_and_unified_colocated_actions() -> Res
     assert_eq!(action1["status"], "ok");
     assert_eq!(action1["exit_code"], 0);
     assert_eq!(action1["duration_ms"], 140);
-    assert_eq!(action1["extensions"]["dev.tracevault"]["result_seq"], 3);
+    assert_eq!(action1["extensions"]["dev.docket"]["result_seq"], 3);
 
     let action2 = &steps[2]["actions"][0];
     assert_eq!(action2["name"], "lint");
@@ -201,7 +201,7 @@ async fn atif_v2_jsonl_writes_meta_header_and_unified_colocated_actions() -> Res
 
     assert_eq!(steps[3]["message"], "orphan preserved");
     assert_eq!(
-        traj["trajectory"]["extensions"]["dev.tracevault"]["case_id"],
+        traj["trajectory"]["extensions"]["dev.docket"]["case_id"],
         OPEN
     );
     Ok(())

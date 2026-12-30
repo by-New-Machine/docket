@@ -73,7 +73,7 @@ fn preview(hit: &SearchHit, staged: bool) -> DetailState {
     ]);
     let label = if staged {
         lines.push(Line::from(format!(
-            "Staged only. Run tracevault upload-and-verify {} to read this case.",
+            "Staged only. Run docket upload-and-verify {} to read this case.",
             hit.case_id
         )));
         "Staged"
@@ -443,7 +443,7 @@ pub(super) async fn load<V: SanitizedVaultReader + 'static>(
             blob_ref: refs.get(blob).cloned(),
         })
         .await
-        .map_err(|_| "Unable to read verified content. Check the vault with tracevault doctor.")?;
+        .map_err(|_| "Unable to read verified content. Check the vault with docket doctor.")?;
     page_detail(app, &response, &record, blob, &refs, hit)
 }
 

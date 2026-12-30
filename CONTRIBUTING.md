@@ -1,6 +1,6 @@
-# Contributing to TraceVault
+# Contributing to Docket
 
-This guide covers contributor policy, Rust coding standards, local verification gates, and release-isolation checks for changes to TraceVault. All participants are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+This guide covers contributor policy, Rust coding standards, local verification gates, and release-isolation checks for changes to Docket. All participants are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 > [!IMPORTANT]
 > **Human contributors only.** Using LLMs and coding agents as development tools is completely welcome, but only human contributors may appear as commit authors, co-authors, reviewers, or pull request submitters. Do not add AI or LLM `Co-Authored-By:` trailers or bot accounts to commits — you are personally responsible for understanding, testing, and standing behind every change you submit.
@@ -16,7 +16,7 @@ Before making changes, read the [architecture guide](docs/architecture.md) and r
 - Optional local assurance tools used on security-sensitive changes: [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/), [`kani-verifier`](https://model-checking.github.io/kani/), [`cargo-mutants`](https://mutants.rs/), and [`cargo-insta`](https://insta.rs/).
 - The [workspace manifest](Cargo.toml) commits [`Cargo.lock`](Cargo.lock) — pass `--locked` on checks and builds.
 
-Always test manually against a fresh temporary `TRACEVAULT_HOME` and synthetic inputs. Never commit real transcripts, client databases, key files, bearer tokens, exports, or identifying local paths in fixtures, screenshots, logs, or pull requests.
+Always test manually against a fresh temporary `DOCKET_HOME` and synthetic inputs. Never commit real transcripts, client databases, key files, bearer tokens, exports, or identifying local paths in fixtures, screenshots, logs, or pull requests.
 
 ---
 
@@ -126,14 +126,14 @@ Check that none of the four non-raw crates depend on `raw-custody`, and that `tv
 ```
 
 > [!IMPORTANT]
-> **Build `tv-cli` and `tv-daemon` in separate Cargo invocations.** A combined workspace or multi-package release build can unify `tv-vault` features and link `raw-custody` into `tracevaultd`. Workspace checks and tests are fine for development, but their build artifacts are unsuitable for distribution. Keep this separation in [`.github/workflows/release.yml`](.github/workflows/release.yml) and any downstream packaging.
+> **Build `tv-cli` and `tv-daemon` in separate Cargo invocations.** A combined workspace or multi-package release build can unify `tv-vault` features and link `raw-custody` into `docketd`. Workspace checks and tests are fine for development, but their build artifacts are unsuitable for distribution. Keep this separation in [`.github/workflows/release.yml`](.github/workflows/release.yml) and any downstream packaging.
 
 ```sh
 cargo build --release --locked -p tv-cli
 cargo build --release --locked -p tv-daemon
 ```
 
-Then run the [`nm -C` and `strings` checks](SECURITY.md#release-isolation) on the unstripped `target/release/tracevaultd` binary before any `strip` step — a dependency tree check alone cannot verify what was compiled into a binary artifact.
+Then run the [`nm -C` and `strings` checks](SECURITY.md#release-isolation) on the unstripped `target/release/docketd` binary before any `strip` step — a dependency tree check alone cannot verify what was compiled into a binary artifact.
 
 ---
 
@@ -144,7 +144,7 @@ Then run the [`nm -C` and `strings` checks](SECURITY.md#release-isolation) on th
 - [ ] Run `./scripts/check` and record any skipped checks. Include the documentation tests when changing commands, examples or the bundled guide.
 - [ ] Run `cargo kani -p tv-spec` and/or `cargo mutants -p tv-spec -p tv-redact -p tv-gateway` when modifying policy, state transitions, redaction, or gateway code.
 - [ ] Verify `0 unsafe`, `0 #[allow]`/`#[expect]`, `0` `.unwrap()`/`.expect()`/`panic!`/`dbg!`, and `<= 1000` LOC per source file under `crates/*/src/`.
-- [ ] Verify all four non-raw dependency trees and inspect the separately built unstripped `tracevaultd` binary.
+- [ ] Verify all four non-raw dependency trees and inspect the separately built unstripped `docketd` binary.
 - [ ] Confirm fixtures, tests, and diagnostics contain only synthetic, non-identifying data (assemble synthetic token patterns with `concat!`).
 - [ ] Update affected docs, JSON schemas, and [`CHANGELOG.md`](CHANGELOG.md).
 - [ ] Call out compatibility, migration, key-custody, or [data-rights](docs/privacy-and-data-rights.md) impacts.

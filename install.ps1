@@ -2,7 +2,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$Repo = 'by-New-Machine/tracevault'
+$Repo = 'by-New-Machine/docket'
 $BaseUrl = "https://github.com/$Repo"
 $AllowedHosts = @(
     'github.com',
@@ -13,7 +13,7 @@ $MaxBinaryBytes = 256MB
 
 function Fail {
     param([Parameter(Mandatory = $true)][string]$Message)
-    [Console]::Error.WriteLine("tracevault install: $Message")
+    [Console]::Error.WriteLine("docket install: $Message")
     exit 1
 }
 
@@ -334,21 +334,21 @@ try {
 }
 [System.Net.ServicePointManager]::SecurityProtocol = $proto
 
-$verifyAttestation = if ([string]::IsNullOrEmpty($env:TRACEVAULT_VERIFY_ATTESTATION)) { '0' } else { $env:TRACEVAULT_VERIFY_ATTESTATION }
+$verifyAttestation = if ([string]::IsNullOrEmpty($env:DOCKET_VERIFY_ATTESTATION)) { '0' } else { $env:DOCKET_VERIFY_ATTESTATION }
 if ($verifyAttestation -notin @('0', '1')) {
-    Fail "TRACEVAULT_VERIFY_ATTESTATION must be '0' or '1'"
+    Fail "DOCKET_VERIFY_ATTESTATION must be '0' or '1'"
 }
 
-$rawInstallDir = if (-not [string]::IsNullOrEmpty($env:TRACEVAULT_INSTALL_DIR)) {
-    $env:TRACEVAULT_INSTALL_DIR
+$rawInstallDir = if (-not [string]::IsNullOrEmpty($env:DOCKET_INSTALL_DIR)) {
+    $env:DOCKET_INSTALL_DIR
 } elseif (-not [string]::IsNullOrEmpty($env:USERPROFILE)) {
     Join-Path $env:USERPROFILE '.local\bin'
 } else {
-    Fail 'USERPROFILE must be set when TRACEVAULT_INSTALL_DIR is unset'
+    Fail 'USERPROFILE must be set when DOCKET_INSTALL_DIR is unset'
 }
 
 $installDir = Resolve-InstallDir -Raw $rawInstallDir
-$dest = Join-Path $installDir 'tracevault.exe'
+$dest = Join-Path $installDir 'docket.exe'
 if (Test-Path -LiteralPath $dest) {
     $destAttrs = [System.IO.File]::GetAttributes($dest)
     if (($destAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or ($destAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
@@ -358,8 +358,8 @@ if (Test-Path -LiteralPath $dest) {
 
 $target = Get-WindowsTarget
 
-if (-not [string]::IsNullOrEmpty($env:TRACEVAULT_VERSION)) {
-    $tag = $env:TRACEVAULT_VERSION
+if (-not [string]::IsNullOrEmpty($env:DOCKET_VERSION)) {
+    $tag = $env:DOCKET_VERSION
     Assert-ValidTag -Tag $tag
 } else {
     $latestUrl = Invoke-StrictHttps -Url "$BaseUrl/releases/latest" -TimeoutSec 60 -ResolveLatestTag
@@ -371,10 +371,10 @@ if (-not [string]::IsNullOrEmpty($env:TRACEVAULT_VERSION)) {
     Assert-ValidTag -Tag $tag
 }
 
-$archive = "tracevault-$tag-$target.zip"
+$archive = "docket-$tag-$target.zip"
 $downloadBase = "$BaseUrl/releases/download/$tag"
 
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tracevault-install-" + [Guid]::NewGuid().ToString('N'))
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("docket-install-" + [Guid]::NewGuid().ToString('N'))
 $stage = $null
 
 try {
@@ -398,7 +398,7 @@ try {
     if ($verifyAttestation -eq '1') {
         $gh = @(Get-Command gh -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue)
         if ($gh.Length -eq 0 -or $null -eq $gh[0]) {
-            Fail 'TRACEVAULT_VERIFY_ATTESTATION=1 requires gh CLI'
+            Fail 'DOCKET_VERIFY_ATTESTATION=1 requires gh CLI'
         }
         & $gh[0].Source attestation verify $archivePath --repo $Repo --signer-workflow "$Repo/.github/workflows/release.yml"
         if ($LASTEXITCODE -ne 0) {
@@ -417,7 +417,10 @@ try {
             if ($mode -eq 0xA000) {
                 Fail 'archive contains symlink entry'
             }
-            if ($entry.FullName -ceq 'tracevault.exe') {
+            if (($mode -ne 0 -and $mode -ne 0x8000) -or (($entry.ExternalAttributes -band 0x10) -ne 0)) {
+                Fail 'archive contains non-regular entry'
+            }
+            if ($entry.FullName -ceq 'docket.exe') {
                 $binEntry = $entry
                 $binCount++
             } elseif ($entry.FullName -ceq 'LICENSE') {
@@ -433,7 +436,7 @@ try {
             Fail 'extracted binary size is invalid or exceeds limit'
         }
 
-        $stage = Join-Path $installDir ('.tracevault.tmp.' + [Guid]::NewGuid().ToString('N') + '.exe')
+        $stage = Join-Path $installDir ('.docket.tmp.' + [Guid]::NewGuid().ToString('N') + '.exe')
         $inStream = $binEntry.Open()
         try {
             $outStream = [System.IO.File]::Open($stage, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
@@ -465,11 +468,12 @@ try {
     if ($LASTEXITCODE -ne 0) {
         Fail 'staged binary failed to execute --version'
     }
-    $ver = (@($verOutput) -join "`n").Trim()
-    $expectedVer = "tracevault $($tag.Substring(1))"
-    if ($ver -cne $expectedVer) {
+    $verLines = @($verOutput)
+    $expectedVer = "docket $($tag.Substring(1))"
+    if ($verLines.Count -ne 1 -or $verLines[0] -cne $expectedVer) {
         Fail "binary version mismatch (expected '$expectedVer')"
     }
+    $ver = $verLines[0]
 
     if (Test-Path -LiteralPath $dest) {
         $destAttrs = [System.IO.File]::GetAttributes($dest)
@@ -484,11 +488,11 @@ try {
 
     Write-Output "Installed $ver to $dest"
     if ($verifyAttestation -ne '1') {
-        Write-Output 'Tip: set TRACEVAULT_VERIFY_ATTESTATION=1 (requires gh) to also verify build provenance.'
+        Write-Output 'Tip: set DOCKET_VERIFY_ATTESTATION=1 (requires gh) to also verify build provenance.'
     }
     $pathEntries = ($env:PATH -split ';') | ForEach-Object { $_.TrimEnd('\') }
     if ($installDir.TrimEnd('\') -notin $pathEntries) {
-        Write-Output "Add $installDir to PATH to run tracevault directly."
+        Write-Output "Add $installDir to PATH to run docket directly."
     }
 } finally {
     if ($stage -and (Test-Path -LiteralPath $stage)) {

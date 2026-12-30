@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 
-REPO="by-New-Machine/tracevault"
+REPO="by-New-Machine/docket"
 BASE_URL="https://github.com/$REPO"
 tmpdir=""
 stage=""
 
 fail() {
-	printf 'tracevault install: %s\n' "$1" >&2
+	printf 'docket install: %s\n' "$1" >&2
 	exit 1
 }
 
@@ -102,10 +102,10 @@ validate_install_dir() {
 detect_target() {
 	os=$(uname -s)
 	arch=$(uname -m)
-	libc="${TRACEVAULT_LIBC:-}"
+	libc="${DOCKET_LIBC:-}"
 	case "$libc" in
 	"" | gnu | musl) ;;
-	*) fail "TRACEVAULT_LIBC must be empty, 'gnu', or 'musl'" ;;
+	*) fail "DOCKET_LIBC must be empty, 'gnu', or 'musl'" ;;
 	esac
 	case "$os:$arch" in
 	Darwin:arm64)
@@ -145,31 +145,31 @@ command -v curl >/dev/null 2>&1 || fail "curl is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 command -v awk >/dev/null 2>&1 || fail "awk is required"
 
-verify_attestation="${TRACEVAULT_VERIFY_ATTESTATION:-0}"
+verify_attestation="${DOCKET_VERIFY_ATTESTATION:-0}"
 case "$verify_attestation" in
 0 | 1) ;;
-*) fail "TRACEVAULT_VERIFY_ATTESTATION must be '0' or '1'" ;;
+*) fail "DOCKET_VERIFY_ATTESTATION must be '0' or '1'" ;;
 esac
 
-if [ -n "${TRACEVAULT_INSTALL_DIR:-}" ]; then
-	raw_install_dir="$TRACEVAULT_INSTALL_DIR"
+if [ -n "${DOCKET_INSTALL_DIR:-}" ]; then
+	raw_install_dir="$DOCKET_INSTALL_DIR"
 else
 	case "${HOME:-}" in
 	/*) raw_install_dir="$HOME/.local/bin" ;;
-	*) fail "HOME must be set to an absolute path when TRACEVAULT_INSTALL_DIR is unset" ;;
+	*) fail "HOME must be set to an absolute path when DOCKET_INSTALL_DIR is unset" ;;
 	esac
 fi
 
 install_dir=$(validate_install_dir "$raw_install_dir")
-dest="$install_dir/tracevault"
+dest="$install_dir/docket"
 if [ -L "$dest" ] || [ -d "$dest" ]; then
 	fail "destination path must not be a symlink or directory"
 fi
 
 target=$(detect_target)
 
-if [ -n "${TRACEVAULT_VERSION:-}" ]; then
-	tag="$TRACEVAULT_VERSION"
+if [ -n "${DOCKET_VERSION:-}" ]; then
+	tag="$DOCKET_VERSION"
 	validate_tag "$tag"
 else
 	latest_url=$(curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 \
@@ -183,11 +183,11 @@ else
 	validate_tag "$tag"
 fi
 
-archive="tracevault-${tag}-${target}.tar.gz"
+archive="docket-${tag}-${target}.tar.gz"
 download_base="$BASE_URL/releases/download/$tag"
 
 umask 077
-tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/tracevault-install.XXXXXX") || fail "failed to create temp directory"
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/docket-install.XXXXXX") || fail "failed to create temp directory"
 archive_path="$tmpdir/$archive"
 sums_path="$tmpdir/SHA256SUMS.txt"
 
@@ -219,7 +219,7 @@ actual=$(compute_sha256 "$archive_path")
 [ "$actual" = "$expected" ] || fail "SHA-256 checksum mismatch for $archive"
 
 if [ "$verify_attestation" = "1" ]; then
-	command -v gh >/dev/null 2>&1 || fail "TRACEVAULT_VERIFY_ATTESTATION=1 requires gh CLI"
+	command -v gh >/dev/null 2>&1 || fail "DOCKET_VERIFY_ATTESTATION=1 requires gh CLI"
 	gh attestation verify "$archive_path" \
 		--repo "$REPO" \
 		--signer-workflow "$REPO/.github/workflows/release.yml" ||
@@ -231,7 +231,7 @@ list_path="$tmpdir/tar-list.txt"
 LC_ALL=C tar -tzf "$archive_path" >"$names_path" || fail "failed to list archive members"
 LC_ALL=C awk '
 	{
-		if ($0 == "tracevault") {
+		if ($0 == "docket") {
 			bins++
 		} else if ($0 == "LICENSE") {
 			licenses++
@@ -255,16 +255,18 @@ LC_ALL=C awk '
 	}
 ' "$list_path" || fail "archive contains non-regular entries"
 
-stage=$(mktemp "$install_dir/.tracevault.tmp.XXXXXX") || fail "failed to create staging file in $install_dir"
-tar -xzOf "$archive_path" tracevault >"$stage" || fail "failed to extract tracevault binary"
+stage=$(mktemp "$install_dir/.docket.tmp.XXXXXX") || fail "failed to create staging file in $install_dir"
+tar -xzOf "$archive_path" docket >"$stage" || fail "failed to extract docket binary"
 if [ ! -f "$stage" ] || [ -L "$stage" ] || [ ! -s "$stage" ]; then
 	fail "extracted binary is missing, empty, or not a regular file"
 fi
 chmod 0755 "$stage" || fail "failed to set executable mode on staged binary"
 
-ver=$("$stage" --version) || fail "staged binary failed to execute --version"
-expected_ver="tracevault ${tag#v}"
-[ "$ver" = "$expected_ver" ] || fail "binary version mismatch (expected '$expected_ver')"
+ver_out=$("$stage" --version && printf x) || fail "staged binary failed to execute --version"
+expected_ver="docket ${tag#v}"
+expected_ver_out="${expected_ver}
+x"
+[ "$ver_out" = "$expected_ver_out" ] || fail "binary version mismatch (expected '$expected_ver')"
 
 if [ -L "$dest" ] || [ -d "$dest" ]; then
 	fail "destination path changed to a symlink or directory"
@@ -272,11 +274,11 @@ fi
 mv -f "$stage" "$dest" || fail "failed to move binary into $dest"
 stage=""
 
-printf 'Installed %s to %s\n' "$ver" "$dest"
+printf 'Installed %s to %s\n' "$expected_ver" "$dest"
 if [ "$verify_attestation" != "1" ]; then
-	printf 'Tip: set TRACEVAULT_VERIFY_ATTESTATION=1 (requires gh) to also verify build provenance.\n'
+	printf 'Tip: set DOCKET_VERIFY_ATTESTATION=1 (requires gh) to also verify build provenance.\n'
 fi
 case ":$PATH:" in
 *:"$install_dir":*) ;;
-*) printf 'Add %s to PATH to run tracevault directly.\n' "$install_dir" ;;
+*) printf 'Add %s to PATH to run docket directly.\n' "$install_dir" ;;
 esac

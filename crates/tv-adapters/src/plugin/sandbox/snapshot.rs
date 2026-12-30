@@ -47,13 +47,19 @@ fn exclusions(config: &PluginSandboxConfig) -> io::Result<Exclusions> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
+    // ADR-0002: exclude both current docket and legacy tracevault archive paths from plugins.
     paths.extend(
-        ["TRACEVAULT_HOME", "CASE_VAULT_HOME"]
+        ["DOCKET_HOME", "TRACEVAULT_HOME", "CASE_VAULT_HOME"]
             .into_iter()
             .filter_map(value),
     );
-    if let Some(home) = value("HOME") {
+    let default_home = value("HOME")
+        .filter(|p| is_allowed_local_disk_path(p))
+        .or_else(|| env::current_dir().ok());
+    if let Some(home) = default_home {
         paths.extend([
+            home.join(".local/share/docket"),
+            home.join(".config/docket"),
             home.join(".local/share/tracevault"),
             home.join(".config/tracevault"),
         ]);
@@ -62,7 +68,7 @@ fn exclusions(config: &PluginSandboxConfig) -> io::Result<Exclusions> {
         ["XDG_DATA_HOME", "XDG_CONFIG_HOME"]
             .into_iter()
             .filter_map(value)
-            .map(|p| p.join("tracevault")),
+            .flat_map(|p| [p.join("docket"), p.join("tracevault")]),
     );
     let mut unique = BTreeSet::new();
     for path in paths {

@@ -1,6 +1,6 @@
 [package]
 name = "tv-daemon"
-description = "Self-hosted tracevaultd server (NVMe/ZFS CAS receiver, secondary replication, sanitized-only Streamable HTTP MCP)"
+description = "Self-hosted docketd server (NVMe/ZFS CAS receiver, secondary replication, sanitized-only Streamable HTTP MCP)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,7 @@ name = "tv_daemon"
 path = "src/lib.rs"
 
 [[bin]]
-name = "tracevaultd"
+name = "docketd"
 path = "src/main.rs"
 
 [lints]
@@ -50,8 +50,8 @@ tokio.workspace = true
 turmoil = "=0.7.2"
 
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/tracevaultd-v{ version }-{ target }{ archive-suffix }"
-bin-dir = "tracevaultd{ binary-ext }"
+pkg-url = "{ repo }/releases/download/v{ version }/docketd-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "docketd{ binary-ext }"
 pkg-fmt = "tgz"
 
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
