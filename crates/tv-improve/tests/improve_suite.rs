@@ -897,3 +897,90 @@ fn subagent_cards_are_excluded_from_clusters_and_eval_by_default() -> TestResult
     );
     Ok(())
 }
+
+#[test]
+fn catalog_cost_scope_and_balanced_attribution() -> TestResult {
+    use tv_improve::{ModelCatalog, summarize_cost_efficiency};
+    let catalog = ModelCatalog::embedded()?;
+    let mut row = sample("aaa", Some(DEMO), &[])?;
+    row.card.outcome = "success".into();
+    row.card.metrics.models = vec![
+        "gpt-4.1".into(),
+        "openai/gpt-4.1-high".into(),
+        "o3:free".into(),
+    ];
+    row.card.metrics.total_tokens = Some(1_000_000);
+    row.card.metrics.estimated_cost_micros = None;
+    let estimate = catalog.estimate_card_cost(&row.card);
+    assert_eq!(estimate.canonical_models, ["openai/gpt-4.1", "openai/o3"]);
+    assert_eq!(estimate.min_context_window_tokens, Some(200_000));
+    assert_eq!(estimate.estimated_cost_micros, Some(1_600_000));
+    let mut other = sample("bbb", Some(DEMO), &[])?;
+    other.card.metrics.models = vec!["unknown".into(), "o3".into()];
+    other.card.metrics.total_tokens = Some(3);
+    other.card.metrics.estimated_cost_micros = None;
+    other.card.outcome = "success".into();
+    assert_eq!(
+        catalog
+            .estimate_card_cost(&other.card)
+            .estimated_cost_micros,
+        None
+    );
+    let mut failed = sample("ccc", Some(DEMO), &[])?;
+    failed.card.metrics.models = vec!["unknown".into()];
+    failed.card.metrics.total_tokens = None;
+    failed.card.metrics.estimated_cost_micros = Some(400_000);
+    failed.card.outcome = "failed".into();
+    let mut child = sample("ddd", Some(DEMO), &[])?;
+    child.card.parent_session_id = Some("aaa".into());
+    let source = MemoryCards {
+        rows: vec![row, other, failed, child, sample("eee", None, &[])?],
+        ..Default::default()
+    };
+    let mut filter = ImproveFilter {
+        repo_id: Some(DEMO.into()),
+        ..Default::default()
+    };
+    let report = summarize_cost_efficiency(&source, &filter, &catalog)?;
+    assert_eq!(
+        (
+            report.total_cases,
+            report.priced_cases,
+            report.unpriced_cases
+        ),
+        (3, 2, 1)
+    );
+    assert_eq!((report.successful_cases, report.failed_cases), (2, 1));
+    assert_eq!(report.total_tokens, 1_000_003);
+    assert_eq!(report.total_estimated_cost_micros, 2_000_000);
+    assert_eq!(report.cost_per_success_micros, Some(2_000_000));
+    assert_eq!(report.loop_burn_bps, 2_000);
+    assert_eq!(
+        report
+            .by_model
+            .iter()
+            .map(|m| m.estimated_cost_micros)
+            .collect::<Vec<_>>(),
+        [1_600_000, 400_000, 0]
+    );
+    assert_eq!(
+        report.by_model.iter().map(|m| m.total_tokens).sum::<u64>(),
+        report.total_tokens
+    );
+    filter.include_subagents = true;
+    assert_eq!(
+        summarize_cost_efficiency(&source, &filter, &catalog)?.total_cases,
+        4
+    );
+    filter.allowed_rights = Some(vec![]);
+    assert_eq!(
+        summarize_cost_efficiency(&source, &filter, &catalog)?,
+        tv_improve::CostEfficiencyReport::default()
+    );
+    filter.allowed_rights = Some(vec![DataRights::ClientNda]);
+    assert!(matches!(
+        summarize_cost_efficiency(&source, &filter, &catalog),
+        Err(ImproveError::ClientNdaNotAllowed)
+    ));
+    Ok(())
+}

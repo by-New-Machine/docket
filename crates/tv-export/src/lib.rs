@@ -1,6 +1,8 @@
+mod atif_v2;
 mod exporter;
 mod formats;
 mod parquet_writer;
+mod tar_writer;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -13,6 +15,8 @@ use tv_spec::{CaseId, Classification, DataRights, SpecError};
 
 /// Schema version of each trajectory in the ATIF-v1.6 JSON array.
 pub const ATIF_SCHEMA_VERSION: &str = "ATIF-v1.6";
+/// Schema version of ATIF v2.0 NDJSON and tar.zst trajectory exports.
+pub const ATIF_V2_SCHEMA_VERSION: &str = "ATIF-v2.0";
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -64,6 +68,10 @@ pub enum ExportFormat {
     Parquet,
     /// A JSON array of trajectories, each pinned to [`ATIF_SCHEMA_VERSION`].
     AtifJson,
+    /// Newline-delimited ATIF v2.0 records (`meta` header + `trajectory` lines with unified `actions`).
+    AtifV2Jsonl,
+    /// Deterministic POSIX ustar `.tar.zst` archive containing per-case `.atif.jsonl` files and `manifest.json`.
+    AtifV2TarZst,
     SftJsonl,
     /// One preference pair per case with nonblank chosen and rejected answers.
     DpoJsonl,

@@ -32,6 +32,27 @@ fn missing_evidence() -> ImproveError {
 }
 
 impl Cards<'_> {
+    pub(crate) fn one(&self, id: &CaseId) -> Result<CaseCard, ImproveError> {
+        // Only the list API checks the repository against the index.
+        if self.repo.is_some() {
+            return self
+                .evidence(std::slice::from_ref(id))?
+                .pop()
+                .ok_or_else(missing_evidence);
+        }
+        let record = self
+            .source
+            .get_searchable_card(id, self.rights)
+            .map_err(|_| ImproveError::EvalFailed("cannot read searchable card".into()))?
+            .filter(|record| &record.case_id == id)
+            .ok_or_else(missing_evidence)?;
+        let card = self.decode(&record)?;
+        if !self.include_subagents && card.parent_session_id.is_some() {
+            return Err(missing_evidence());
+        }
+        Ok(card)
+    }
+
     fn decode(&self, record: &SearchableCardRecord) -> Result<CaseCard, ImproveError> {
         let card: CaseCard = serde_json::from_str(&record.card_json)
             .map_err(|_| ImproveError::EvalFailed("invalid indexed card JSON".into()))?;

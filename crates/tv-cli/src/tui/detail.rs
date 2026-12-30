@@ -1,7 +1,9 @@
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::fmt::Write;
+use std::sync::OnceLock;
 use tv_gateway::{ReadCaseRequest, ReadCaseResponse};
+use tv_improve::{ModelCatalog, format_usd_micros};
 use tv_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex};
 use tv_spec::{Actor, CaseCard, EventSpan, EventType, HexDigest64, ReadView, RevisionNumber};
 use tv_vault::SanitizedVaultReader;
@@ -46,6 +48,13 @@ fn section(lines: &mut Vec<Line<'static>>, title: &str, items: &[String], color:
     }
 }
 
+fn embedded_catalog() -> Option<&'static ModelCatalog> {
+    static CATALOG: OnceLock<Option<ModelCatalog>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| ModelCatalog::embedded().ok())
+        .as_ref()
+}
+
 fn card(body: &str, record: &IndexedRevisionRecord) -> Result<Vec<Line<'static>>, String> {
     let case: CaseCard = serde_json::from_str(body).map_err(|_| "Invalid sanitized card.")?;
     let badge = classification_label(record.classification);
@@ -70,7 +79,7 @@ fn card(body: &str, record: &IndexedRevisionRecord) -> Result<Vec<Line<'static>>
     if !case.error_tags.is_empty() {
         lines.push(row("Errors", &case.error_tags.join(" · ")));
     }
-    let metrics = case.metrics;
+    let metrics = &case.metrics;
     let duration = if metrics.duration_sec >= 60 {
         format!(
             "{}m {:02}s",
@@ -87,8 +96,25 @@ fn card(body: &str, record: &IndexedRevisionRecord) -> Result<Vec<Line<'static>>
             metrics.event_count, metrics.tool_calls
         ),
     ));
-    if !metrics.models.is_empty() {
-        lines.push(row("Models", &metrics.models.join(" · ")));
+    let estimate = embedded_catalog().map(|catalog| catalog.estimate_card_cost(&case));
+    let models_display = estimate
+        .as_ref()
+        .filter(|e| !e.canonical_models.is_empty())
+        .map(|e| e.canonical_models.join(" · "))
+        .or_else(|| (!case.metrics.models.is_empty()).then(|| case.metrics.models.join(" · ")));
+    if let Some(models) = models_display {
+        let mut label = models;
+        if let Some(ctx) = estimate.as_ref().and_then(|e| e.min_context_window_tokens) {
+            let _ = write!(label, " ({}k ctx)", ctx / 1_000);
+        }
+        lines.push(row("Models", &label));
+    }
+    if let Some(cost) = estimate.as_ref().and_then(|e| e.estimated_cost_micros) {
+        let mut summary = format_usd_micros(cost);
+        if let Some(tokens) = case.metrics.total_tokens {
+            let _ = write!(summary, " · {tokens} tokens");
+        }
+        lines.push(row("Est. cost", &summary));
     }
     if !case.goal.is_empty() {
         lines.push(Line::default());

@@ -9,6 +9,8 @@ fn export_cli_writes_all_formats_with_explicit_rights_and_filters() -> TestResul
     for (format, reported, field) in [
         ("parquet", "parquet", ""),
         ("atif", "atif_json", "steps"),
+        ("atif-v2-jsonl", "atif_v2_jsonl", "steps"),
+        ("atif-v2-tar-zst", "atif_v2_tar_zst", ""),
         ("sft", "sft_jsonl", "messages"),
         ("dpo", "dpo_jsonl", "chosen"),
         ("rlvr", "rlvr_jsonl", "reward"),
@@ -44,6 +46,25 @@ fn export_cli_writes_all_formats_with_explicit_rights_and_filters() -> TestResul
         let bytes = fs::read(cli.path(format))?;
         if format == "parquet" {
             assert!(bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"));
+            continue;
+        }
+        if format == "atif-v2-tar-zst" {
+            // Standard zstd frame magic (0xFD2FB528 LE) wrapping POSIX ustar tar archive.
+            assert!(bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+            continue;
+        }
+        if format == "atif-v2-jsonl" {
+            let text = std::str::from_utf8(&bytes)?;
+            let lines: Vec<Value> = text
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0]["type"], "meta");
+            assert_eq!(lines[0]["meta"]["schema_version"], "ATIF-v2.0");
+            assert_eq!(lines[1]["type"], "trajectory");
+            assert_eq!(lines[1]["trajectory"]["session_id"], CASE);
+            assert!(!lines[1]["trajectory"][field].is_null());
             continue;
         }
         let doc: Value = serde_json::from_slice(&bytes)?;
@@ -340,5 +361,46 @@ fn improve_cli_fails_closed_on_corrupt_card_json_under_repo_policy() -> TestResu
     drop(conn);
     let err = cli.run(&["improve", "cluster", "--min-cases", "1"], 1)?;
     assert!(err.contains("cannot list searchable cards"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn search_events_cli_finds_event_bodies_and_excludes_restricted_cases() -> TestResult {
+    let cli = CliFixture::new()?;
+    let open_id = collect_failure(&cli, "evt-open", "own-open", "normal")?;
+    let nda_id = collect_failure(&cli, "evt-nda", "client-nda", "secret")?;
+
+    let hits = cli.json(&["search", "--events", "TLS"])?;
+    let rows = hits.as_array().ok_or("expected JSON array")?;
+    assert_ne!(rows.len(), 0);
+    assert!(rows.iter().all(|row| row["case_id"] == open_id));
+    assert!(rows.iter().all(|row| row["case_id"] != nda_id));
+    assert!(rows.iter().any(|row| row["seq"].as_u64().is_some()));
+
+    let nda_hits = cli.json(&["search", "--events", "--case", &nda_id])?;
+    assert_eq!(nda_hits, serde_json::json!([]));
+
+    let text = cli.run(&["search", "--events", "TLS"], 0)?;
+    assert!(text.contains(&open_id));
+    assert!(!text.contains(&nda_id));
+
+    cli.run(&["search", "--tool", "shell"], 2)?;
+    cli.run(&["search", "--events", "--outcome", "failed"], 2)?;
+    Ok(())
+}
+
+#[test]
+fn improve_costs_cli_summarizes_searchable_cases_and_blocks_client_nda() -> TestResult {
+    let cli = CliFixture::new()?;
+    let _open_id = collect_failure(&cli, "cost-open", "own-open", "normal")?;
+    let _nda_id = collect_failure(&cli, "cost-nda", "client-nda", "secret")?;
+
+    let report = cli.json(&["improve", "costs"])?;
+    assert_eq!(report["total_cases"], 1);
+    let text = cli.run(&["improve", "costs"], 0)?;
+    assert!(text.contains("1 cases"));
+    assert!(text.contains("loop burn"));
+
+    cli.run(&["improve", "--allow-rights", "client-nda", "costs"], 2)?;
     Ok(())
 }
