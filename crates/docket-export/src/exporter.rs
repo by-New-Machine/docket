@@ -12,8 +12,8 @@ use docket_index::{
 };
 use docket_spec::{
     Blake3Digest, CaseCard, CaseId, CaseManifest, Classification, ContentOrigin, DataRights,
-    EventSpan, RevisionNumber, RlvrGate, SafeRelPath, Sensitivity, TrainingEligibility,
-    TrainingReviewRecord, can_export_with_training_gate,
+    EventSpan, HexDigest64, RevisionNumber, RlvrGate, SafeRelPath, Sensitivity,
+    TrainingEligibility, TrainingReviewRecord, can_export_with_training_gate,
 };
 use docket_vault::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedKeyRing, SanitizedVaultReader, open_sanitized_object,
@@ -53,6 +53,8 @@ impl<I, V, K> fmt::Debug for VaultTrajectoryExporter<I, V, K> {
 pub(super) struct Trajectory {
     pub card: CaseCard,
     pub revision: RevisionNumber,
+    pub manifest_sha256: HexDigest64,
+    pub source: Option<String>,
     pub rights: DataRights,
     pub rlvr_reward: Option<f64>,
     pub provenance: Option<CaseProvenance>,
@@ -326,7 +328,10 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
     }
 
     fn strict_binding(&self, request: &ExportRequest) -> bool {
-        request.format == ExportFormat::RlvrJsonl || self.training_reviews.is_some()
+        matches!(
+            request.format,
+            ExportFormat::RlvrJsonl | ExportFormat::AuditPack
+        ) || self.training_reviews.is_some()
     }
 
     fn provenance_enabled(&self, request: &ExportRequest) -> bool {
@@ -483,16 +488,30 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         )?)
     }
 
-    async fn load(&self, selection: &Selection) -> Result<Trajectory, ExportError> {
+    async fn load(
+        &self,
+        selection: &Selection,
+        manifest: Option<&CaseManifest>,
+        effective_classification: Classification,
+    ) -> Result<Trajectory, ExportError> {
         let card: CaseCard = serde_json::from_slice(&self.read(&selection.binding.card).await?)
             .map_err(|_| ExportError::InvalidTrajectory("card JSON"))?;
         if card.case_id != selection.binding.case_id {
             return Err(ExportError::InvalidTrajectory("card case ID"));
         }
+        let source = manifest.and_then(|m| {
+            m.provenance()
+                .clients
+                .iter()
+                .find(|client| !client.is_empty())
+                .cloned()
+        });
         Ok(Trajectory {
             card,
             revision: selection.binding.revision,
-            rights: selection.classification.data_rights(),
+            manifest_sha256: selection.binding.manifest_sha256.clone(),
+            source,
+            rights: effective_classification.data_rights(),
             rlvr_reward: None,
             provenance: None,
         })
@@ -587,17 +606,19 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         strict_binding: bool,
         case: &Selection,
     ) -> Result<Option<(Option<CaseManifest>, Trajectory)>, ExportError> {
-        let manifest = if strict_binding {
+        let (manifest, effective_classification) = if strict_binding {
             let manifest =
                 crate::verified_evidence_manifest(&self.vault, &self.key_ring, &case.binding)
                     .await?;
             let classification = case.classification.ratchet(manifest.classification());
             request.allows_case(classification, manifest.allow_export())?;
-            Some(manifest)
+            (Some(manifest), classification)
         } else {
-            None
+            (None, case.classification)
         };
-        let data = self.load(case).await?;
+        let data = self
+            .load(case, manifest.as_ref(), effective_classification)
+            .await?;
         let manifest_repo_vetoed = manifest.as_ref().is_some_and(|m| {
             m.project().repo_id != data.card.repo_id
                 && self.is_repo_vetoed(m.project().repo_id.as_deref())

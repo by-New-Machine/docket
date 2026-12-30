@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::atif_v2::{AtifV2JsonlWriter, AtifV2TarZstWriter};
+use crate::audit_pack::AuditPackWriter;
 use crate::exporter::Trajectory;
 use crate::parquet_writer::ParquetWriter;
 use crate::{ATIF_SCHEMA_VERSION, ExportError, ExportFormat};
@@ -23,6 +24,7 @@ pub(super) enum Writer<'a> {
     Parquet(Box<ParquetWriter<'a>>),
     AtifV2Jsonl(AtifV2JsonlWriter<'a>),
     AtifV2TarZst(Box<AtifV2TarZstWriter<'a>>),
+    AuditPack(AuditPackWriter<'a>),
     Json {
         output: BufWriter<&'a mut File>,
         format: JsonFormat,
@@ -48,6 +50,9 @@ impl<'a> Writer<'a> {
             }
             ExportFormat::AtifV2TarZst => {
                 return Ok(Self::AtifV2TarZst(Box::new(AtifV2TarZstWriter::new(file)?)));
+            }
+            ExportFormat::AuditPack => {
+                return Ok(Self::AuditPack(AuditPackWriter::new(file)));
             }
             ExportFormat::AtifJson => JsonFormat::AtifJson,
             ExportFormat::SftJsonl => JsonFormat::SftJsonl,
@@ -86,6 +91,7 @@ impl<'a> Writer<'a> {
             Self::Parquet(writer) => writer.write(data, reader),
             Self::AtifV2Jsonl(writer) => writer.write(data, reader),
             Self::AtifV2TarZst(writer) => writer.write(data, reader),
+            Self::AuditPack(writer) => writer.write(data, reader),
             Self::Json {
                 output,
                 format,
@@ -107,6 +113,7 @@ impl<'a> Writer<'a> {
             Self::Parquet(writer) => writer.finish()?,
             Self::AtifV2Jsonl(writer) => writer.finish()?,
             Self::AtifV2TarZst(writer) => writer.finish()?,
+            Self::AuditPack(writer) => writer.finish()?,
             Self::Json {
                 mut output, format, ..
             } => {

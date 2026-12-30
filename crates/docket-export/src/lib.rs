@@ -1,5 +1,6 @@
 mod assessment;
 mod atif_v2;
+mod audit_pack;
 mod binding;
 mod exporter;
 mod formats;
@@ -13,6 +14,9 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 pub use assessment::{Acceptance, Assessment, AssessmentSet, Verification};
+pub use audit_pack::{
+    AUDIT_PACK_MAX_PREVIEW_CHARS, AUDIT_PACK_MAX_TRACE_ENTRIES, AUDIT_PACK_VERSION,
+};
 pub use binding::verified_evidence_manifest;
 use docket_spec::{CaseId, Classification, DataRights, SpecError};
 pub use exporter::VaultTrajectoryExporter;
@@ -99,6 +103,8 @@ pub enum ExportFormat {
     DpoJsonl,
     RlvrJsonl,
     SweBench,
+    /// Privacy-safe per-case audit bundle (`docket-audit-pack-v1`) verified against encrypted manifests.
+    AuditPack,
 }
 
 impl ExportFormat {
@@ -112,6 +118,7 @@ impl ExportFormat {
                 | Self::SftJsonl
                 | Self::DpoJsonl
                 | Self::RlvrJsonl
+                | Self::AuditPack
         )
     }
 }

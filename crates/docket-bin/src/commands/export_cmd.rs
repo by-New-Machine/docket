@@ -22,6 +22,7 @@ pub enum CliExportFormat {
     Dpo,
     Rlvr,
     SweBench,
+    AuditPack,
 }
 
 impl From<CliExportFormat> for ExportFormat {
@@ -35,6 +36,7 @@ impl From<CliExportFormat> for ExportFormat {
             CliExportFormat::Dpo => Self::DpoJsonl,
             CliExportFormat::Rlvr => Self::RlvrJsonl,
             CliExportFormat::SweBench => Self::SweBench,
+            CliExportFormat::AuditPack => Self::AuditPack,
         }
     }
 }
@@ -132,6 +134,7 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     };
     request.validate().map_err(export_error)?;
     let rlvr = matches!(request.format, ExportFormat::RlvrJsonl);
+    let audit_pack = matches!(request.format, ExportFormat::AuditPack);
     if !rlvr && args.assessments.is_some() {
         return Err(invalid_argument("--assessments requires --format rlvr"));
     }
@@ -177,7 +180,7 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     } else {
         super::evidence_cmd::PrivateJsonlSource::none("training reviews")
     };
-    if rlvr || has_training_reviews {
+    if rlvr || audit_pack || has_training_reviews {
         let paths = paths.clone();
         let original = validated_policy.as_ref().map(|(policy, _)| policy.clone());
         exporter = exporter.with_publication_guard(move || {
