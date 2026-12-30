@@ -701,3 +701,331 @@ fn proposal_markdown_includes_signal_summary_and_replace_checklist() -> TestResu
     );
     Ok(())
 }
+
+#[test]
+fn duplicate_span_id_and_orphan_parent_errors_do_not_create_phantom_calls() -> TestResult {
+    let row = make_row("case-dup-span", Some(DEMO), "failed", &[])?;
+    let id = row.card.case_id.clone();
+
+    let mut dup_err_1 = base_span(&id, 3, "e1", Actor::Tool, EventType::Error, "err msg")?;
+    dup_err_1.parent_span_id = Some("dup-1".into());
+    dup_err_1.tool_name = Some("shell".into());
+    let mut dup_err_2 = base_span(&id, 4, "e2", Actor::Tool, EventType::Error, "err msg")?;
+    dup_err_2.parent_span_id = Some("dup-1".into());
+    dup_err_2.tool_name = Some("shell".into());
+    let mut dup_err_3 = base_span(&id, 5, "e3", Actor::Tool, EventType::Error, "err msg")?;
+    dup_err_3.parent_span_id = Some("dup-1".into());
+    dup_err_3.tool_name = Some("shell".into());
+
+    let mut orphan_err_1 = base_span(
+        &id,
+        6,
+        "e4",
+        Actor::Tool,
+        EventType::Error,
+        "Permission denied",
+    )?;
+    orphan_err_1.parent_span_id = Some("missing-parent".into());
+    orphan_err_1.tool_name = Some("read_file".into());
+    let mut orphan_err_2 = base_span(
+        &id,
+        7,
+        "e5",
+        Actor::Tool,
+        EventType::Error,
+        "Permission denied",
+    )?;
+    orphan_err_2.parent_span_id = Some("missing-parent".into());
+    orphan_err_2.tool_name = Some("read_file".into());
+    let mut orphan_err_3 = base_span(
+        &id,
+        8,
+        "e6",
+        Actor::Tool,
+        EventType::Error,
+        "Permission denied",
+    )?;
+    orphan_err_3.parent_span_id = Some("missing-parent".into());
+    orphan_err_3.tool_name = Some("read_file".into());
+
+    let events = vec![
+        // Two ToolCalls with colliding span_id "dup-1" poison indices["dup-1"] = None.
+        tool_call(&id, 1, "dup-1", "shell", r#"{"cmd":"cargo check"}"#)?,
+        tool_call(&id, 2, "dup-1", "shell", r#"{"cmd":"cargo check"}"#)?,
+        // Outcomes pointing at the poisoned or missing parent_span_id must NOT fall through
+        // into standalone ResolvedCalls.
+        dup_err_1,
+        dup_err_2,
+        dup_err_3,
+        orphan_err_1,
+        orphan_err_2,
+        orphan_err_3,
+    ];
+
+    let mut archive = MemoryArchive {
+        rows: vec![row],
+        ..Default::default()
+    };
+    archive.events.insert(id, events);
+
+    let report = analyze_waste(
+        &archive,
+        &archive,
+        &ImproveFilter::default(),
+        &WasteConfig::default(),
+    )?;
+    assert_eq!(report.rework_loop_count, 0);
+    assert_eq!(report.redundant_read_count, 0);
+    assert_eq!(report.steering_rework_count, 0);
+    assert_eq!(report.total_wasted_calls, 0);
+    Ok(())
+}
+
+#[test]
+fn shell_tokenizer_handles_quotes_fd_dups_null_devices_and_benign_read_redirects() -> TestResult {
+    let row = make_row("case-shell-tok", Some(DEMO), "success", &[])?;
+    let id = row.card.case_id.clone();
+    let events = vec![
+        user_msg(&id, 1, "Run checks")?,
+        // Benign commands containing '>' inside quotes, FD duplications, or null/device sinks.
+        tool_call(&id, 2, "s1", "shell", r#"{"cmd":"echo err >&2"}"#)?,
+        tool_call(&id, 3, "s2", "shell", r#"{"cmd":"cargo test >/dev/null"}"#)?,
+        tool_call(
+            &id,
+            4,
+            "s3",
+            "shell",
+            r#"{"cmd":"python3 -c 'print(x > 0)'"}"#,
+        )?,
+        tool_call(
+            &id,
+            5,
+            "s4",
+            "shell",
+            r#"{"cmd":"jq 'select(.n > 0)' f.json"}"#,
+        )?,
+        tool_call(&id, 6, "s5", "shell", r#"{"cmd":"cargo test 2>&1"}"#)?,
+        tool_call(&id, 7, "s6", "shell", r#"{"cmd":"echo done > NUL"}"#)?,
+        user_msg(&id, 8, "Run them again")?,
+        // Repeating the same benign commands after a User turn must NOT trigger steering_reworks.
+        tool_call(&id, 9, "s7", "shell", r#"{"cmd":"echo err >&2"}"#)?,
+        tool_call(&id, 10, "s8", "shell", r#"{"cmd":"cargo test >/dev/null"}"#)?,
+        tool_call(
+            &id,
+            11,
+            "s9",
+            "shell",
+            r#"{"cmd":"python3 -c 'print(x > 0)'"}"#,
+        )?,
+        tool_call(
+            &id,
+            12,
+            "s10",
+            "shell",
+            r#"{"cmd":"jq 'select(.n > 0)' f.json"}"#,
+        )?,
+        tool_call(&id, 13, "s11", "shell", r#"{"cmd":"cargo test 2>&1"}"#)?,
+        tool_call(&id, 14, "s12", "shell", r#"{"cmd":"echo done > NUL"}"#)?,
+        tool_call(
+            &id,
+            15,
+            "s13",
+            "shell",
+            r#"{"cmd":"echo hi | tee /dev/null"}"#,
+        )?,
+        // Benign stderr/null redirect on cat DOES count as reading src/lib.rs -> 3x = 1 redundant read.
+        tool_call(
+            &id,
+            16,
+            "r1",
+            "shell",
+            r#"{"cmd":"cat src/lib.rs 2>/dev/null"}"#,
+        )?,
+        tool_call(
+            &id,
+            17,
+            "r2",
+            "shell",
+            r#"{"cmd":"bash -lc 'cat src/lib.rs 2>/dev/null'"}"#,
+        )?,
+        tool_call(&id, 18, "r3", "shell", r#"{"cmd":"cat src/lib.rs 2>&1"}"#)?,
+        // Actual file output redirect (including trailing redirect after bash -c) is NOT a read.
+        tool_call(
+            &id,
+            19,
+            "w1",
+            "shell",
+            r#"{"cmd":"cat src/other.rs > out.rs"}"#,
+        )?,
+        tool_call(
+            &id,
+            20,
+            "w2",
+            "shell",
+            r#"{"cmd":"bash -c 'cat src/other.rs' > out.rs"}"#,
+        )?,
+        tool_call(
+            &id,
+            21,
+            "w3",
+            "shell",
+            r#"{"cmd":"cat src/other.rs > out.rs"}"#,
+        )?,
+    ];
+
+    let mut archive = MemoryArchive {
+        rows: vec![row],
+        ..Default::default()
+    };
+    archive.events.insert(id, events);
+
+    let report = analyze_waste(
+        &archive,
+        &archive,
+        &ImproveFilter::default(),
+        &WasteConfig::default(),
+    )?;
+    assert_eq!(report.steering_rework_count, 0);
+    assert_eq!(report.redundant_read_count, 1);
+    assert_eq!(report.total_wasted_calls, 2);
+    Ok(())
+}
+
+#[test]
+fn t3_file_change_resets_read_runs_and_tracks_steering_reworks() -> TestResult {
+    let row = make_row("case-t3-fc", Some(DEMO), "success", &[])?;
+    let id = row.card.case_id.clone();
+    let events = vec![
+        user_msg(&id, 1, "Update lib")?,
+        tool_call(&id, 2, "r1", "read_file", r#"{"path":"src/lib.rs"}"#)?,
+        tool_call(&id, 3, "r2", "read_file", r#"{"path":"src/lib.rs"}"#)?,
+        // T3 native file_change must reset the read run on src/lib.rs and record edit epoch 1.
+        tool_call(
+            &id,
+            4,
+            "fc1",
+            "file_change",
+            r#"{"title":"edit","changes":[{"path":"src/lib.rs"}]}"#,
+        )?,
+        tool_call(&id, 5, "r3", "read_file", r#"{"path":"src/lib.rs"}"#)?,
+        tool_call(&id, 6, "r4", "read_file", r#"{"path":"src/lib.rs"}"#)?,
+        user_msg(&id, 7, "Adjust return type")?,
+        // Re-editing src/lib.rs via file_change after User turn triggers 1 steering rework.
+        tool_call(
+            &id,
+            8,
+            "fc2",
+            "file_change",
+            r#"{"title":"edit again","changes":[{"path":"./src/lib.rs"}]}"#,
+        )?,
+    ];
+
+    let mut archive = MemoryArchive {
+        rows: vec![row],
+        ..Default::default()
+    };
+    archive.events.insert(id, events);
+
+    let report = analyze_waste(
+        &archive,
+        &archive,
+        &ImproveFilter::default(),
+        &WasteConfig::default(),
+    )?;
+    assert_eq!(report.redundant_read_count, 0);
+    assert_eq!(report.steering_rework_count, 1);
+    assert_eq!(report.total_wasted_calls, 1);
+    Ok(())
+}
+
+#[test]
+fn failed_write_calls_do_not_reset_read_runs_or_trigger_steering_reworks() -> TestResult {
+    let row = make_row("case-failed-write", Some(DEMO), "failed", &[])?;
+    let id = row.card.case_id.clone();
+    let events = vec![
+        user_msg(&id, 1, "Edit file")?,
+        tool_call(&id, 2, "r1", "read_file", r#"{"path":"src/lib.rs"}"#)?,
+        tool_call(&id, 3, "r2", "read_file", r#"{"path":"src/lib.rs"}"#)?,
+        // Failed edit must NOT reset read_runs or record last_edit_epoch.
+        tool_call(&id, 4, "w1", "edit_file", r#"{"path":"src/lib.rs"}"#)?,
+        tool_outcome(&id, 5, "w1", EventType::Error, Some(1))?,
+        // Third read completes a 3-read redundant run!
+        tool_call(&id, 6, "r3", "read_file", r#"{"path":"src/lib.rs"}"#)?,
+        // Real successful edit on src/app.rs in turn 1.
+        tool_call(&id, 7, "w2", "edit_file", r#"{"path":"src/app.rs"}"#)?,
+        tool_outcome(&id, 8, "w2", EventType::ToolResult, Some(0))?,
+        user_msg(&id, 9, "Please revise")?,
+        // Failed re-edit on src/app.rs must NOT count as a steering rework.
+        tool_call(&id, 10, "w3", "edit_file", r#"{"path":"src/app.rs"}"#)?,
+        tool_outcome(&id, 11, "w3", EventType::Error, Some(1))?,
+        // First successful edit on src/lib.rs after failed w1 must NOT count as a steering rework.
+        tool_call(&id, 12, "w4", "edit_file", r#"{"path":"src/lib.rs"}"#)?,
+        tool_outcome(&id, 13, "w4", EventType::ToolResult, Some(0))?,
+    ];
+
+    let mut archive = MemoryArchive {
+        rows: vec![row],
+        ..Default::default()
+    };
+    archive.events.insert(id, events);
+
+    let report = analyze_waste(
+        &archive,
+        &archive,
+        &ImproveFilter::default(),
+        &WasteConfig::default(),
+    )?;
+    assert_eq!(report.redundant_read_count, 1);
+    assert_eq!(report.steering_rework_count, 0);
+    assert_eq!(report.rework_loop_count, 0);
+    assert_eq!(report.total_wasted_calls, 2);
+    Ok(())
+}
+
+#[test]
+fn skill_coverage_handles_windows_json_escaped_paths_and_ignores_json_literals() -> TestResult {
+    let row = make_row("case-win-skill", Some(DEMO), "success", &[])?;
+    let id = row.card.case_id.clone();
+    let events = vec![
+        tool_call(
+            &id,
+            1,
+            "s1",
+            "read_file",
+            r#"{"path":"C:\\skills\\rust-audit\\SKILL.md"}"#,
+        )?,
+        tool_call(
+            &id,
+            2,
+            "s2",
+            "read_file",
+            r#"{"path":"C:\\\\skills\\\\win-double\\\\SKILL.md"}"#,
+        )?,
+        // Non-string/non-object JSON literals on skill tool calls must be ignored.
+        tool_call(&id, 3, "l1", "load_skill", "null")?,
+        tool_call(&id, 4, "l2", "load_skill", "true")?,
+        tool_call(&id, 5, "l3", "load_skill", "false")?,
+        tool_call(&id, 6, "l4", "load_skill", "0")?,
+        tool_call(&id, 7, "l5", "load_skill", "{}")?,
+    ];
+
+    let mut archive = MemoryArchive {
+        rows: vec![row],
+        ..Default::default()
+    };
+    archive.events.insert(id, events);
+
+    let report = analyze_skill_coverage(
+        &archive,
+        &archive,
+        &ImproveFilter::default(),
+        &SkillCoverageConfig::default(),
+    )?;
+    let names: Vec<&str> = report
+        .skills
+        .iter()
+        .map(|row| row.skill_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["rust-audit", "win-double"]);
+    Ok(())
+}

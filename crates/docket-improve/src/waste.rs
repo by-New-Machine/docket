@@ -1,16 +1,18 @@
+mod paths;
+
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use docket_index::SearchableCardSource;
 use docket_spec::{Actor, CaseCard, CaseId, EventSpan, EventType};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+pub(crate) use self::paths::normalize_tool_name;
+use self::paths::{extract_read_paths, extract_target_key, extract_write_paths};
 use crate::cards::authorized_cards;
 use crate::trajectory::bps;
 use crate::{ImproveError, ImproveFilter};
 
-const MAX_KEY_CHARS: usize = 256;
 const MAX_TOP_TOOLS: usize = 20;
 
 /// Read-only source of already-authorized sanitized event spans.
@@ -301,10 +303,10 @@ fn resolve_stream_calls(events: &[EventSpan]) -> Vec<ResolvedCall> {
         if matches!(event.event_type, EventType::ToolResult | EventType::Error) {
             let is_failure = event.event_type == EventType::Error
                 || event.exit_code.is_some_and(|code| code != 0);
-            if let Some(parent) = event.parent_span_id.as_deref()
-                && let Some(&Some(index)) = indices.get(&(&event.case_id, parent))
-            {
-                if is_failure {
+            if let Some(parent) = event.parent_span_id.as_deref() {
+                if let Some(&Some(index)) = indices.get(&(&event.case_id, parent))
+                    && is_failure
+                {
                     calls[index].failed = true;
                 }
                 continue;
@@ -395,26 +397,28 @@ fn analyze_case_detail(
     for call in &calls {
         let write_paths = extract_write_paths(&call.tool_name, &call.arguments);
         if !write_paths.is_empty() {
-            for path in write_paths {
-                if let Some(prev_reads) = read_runs.remove(&path) {
-                    flush_redundant_reads(
-                        prev_reads,
-                        config.min_redundant_reads,
-                        &mut redundant_reads,
-                        &mut total_wasted_calls,
-                        &mut tools,
-                    );
+            if !call.failed {
+                for path in write_paths {
+                    if let Some(prev_reads) = read_runs.remove(&path) {
+                        flush_redundant_reads(
+                            prev_reads,
+                            config.min_redundant_reads,
+                            &mut redundant_reads,
+                            &mut total_wasted_calls,
+                            &mut tools,
+                        );
+                    }
+                    if let Some(&prev_epoch) = last_edit_epoch.get(&path)
+                        && prev_epoch < call.user_turn_epoch
+                    {
+                        steering_reworks += 1;
+                        total_wasted_calls += 1;
+                        let entry = tools.entry(call.tool_name.clone()).or_default();
+                        entry.steering_reworks += 1;
+                        entry.wasted_calls += 1;
+                    }
+                    last_edit_epoch.insert(path, call.user_turn_epoch);
                 }
-                if let Some(&prev_epoch) = last_edit_epoch.get(&path)
-                    && prev_epoch < call.user_turn_epoch
-                {
-                    steering_reworks += 1;
-                    total_wasted_calls += 1;
-                    let entry = tools.entry(call.tool_name.clone()).or_default();
-                    entry.steering_reworks += 1;
-                    entry.wasted_calls += 1;
-                }
-                last_edit_epoch.insert(path, call.user_turn_epoch);
             }
             continue;
         }
@@ -449,448 +453,4 @@ fn analyze_case_detail(
         },
         tools,
     })
-}
-
-pub(crate) fn normalize_tool_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .rsplit_once(':')
-        .map_or(trimmed, |(_, suffix)| suffix);
-    stripped.trim().to_ascii_lowercase()
-}
-
-fn collapse_bounded(raw: &str) -> String {
-    let mut out = String::new();
-    let mut chars = 0usize;
-    for part in raw.split_whitespace() {
-        if !out.is_empty() {
-            if chars + 1 > MAX_KEY_CHARS {
-                break;
-            }
-            out.push(' ');
-            chars += 1;
-        }
-        for ch in part.chars() {
-            if chars >= MAX_KEY_CHARS {
-                return out;
-            }
-            out.push(ch);
-            chars += 1;
-        }
-    }
-    out
-}
-
-fn extract_shell_command(arguments: &str) -> Option<String> {
-    if let Ok(value) = serde_json::from_str::<Value>(arguments) {
-        if let Some(obj) = value.as_object() {
-            for key in ["cmd", "command", "CommandLine", "script", "shell_command"] {
-                if let Some(val) = obj.get(key) {
-                    if let Some(text) = val.as_str() {
-                        let cleaned = collapse_bounded(text);
-                        if !cleaned.is_empty() {
-                            return Some(cleaned);
-                        }
-                    } else if let Some(arr) = val.as_array() {
-                        let joined = arr
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let cleaned = collapse_bounded(&joined);
-                        if !cleaned.is_empty() {
-                            return Some(cleaned);
-                        }
-                    }
-                }
-            }
-        } else if let Some(text) = value.as_str() {
-            let cleaned = collapse_bounded(text);
-            if !cleaned.is_empty() {
-                return Some(cleaned);
-            }
-        }
-    }
-    let first_line = arguments
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let stripped = first_line.strip_prefix("$ ").unwrap_or(first_line);
-    let cleaned = collapse_bounded(stripped);
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-fn extract_target_key(arguments: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<Value>(arguments)
-        && let Some(obj) = value.as_object()
-    {
-        for key in ["cmd", "command", "CommandLine", "script", "shell_command"] {
-            if let Some(val) = obj.get(key) {
-                if let Some(text) = val.as_str() {
-                    return collapse_bounded(text);
-                }
-                if let Some(arr) = val.as_array() {
-                    let joined = arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    return collapse_bounded(&joined);
-                }
-            }
-        }
-        for key in [
-            "file_path",
-            "path",
-            "Path",
-            "target_file",
-            "TargetFile",
-            "file",
-            "filename",
-            "AbsolutePath",
-            "target",
-            "uri",
-            "url",
-            "query",
-            "pattern",
-        ] {
-            if let Some(text) = obj.get(key).and_then(Value::as_str) {
-                if let Some(norm) = normalize_path(text) {
-                    return norm;
-                }
-                return collapse_bounded(text);
-            }
-        }
-    }
-    extract_shell_command(arguments).unwrap_or_else(|| collapse_bounded(arguments))
-}
-
-pub(crate) fn normalize_path(raw: &str) -> Option<String> {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';'));
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-    {
-        return None;
-    }
-    let replaced = trimmed.replace('\\', "/");
-    let mut normalized = replaced.as_str();
-    while let Some(rest) = normalized.strip_prefix("./") {
-        normalized = rest;
-    }
-    let mut collapsed = String::with_capacity(normalized.len());
-    let mut prev_slash = false;
-    for ch in normalized.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                collapsed.push('/');
-            }
-            prev_slash = true;
-        } else {
-            prev_slash = false;
-            collapsed.push(ch);
-        }
-    }
-    let cleaned = collapsed.trim_end_matches('/');
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        return None;
-    }
-    Some(cleaned.chars().take(MAX_KEY_CHARS).collect())
-}
-
-fn extract_json_paths(arguments: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<Value>(arguments) else {
-        return Vec::new();
-    };
-    let Some(obj) = value.as_object() else {
-        return Vec::new();
-    };
-    let mut out = BTreeSet::new();
-    for key in [
-        "file_path",
-        "path",
-        "Path",
-        "target_file",
-        "TargetFile",
-        "file",
-        "filename",
-        "AbsolutePath",
-    ] {
-        if let Some(text) = obj.get(key).and_then(Value::as_str)
-            && let Some(path) = normalize_path(text)
-        {
-            out.insert(path);
-        }
-    }
-    for key in ["paths", "files"] {
-        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
-            for item in arr.iter().filter_map(Value::as_str) {
-                if let Some(path) = normalize_path(item) {
-                    out.insert(path);
-                }
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
-fn is_shell_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "shell"
-            | "bash"
-            | "sh"
-            | "zsh"
-            | "exec_command"
-            | "run_command"
-            | "command_execution"
-            | "terminal"
-            | "execute_command"
-    )
-}
-
-fn is_read_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "read_file"
-            | "read"
-            | "view_file"
-            | "open_file"
-            | "view_file_outline"
-            | "get_file"
-            | "get_file_contents"
-            | "read_text_file"
-            | "file_read"
-            | "cat"
-            | "head"
-            | "tail"
-            | "less"
-            | "nl"
-    )
-}
-
-fn is_write_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "write_file"
-            | "write"
-            | "edit_file"
-            | "edit"
-            | "multi_edit"
-            | "multiedit"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "write_to_file"
-            | "create_file"
-            | "patch"
-            | "apply_patch"
-            | "apply_diff"
-            | "str_replace"
-            | "str_replace_editor"
-            | "str_replace_based_edit_tool"
-            | "update_file"
-            | "notebook_edit"
-            | "file_write"
-            | "file_edit"
-            | "insert_code"
-            | "delete_file"
-    )
-}
-
-fn extract_patch_paths(text: &str) -> Vec<String> {
-    let mut paths = BTreeSet::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        for prefix in [
-            "*** Update File:",
-            "*** Add File:",
-            "*** Delete File:",
-            "+++ b/",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(prefix)
-                && let Some(path) = normalize_path(rest)
-            {
-                paths.insert(path);
-            }
-        }
-    }
-    paths.into_iter().collect()
-}
-
-fn unwrap_shell_wrapper(cmd: &str) -> &str {
-    let trimmed = cmd.trim();
-    for prefix in [
-        "bash -lc ",
-        "bash -c ",
-        "sh -lc ",
-        "sh -c ",
-        "zsh -lc ",
-        "zsh -c ",
-    ] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return rest.trim().trim_matches(|c| c == '\'' || c == '"');
-        }
-    }
-    trimmed
-}
-
-fn extract_shell_read_paths(cmd: &str) -> Vec<String> {
-    let inner = unwrap_shell_wrapper(cmd);
-    if inner.contains('>') || inner.contains("tee ") || inner.contains("sed -i") {
-        return Vec::new();
-    }
-    let segment = inner.split('|').next().unwrap_or(inner).trim();
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    let Some(&program) = tokens.first() else {
-        return Vec::new();
-    };
-    let bin = program.rsplit('/').next().unwrap_or(program);
-    let mut out = BTreeSet::new();
-    match bin {
-        "cat" | "bat" | "less" | "nl" => {
-            for token in tokens.iter().skip(1) {
-                if !token.starts_with('-')
-                    && let Some(path) = normalize_path(token)
-                {
-                    out.insert(path);
-                }
-            }
-        }
-        "head" | "tail" => {
-            let mut skip_next = false;
-            for token in tokens.iter().skip(1) {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                if matches!(*token, "-n" | "-c") {
-                    skip_next = true;
-                    continue;
-                }
-                if !token.starts_with('-')
-                    && let Some(path) = normalize_path(token)
-                {
-                    out.insert(path);
-                }
-            }
-        }
-        "sed" => {
-            // `sed -n '1,20p' path/to/file`
-            if let Some(last) = tokens
-                .last()
-                .filter(|t| tokens.len() >= 3 && !t.starts_with('-'))
-                && let Some(path) = normalize_path(last)
-            {
-                out.insert(path);
-            }
-        }
-        _ => {}
-    }
-    out.into_iter().collect()
-}
-
-fn extract_shell_write_paths(cmd: &str) -> Vec<String> {
-    let inner = unwrap_shell_wrapper(cmd);
-    let tokens: Vec<&str> = inner.split_whitespace().collect();
-    let mut out = BTreeSet::new();
-    for (idx, token) in tokens.iter().enumerate() {
-        if matches!(*token, ">" | ">>" | "1>" | "1>>") {
-            if let Some(target) = tokens.get(idx + 1)
-                && let Some(path) = normalize_path(target)
-            {
-                out.insert(path);
-            }
-            continue;
-        }
-        if let Some(rest) = token.strip_prefix(">>").or_else(|| token.strip_prefix('>'))
-            && !rest.is_empty()
-            && let Some(path) = normalize_path(rest)
-        {
-            out.insert(path);
-        }
-    }
-    if let Some(&first) = tokens.first() {
-        let bin = first.rsplit('/').next().unwrap_or(first);
-        if bin == "tee" {
-            for token in tokens.iter().skip(1) {
-                if !token.starts_with('-')
-                    && let Some(path) = normalize_path(token)
-                {
-                    out.insert(path);
-                }
-            }
-        } else if bin == "sed"
-            && tokens.iter().any(|t| *t == "-i" || t.starts_with("-i"))
-            && let Some(last) = tokens.last()
-            && let Some(path) = normalize_path(last)
-        {
-            out.insert(path);
-        } else if matches!(bin, "touch" | "rm") {
-            for token in tokens.iter().skip(1) {
-                if !token.starts_with('-')
-                    && let Some(path) = normalize_path(token)
-                {
-                    out.insert(path);
-                }
-            }
-        } else if matches!(bin, "cp" | "mv")
-            && tokens.len() >= 3
-            && let Some(last) = tokens.last()
-            && let Some(path) = normalize_path(last)
-        {
-            out.insert(path);
-        }
-    }
-    out.into_iter().collect()
-}
-
-fn extract_read_paths(tool_name: &str, arguments: &str) -> Vec<String> {
-    if is_read_tool(tool_name) {
-        let json_paths = extract_json_paths(arguments);
-        if !json_paths.is_empty() {
-            return json_paths;
-        }
-        if let Some(cmd) = extract_shell_command(arguments) {
-            let shell_paths = extract_shell_read_paths(&cmd);
-            if !shell_paths.is_empty() {
-                return shell_paths;
-            }
-            if let Some(path) = normalize_path(&cmd) {
-                return vec![path];
-            }
-        }
-        return Vec::new();
-    }
-    if is_shell_tool(tool_name)
-        && let Some(cmd) = extract_shell_command(arguments)
-    {
-        return extract_shell_read_paths(&cmd);
-    }
-    Vec::new()
-}
-
-fn extract_write_paths(tool_name: &str, arguments: &str) -> Vec<String> {
-    if is_write_tool(tool_name) {
-        let mut paths: BTreeSet<String> = extract_json_paths(arguments).into_iter().collect();
-        if matches!(tool_name, "apply_patch" | "patch" | "apply_diff") {
-            paths.extend(extract_patch_paths(arguments));
-            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(arguments) {
-                for key in ["patch", "input", "diff", "content"] {
-                    if let Some(text) = obj.get(key).and_then(Value::as_str) {
-                        paths.extend(extract_patch_paths(text));
-                    }
-                }
-            }
-        }
-        return paths.into_iter().collect();
-    }
-    if is_shell_tool(tool_name)
-        && let Some(cmd) = extract_shell_command(arguments)
-    {
-        return extract_shell_write_paths(&cmd);
-    }
-    Vec::new()
 }

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use docket_adapters::CompiledPolicyRules;
-use docket_gateway::{AgentReadGateway, GatewayError, ReadCaseRequest};
+use docket_export::verified_evidence_manifest;
 use docket_improve::{
     CardProposalEngine, HoldoutConfig, ImproveError, ImproveFilter, ModelCatalog, ProposalEngine,
     ProposalGateConfig, SkillCoverageAccumulator, SkillCoverageConfig, SkillCoverageReport,
@@ -10,14 +10,19 @@ use docket_improve::{
     summarize_cost_efficiency, write_proposal_atomic,
 };
 use docket_index::{
-    IndexError, ReadOnlySqliteIndex, SearchableCardRecord, SearchableCardSource, SqliteIndex,
+    EvidenceRevision, IndexError, IndexReader, ReadOnlySqliteIndex, SearchableCardRecord,
+    SearchableCardSource, SqliteIndex,
 };
-use docket_spec::{ArchivePolicy, CaseCard, CaseId, DataRights, EventSpan, ReadView};
-use docket_vault::{AgeSanitizedKeyRing, VaultError};
+use docket_spec::{
+    ArchivePolicy, Blake3Digest, CaseCard, CaseId, Classification, DataRights, EventSpan,
+    RevisionNumber, SafeRelPath,
+};
+use docket_vault::{
+    AgeSanitizedKeyRing, DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedVaultReader, VaultError,
+    open_sanitized_object,
+};
 
-use super::{
-    CliDataRights, CommandResult, failure, invalid_argument, json_output, open_sanitized_gateway,
-};
+use super::{CliDataRights, CommandResult, failure, invalid_argument, json_output, open_primary};
 use crate::backend::Backend;
 use crate::paths::VaultPaths;
 
@@ -28,14 +33,50 @@ struct PolicyFilteredCardSource<'a> {
     effective_rights: Vec<DataRights>,
 }
 
+fn policy_vetoes_case(
+    policy: &ArchivePolicy,
+    rules: &CompiledPolicyRules,
+    card_repo_id: Option<&str>,
+    case_repo_id: Option<&str>,
+    rights: &[DataRights],
+) -> bool {
+    policy.classification().is_vault_only()
+        || policy
+            .explicit_data_rights()
+            .is_some_and(|required| !rights.contains(&required))
+        || rules.vetoes_repo_read_for_rights(policy, card_repo_id, rights)
+        || rules.vetoes_repo_read_for_rights(policy, case_repo_id, rights)
+}
+
 impl PolicyFilteredCardSource<'_> {
-    fn allows(&self, record: &SearchableCardRecord) -> Result<bool, IndexError> {
+    fn allows(
+        &self,
+        record: &SearchableCardRecord,
+        allowed_rights: Option<&[DataRights]>,
+    ) -> Result<bool, IndexError> {
         let card = serde_json::from_str::<CaseCard>(&record.card_json)
             .map_err(|_| IndexError::Storage("invalid indexed card JSON".into()))?;
-        Ok(!self.rules.vetoes_repo_read_for_rights(
+        if card.case_id != record.case_id {
+            return Err(IndexError::Storage("indexed card case ID mismatch".into()));
+        }
+        let rights = allowed_rights.unwrap_or(&self.effective_rights);
+        let Some(case) = self.inner.get_case(&record.case_id)? else {
+            return Ok(false);
+        };
+        if case.case_id != record.case_id {
+            return Err(IndexError::Storage("indexed case ID mismatch".into()));
+        }
+        if case.classification.is_vault_only()
+            || !rights.contains(&case.classification.data_rights())
+        {
+            return Ok(false);
+        }
+        Ok(!policy_vetoes_case(
             self.policy,
+            self.rules,
             card.repo_id.as_deref(),
-            &self.effective_rights,
+            case.repo_id.as_deref(),
+            rights,
         ))
     }
 }
@@ -49,7 +90,7 @@ impl SearchableCardSource for PolicyFilteredCardSource<'_> {
         let rows = self.inner.list_searchable_cards(allowed_rights, repo_id)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            if self.allows(&row)? {
+            if self.allows(&row, allowed_rights)? {
                 out.push(row);
             }
         }
@@ -64,7 +105,7 @@ impl SearchableCardSource for PolicyFilteredCardSource<'_> {
         let Some(row) = self.inner.get_searchable_card(case_id, allowed_rights)? else {
             return Ok(None);
         };
-        Ok(self.allows(&row)?.then_some(row))
+        Ok(self.allows(&row, allowed_rights)?.then_some(row))
     }
 }
 
@@ -145,7 +186,7 @@ fn propose(
     gate_report: bool,
     as_json: bool,
 ) -> CommandResult {
-    let clusters = engine.cluster_failures(min_cases).map_err(improve_error)?;
+    let clusters = engine.cluster_failures(1).map_err(improve_error)?;
     let gate_config = ProposalGateConfig {
         min_cases,
         strict: true,
@@ -222,50 +263,242 @@ fn costs(
     Ok(lines.join("\n"))
 }
 
-async fn load_case_events(
-    gateway: &AgentReadGateway<ReadOnlySqliteIndex, Backend, AgeSanitizedKeyRing>,
-    case_id: &CaseId,
-) -> CommandResult<Option<Vec<EventSpan>>> {
-    let mut events = Vec::new();
-    let mut offset = 0u32;
-    loop {
-        let resp = match gateway
-            .read_case_unframed(&ReadCaseRequest {
-                case_id: case_id.clone(),
-                revision: None,
-                view: ReadView::Events,
-                offset,
-                limit: 200,
-                blob_ref: None,
-            })
-            .await
+enum CaseEventsLoad {
+    /// Excluded by rights, classification, policy veto, filter mismatch, or missing case record.
+    Excluded,
+    /// Authorized case whose verified sanitized event stream is unavailable.
+    Skipped,
+    /// Authorized case with its verified revision card and decrypted, digest-verified event stream.
+    Loaded(Box<CaseCard>, Vec<EventSpan>),
+}
+
+enum ResolvedBinding {
+    Excluded,
+    Skipped,
+    Ready(EvidenceRevision, Classification),
+}
+
+struct VerifiedEventContext<'a> {
+    paths: &'a VaultPaths,
+    index: &'a ReadOnlySqliteIndex,
+    validated_policy: Option<&'a (ArchivePolicy, CompiledPolicyRules)>,
+    effective_rights: &'a [DataRights],
+    repo_filter: Option<&'a str>,
+    include_subagents: bool,
+    primary: Option<(Backend, AgeSanitizedKeyRing)>,
+}
+
+impl<'a> VerifiedEventContext<'a> {
+    fn new(
+        paths: &'a VaultPaths,
+        index: &'a ReadOnlySqliteIndex,
+        validated_policy: Option<&'a (ArchivePolicy, CompiledPolicyRules)>,
+        effective_rights: &'a [DataRights],
+        filter: &'a ImproveFilter,
+    ) -> Self {
+        Self {
+            paths,
+            index,
+            validated_policy,
+            effective_rights,
+            repo_filter: filter.repo_id.as_deref(),
+            include_subagents: filter.include_subagents,
+            primary: None,
+        }
+    }
+
+    fn classification_allowed(&self, class: Classification) -> bool {
+        !class.is_vault_only() && self.effective_rights.contains(&class.data_rights())
+    }
+
+    fn repo_allowed(&self, repo_id: Option<&str>) -> bool {
+        if self
+            .repo_filter
+            .is_some_and(|expected| repo_id != Some(expected))
         {
-            Ok(resp) => resp,
-            Err(
-                GatewayError::NotFound(_)
-                | GatewayError::Vault(VaultError::NotFound(_))
-                | GatewayError::AccessDenied(_),
-            ) => return Ok(None),
+            return false;
+        }
+        self.validated_policy.is_none_or(|(policy, rules)| {
+            !rules.vetoes_repo_read_for_rights(policy, repo_id, self.effective_rights)
+        })
+    }
+
+    fn resolve_verified_binding(&self, card: &CaseCard) -> CommandResult<ResolvedBinding> {
+        let Some(case) = self.index.get_case(&card.case_id).map_err(failure)? else {
+            return Ok(ResolvedBinding::Excluded);
+        };
+        if case.case_id != card.case_id {
+            return Err(failure("indexed case ID mismatch"));
+        }
+        if !self.classification_allowed(case.classification) {
+            return Ok(ResolvedBinding::Excluded);
+        }
+        if let Some((policy, rules)) = self.validated_policy
+            && policy_vetoes_case(
+                policy,
+                rules,
+                card.repo_id.as_deref(),
+                case.repo_id.as_deref(),
+                self.effective_rights,
+            )
+        {
+            return Ok(ResolvedBinding::Excluded);
+        }
+
+        let Some(verified_rev) = case.latest_verified_revision else {
+            if let Some(latest_rev) = self
+                .index
+                .get_revision(&card.case_id, Some(case.latest_revision))
+                .map_err(failure)?
+            {
+                let latest_class = case
+                    .classification
+                    .ratchet(latest_rev.classification)
+                    .ratchet(latest_rev.original_classification);
+                if !self.classification_allowed(latest_class) {
+                    return Ok(ResolvedBinding::Excluded);
+                }
+            }
+            return Ok(ResolvedBinding::Skipped);
+        };
+
+        let rev_num = RevisionNumber::new(verified_rev).map_err(failure)?;
+        if rev_num.get() > case.latest_revision.get() {
+            return Err(failure("verified revision exceeds latest revision"));
+        }
+        let Some(rev) = self
+            .index
+            .get_revision(&card.case_id, Some(rev_num))
+            .map_err(failure)?
+        else {
+            return Ok(ResolvedBinding::Excluded);
+        };
+        if rev.case_id != card.case_id || rev.revision != rev_num {
+            return Err(failure("revision index binding mismatch"));
+        }
+        let mut rev_class = case
+            .classification
+            .ratchet(rev.classification)
+            .ratchet(rev.original_classification);
+        if rev_num != case.latest_revision
+            && let Some(latest_rev) = self
+                .index
+                .get_revision(&card.case_id, Some(case.latest_revision))
+                .map_err(failure)?
+        {
+            rev_class = rev_class
+                .ratchet(latest_rev.classification)
+                .ratchet(latest_rev.original_classification);
+        }
+        if !self.classification_allowed(rev_class) {
+            return Ok(ResolvedBinding::Excluded);
+        }
+        if !rev.state.is_verified()
+            || rev
+                .verified_at
+                .as_deref()
+                .is_none_or(|ts| ts.trim().is_empty())
+        {
+            return Ok(ResolvedBinding::Skipped);
+        }
+
+        let card_rel = SafeRelPath::parse("distilled/card.json").map_err(failure)?;
+        let events_rel = SafeRelPath::parse("sanitized/events.jsonl").map_err(failure)?;
+        let (Some(expected_card_b3), Some(expected_events_b3)) = (
+            rev.sanitized_objects.get(&card_rel),
+            rev.sanitized_objects.get(&events_rel),
+        ) else {
+            return Ok(ResolvedBinding::Skipped);
+        };
+        Ok(ResolvedBinding::Ready(
+            EvidenceRevision {
+                case_id: rev.case_id,
+                revision: rev.revision,
+                manifest_sha256: rev.manifest_sha256,
+                card: expected_card_b3.clone(),
+                events: expected_events_b3.clone(),
+                repo_id: case.repo_id,
+            },
+            rev_class,
+        ))
+    }
+
+    async fn read_sanitized_plain(
+        &mut self,
+        digest: &Blake3Digest,
+    ) -> CommandResult<Option<bytes::Bytes>> {
+        if self.primary.is_none() {
+            self.primary = Some(open_primary(self.paths)?);
+        }
+        let Some((vault, keys)) = self.primary.as_ref() else {
+            return Err(failure("sanitized vault reader unavailable"));
+        };
+        let ciphertext = match vault.get_sanitized_object(digest).await {
+            Ok(bytes) => bytes,
+            Err(VaultError::NotFound(_)) => return Ok(None),
             Err(err) => return Err(failure(err)),
         };
-        for line in resp.content.lines().filter(|line| !line.trim().is_empty()) {
+        let plain =
+            open_sanitized_object(digest, &ciphertext, keys, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                .map_err(failure)?;
+        Ok(Some(plain))
+    }
+
+    async fn load_case_events(&mut self, card: &CaseCard) -> CommandResult<CaseEventsLoad> {
+        let (binding, rev_class) = match self.resolve_verified_binding(card)? {
+            ResolvedBinding::Excluded => return Ok(CaseEventsLoad::Excluded),
+            ResolvedBinding::Skipped => return Ok(CaseEventsLoad::Skipped),
+            ResolvedBinding::Ready(binding, rev_class) => (binding, rev_class),
+        };
+
+        if self.primary.is_none() {
+            self.primary = Some(open_primary(self.paths)?);
+        }
+        let Some((vault, keys)) = self.primary.as_ref() else {
+            return Err(failure("sanitized vault reader unavailable"));
+        };
+
+        // Bind and authorize the verified revision's own manifest and card before opening events.
+        let manifest = verified_evidence_manifest(vault, keys, &binding)
+            .await
+            .map_err(failure)?;
+        let manifest_class = rev_class.ratchet(manifest.classification());
+        if !self.classification_allowed(manifest_class)
+            || !self.repo_allowed(manifest.project().repo_id.as_deref())
+        {
+            return Ok(CaseEventsLoad::Excluded);
+        }
+
+        let Some(card_plain) = self.read_sanitized_plain(&binding.card).await? else {
+            return Ok(CaseEventsLoad::Skipped);
+        };
+        let rev_card: CaseCard = serde_json::from_slice(&card_plain)
+            .map_err(|err| failure(format!("corrupt sanitized card JSON: {err}")))?;
+        if rev_card.case_id != card.case_id {
+            return Err(failure("sanitized card case ID mismatch"));
+        }
+        if (!self.include_subagents && rev_card.parent_session_id.is_some())
+            || !self.repo_allowed(rev_card.repo_id.as_deref())
+        {
+            return Ok(CaseEventsLoad::Excluded);
+        }
+
+        let Some(events_plain) = self.read_sanitized_plain(&binding.events).await? else {
+            return Ok(CaseEventsLoad::Skipped);
+        };
+        let text = std::str::from_utf8(&events_plain)
+            .map_err(|err| failure(format!("sanitized events are not valid UTF-8: {err}")))?;
+        let mut events = Vec::new();
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let span: EventSpan = serde_json::from_str(line)
                 .map_err(|err| failure(format!("corrupt sanitized event JSON: {err}")))?;
-            if &span.case_id != case_id {
+            if span.case_id != card.case_id {
                 return Err(failure("sanitized event case ID mismatch"));
             }
             events.push(span);
         }
-        let Some(page) = resp.page else {
-            break;
-        };
-        if !page.has_more || page.returned == 0 {
-            break;
-        }
-        let returned = u32::try_from(page.returned).map_err(failure)?;
-        offset = offset.saturating_add(returned);
+        Ok(CaseEventsLoad::Loaded(Box::new(rev_card), events))
     }
-    Ok(Some(events))
 }
 
 fn format_waste_report(report: &WasteReport) -> String {
@@ -315,25 +548,29 @@ fn format_waste_report(report: &WasteReport) -> String {
 }
 
 async fn waste(
-    paths: &VaultPaths,
+    ctx: &mut VerifiedEventContext<'_>,
     source: &(dyn SearchableCardSource + Sync),
     filter: &ImproveFilter,
     config: WasteConfig,
     as_json: bool,
 ) -> CommandResult {
-    let mut cards = authorized_cards(source, filter).map_err(improve_error)?;
-    if let Some(limit) = config.limit_cases {
-        cards.truncate(limit);
-    }
+    let cards = authorized_cards(source, filter).map_err(improve_error)?;
     let mut acc = WasteAccumulator::new(config).map_err(improve_error)?;
-    if !cards.is_empty() {
-        let gateway = open_sanitized_gateway(paths)?;
-        for card in &cards {
-            match load_case_events(&gateway, &card.case_id).await? {
-                Some(events) => {
-                    acc.observe_case(card, &events).map_err(improve_error)?;
-                }
-                None => acc.record_skipped(),
+    let mut processed = 0usize;
+    for card in &cards {
+        if config.limit_cases.is_some_and(|limit| processed >= limit) {
+            break;
+        }
+        match ctx.load_case_events(card).await? {
+            CaseEventsLoad::Excluded => {}
+            CaseEventsLoad::Skipped => {
+                acc.record_skipped();
+                processed += 1;
+            }
+            CaseEventsLoad::Loaded(rev_card, events) => {
+                acc.observe_case(&rev_card, &events)
+                    .map_err(improve_error)?;
+                processed += 1;
             }
         }
     }
@@ -369,7 +606,7 @@ fn format_skill_coverage_report(report: &SkillCoverageReport) -> String {
 }
 
 async fn skill_coverage(
-    paths: &VaultPaths,
+    ctx: &mut VerifiedEventContext<'_>,
     source: &(dyn SearchableCardSource + Sync),
     filter: &ImproveFilter,
     config: SkillCoverageConfig,
@@ -377,12 +614,16 @@ async fn skill_coverage(
 ) -> CommandResult {
     let cards = authorized_cards(source, filter).map_err(improve_error)?;
     let mut acc = SkillCoverageAccumulator::new(config).map_err(improve_error)?;
-    if !cards.is_empty() {
-        let gateway = open_sanitized_gateway(paths)?;
-        for card in &cards {
-            let events = load_case_events(&gateway, &card.case_id).await?;
-            acc.observe_case(card, events.as_deref())
-                .map_err(improve_error)?;
+    for card in &cards {
+        match ctx.load_case_events(card).await? {
+            CaseEventsLoad::Excluded => {}
+            CaseEventsLoad::Skipped => {
+                acc.observe_case(card, None).map_err(improve_error)?;
+            }
+            CaseEventsLoad::Loaded(rev_card, events) => {
+                acc.observe_case(&rev_card, Some(&events))
+                    .map_err(improve_error)?;
+            }
         }
     }
     let report = acc.finish();
@@ -479,20 +720,18 @@ pub(super) async fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -
         .clone()
         .unwrap_or_else(|| vec![DataRights::OwnOpen, DataRights::OwnPrivate]);
     let filtered;
-    let source: &(dyn SearchableCardSource + Sync) = if let Some((policy, rules)) =
-        validated_policy.as_ref()
-        && (!policy.repo_rules().is_empty() || policy.explicit_unmatched_data_rights().is_some())
-    {
-        filtered = PolicyFilteredCardSource {
-            inner: &index,
-            policy,
-            rules,
-            effective_rights,
+    let source: &(dyn SearchableCardSource + Sync) =
+        if let Some((policy, rules)) = validated_policy.as_ref() {
+            filtered = PolicyFilteredCardSource {
+                inner: &index,
+                policy,
+                rules,
+                effective_rights: effective_rights.clone(),
+            };
+            &filtered
+        } else {
+            &index
         };
-        &filtered
-    } else {
-        &index
-    };
     match &args.command {
         ImproveCommand::Costs => costs(source, &filter, as_json),
         ImproveCommand::Waste {
@@ -500,31 +739,33 @@ pub(super) async fn run(paths: &VaultPaths, args: &ImproveArgs, as_json: bool) -
             min_redundant_reads,
             limit_cases,
         } => {
-            waste(
+            let mut ctx = VerifiedEventContext::new(
                 paths,
-                source,
+                &index,
+                validated_policy.as_ref(),
+                &effective_rights,
                 &filter,
-                WasteConfig {
-                    min_rework_repeats: *min_rework_repeats,
-                    min_redundant_reads: *min_redundant_reads,
-                    limit_cases: *limit_cases,
-                },
-                as_json,
-            )
-            .await
+            );
+            let waste_cfg = WasteConfig {
+                min_rework_repeats: *min_rework_repeats,
+                min_redundant_reads: *min_redundant_reads,
+                limit_cases: *limit_cases,
+            };
+            waste(&mut ctx, source, &filter, waste_cfg, as_json).await
         }
         ImproveCommand::SkillCoverage { skills } => {
-            skill_coverage(
+            let mut ctx = VerifiedEventContext::new(
                 paths,
-                source,
+                &index,
+                validated_policy.as_ref(),
+                &effective_rights,
                 &filter,
-                SkillCoverageConfig {
-                    skills: skills.clone(),
-                    waste: WasteConfig::default(),
-                },
-                as_json,
-            )
-            .await
+            );
+            let skill_cfg = SkillCoverageConfig {
+                skills: skills.clone(),
+                waste: WasteConfig::default(),
+            };
+            skill_coverage(&mut ctx, source, &filter, skill_cfg, as_json).await
         }
         ImproveCommand::Cluster => {
             let engine = CardProposalEngine::new(source).with_filter(filter);

@@ -795,6 +795,139 @@ fn improve_waste_and_skill_coverage_enforce_vault_sanitization_and_policy_vetoes
     cli.run(&["improve", "waste", "--min-redundant-reads", "1"], 2)?;
     cli.run(&["improve", "waste", "--limit-cases", "0"], 2)?;
     cli.run(&["improve", "skill-coverage", "--skill", "   "], 2)?;
+
+    // Neither waste nor skill-coverage writes to SecureCache.
+    let cache_dir = cli.path("home/cache");
+    if cache_dir.exists() {
+        assert_eq!(fs::read_dir(&cache_dir)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn improve_policy_vetoes_top_level_and_index_vs_card_repo_mismatch_with_zero_leakage() -> TestResult
+{
+    let cli = CliFixture::new()?;
+    let open_repo = create_git_repo(&cli, "repos/open", "https://github.com/acme/open.git")?;
+
+    let case_id = write_and_collect_claude(
+        &cli,
+        "mismatch-case",
+        &open_repo,
+        &waste_and_skill_session_lines("leak-canary-skill", "cargo test --canary"),
+        "own-open",
+        "normal",
+        true,
+    )?;
+
+    // 1. Top-level policy.toml with data_rights = "client_nda" (no repo_rules) must veto all cases.
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\ndata_rights = \"client_nda\"\n",
+    )?;
+    for args in [
+        &["improve", "waste"][..],
+        &["improve", "skill-coverage"][..],
+        &["improve", "costs"][..],
+    ] {
+        let out = cli.json(args)?;
+        assert_eq!(out["total_cases"], 0, "args={args:?} out={out}");
+        assert!(!out.to_string().contains(&case_id));
+        assert!(!out.to_string().contains("leak-canary-skill"));
+    }
+
+    // 2. Top-level policy.toml with default_sensitivity = "secret" (no repo_rules) must veto all cases.
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\ndefault_sensitivity = \"secret\"\n",
+    )?;
+    for args in [
+        &["improve", "waste"][..],
+        &["improve", "skill-coverage"][..],
+        &["improve", "costs"][..],
+    ] {
+        let out = cli.json(args)?;
+        assert_eq!(out["total_cases"], 0, "args={args:?} out={out}");
+        assert!(!out.to_string().contains(&case_id));
+        assert!(!out.to_string().contains("leak-canary-skill"));
+    }
+
+    // 3. Cross-revision / index-vs-card repo_id mismatch:
+    //    card_json keeps github.com/acme/open, while cases.repo_id is updated to github.com/secret/vetoed.
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\n\n[[repo_rules]]\npattern = \"github.com/secret/*\"\ndata_rights = \"client_nda\"\n",
+    )?;
+    let conn = rusqlite::Connection::open(cli.path("home/index.sqlite"))?;
+    let updated = conn.execute(
+        "UPDATE cases SET repo_id = 'github.com/secret/vetoed' WHERE case_id = ?1",
+        [case_id.as_str()],
+    )?;
+    assert_eq!(updated, 1);
+    drop(conn);
+
+    for args in [
+        &["improve", "waste"][..],
+        &["improve", "skill-coverage"][..],
+        &["improve", "costs"][..],
+    ] {
+        let out = cli.json(args)?;
+        assert_eq!(out["total_cases"], 0, "args={args:?} out={out}");
+        assert!(!out.to_string().contains(&case_id));
+        assert!(!out.to_string().contains("leak-canary-skill"));
+    }
+    Ok(())
+}
+
+#[test]
+fn improve_skips_unverified_uploaded_primary_without_reading_cas_objects() -> TestResult {
+    let cli = CliFixture::new()?;
+    let open_repo = create_git_repo(&cli, "repos/open", "https://github.com/acme/open.git")?;
+
+    // Collect & upload so CAS objects exist on disk and in sanitized_objects_json.
+    let case_id = write_and_collect_claude(
+        &cli,
+        "unverified-primary",
+        &open_repo,
+        &waste_and_skill_session_lines("unverified-only-skill", "cargo test --unverified"),
+        "own-open",
+        "normal",
+        true,
+    )?;
+
+    // Downgrade the case + revision in SQLite to unverified UploadedPrimary while leaving
+    // sanitized_objects_json populated in revisions and ciphertext present in CAS.
+    let conn = rusqlite::Connection::open(cli.path("home/index.sqlite"))?;
+    conn.execute(
+        "UPDATE cases SET latest_verified_revision = NULL WHERE case_id = ?1",
+        [case_id.as_str()],
+    )?;
+    conn.execute(
+        "UPDATE revisions SET state = 'uploaded_primary', verified_at = NULL WHERE case_id = ?1",
+        [case_id.as_str()],
+    )?;
+    drop(conn);
+
+    // Move sanitized key offline too: if improve tried to open/decrypt unverified CAS, it would fail!
+    fs::rename(
+        cli.path("home/keys/sanitized.agekey"),
+        cli.path("offline-sanitized-key"),
+    )?;
+
+    let waste_json = cli.json(&["improve", "waste"])?;
+    assert_eq!(waste_json["total_cases"], 1);
+    assert_eq!(waste_json["analyzed_cases"], 0);
+    assert_eq!(waste_json["skipped_cases"], 1);
+    assert_eq!(waste_json["total_wasted_calls"], 0);
+
+    let skill_json = cli.json(&["improve", "skill-coverage"])?;
+    assert_eq!(skill_json["total_cases"], 1);
+    assert_eq!(skill_json["analyzed_cases"], 0);
+    assert_eq!(skill_json["skipped_cases"], 1);
+    assert!(
+        !skill_json.to_string().contains("unverified-only-skill"),
+        "unverified CAS events leaked: {skill_json}"
+    );
     Ok(())
 }
 
@@ -845,5 +978,247 @@ fn improve_propose_skips_no_change_justified_without_writing_junk_files() -> Tes
     assert!(text.contains("no_change_justified"), "{text}");
     assert!(text.contains("noisy_tag"), "{text}");
     assert!(text.contains("no_actionable_signal"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn improve_propose_gate_report_exposes_single_case_and_insufficient_count() -> TestResult {
+    let cli = CliFixture::new()?;
+    let one = collect_failure(&cli, "single-case-noise", "own-open", "normal")?;
+    let two_a = collect_failure(&cli, "two-case-a", "own-open", "normal")?;
+    let two_b = collect_failure(&cli, "two-case-b", "own-open", "normal")?;
+
+    let conn = rusqlite::Connection::open(cli.path("home/index.sqlite"))?;
+    let retag = |id: &str, tag: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let raw: String = conn.query_row(
+            "SELECT card_json FROM cases WHERE case_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let mut card: Value = serde_json::from_str(&raw)?;
+        card["error_tags"] = serde_json::json!([tag]);
+        card["outcome"] = Value::from("failed");
+        card["dead_ends"] = serde_json::json!(["hit blocker"]);
+        conn.execute(
+            "UPDATE cases SET outcome = 'failed', card_json = ?1 WHERE case_id = ?2",
+            [serde_json::to_string(&card)?.as_str(), id],
+        )?;
+        Ok(())
+    };
+    retag(&one, "one_off_tag")?;
+    retag(&two_a, "two_case_tag")?;
+    retag(&two_b, "two_case_tag")?;
+    drop(conn);
+
+    // With --min-cases 3 --gate-report, both single_case_noise and insufficient_case_count appear.
+    let gate_3 = cli.json(&["improve", "propose", "--min-cases", "3", "--gate-report"])?;
+    assert_eq!(gate_3["proposals"].as_array().map(Vec::len), Some(0));
+    let skipped = gate_3["skipped"]
+        .as_array()
+        .ok_or("expected skipped array")?;
+    assert_eq!(skipped.len(), 2);
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["error_tag"] == "one_off_tag" && s["reason"] == "single_case_noise"),
+        "{gate_3}"
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["error_tag"] == "two_case_tag" && s["reason"] == "insufficient_case_count"),
+        "{gate_3}"
+    );
+
+    // Default --json (without --gate-report) stays backward-compatible Vec<ProposalDraft>.
+    let default_json = cli.json(&["improve", "propose", "--min-cases", "2"])?;
+    let proposals = default_json
+        .as_array()
+        .ok_or("expected Vec<ProposalDraft> array")?;
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0]["error_tag"], "two_case_tag");
+    Ok(())
+}
+
+#[test]
+fn improve_blocks_cross_revision_policy_bypass() -> TestResult {
+    let cli = CliFixture::new()?;
+    let vetoed_repo =
+        create_git_repo(&cli, "repos/vetoed", "https://github.com/secret/vetoed.git")?;
+
+    // Collect & upload rev-1 under github.com/secret/vetoed BEFORE policy.toml vetoes it.
+    let case_id = write_and_collect_claude(
+        &cli,
+        "cross-rev",
+        &vetoed_repo,
+        &waste_and_skill_session_lines("rev1-vetoed-skill", "cargo test --rev1"),
+        "own-open",
+        "normal",
+        true,
+    )?;
+
+    // Simulate unverified rev-2 under github.com/acme/open while rev-1 remains latest_verified_revision.
+    let conn = rusqlite::Connection::open(cli.path("home/index.sqlite"))?;
+    let raw_card: String = conn.query_row(
+        "SELECT card_json FROM cases WHERE case_id = ?1",
+        [case_id.as_str()],
+        |row| row.get(0),
+    )?;
+    let mut rev2_card: Value = serde_json::from_str(&raw_card)?;
+    rev2_card["repo_id"] = Value::from("github.com/acme/open");
+    rev2_card["error_tags"] = serde_json::json!(["cross_rev_tag"]);
+    conn.execute(
+        "UPDATE cases SET latest_revision = 2, repo_id = 'github.com/acme/open', card_json = ?1 WHERE case_id = ?2",
+        [serde_json::to_string(&rev2_card)?.as_str(), case_id.as_str()],
+    )?;
+    conn.execute(
+        "INSERT INTO revisions (
+            case_id, revision, state, data_rights, sensitivity,
+            original_data_rights, original_sensitivity, allow_export,
+            link_confidence, manifest_sha256, sanitized_objects_json,
+            created_at, verified_at
+        )
+        SELECT
+            case_id, 2, 'distilled', 'own_open', 'normal',
+            'own_open', 'normal', 0,
+            link_confidence, manifest_sha256, '{}',
+            created_at, NULL
+        FROM revisions WHERE case_id = ?1 AND revision = 1",
+        [case_id.as_str()],
+    )?;
+    drop(conn);
+
+    // Add policy.toml vetoing github.com/secret/*.
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\n\n[[repo_rules]]\npattern = \"github.com/secret/*\"\ndata_rights = \"client_nda\"\n",
+    )?;
+
+    // Cross-revision bypass must be blocked: rev-1's verified manifest/card belong to vetoed repo.
+    for args in [
+        &["improve", "waste"][..],
+        &["improve", "skill-coverage"][..],
+    ] {
+        let out = cli.json(args)?;
+        assert_eq!(out["total_cases"], 0, "args={args:?} out={out}");
+        assert_eq!(out["analyzed_cases"], 0, "args={args:?} out={out}");
+        assert_eq!(out["skipped_cases"], 0, "args={args:?} out={out}");
+        assert!(!out.to_string().contains(&case_id), "{out}");
+        assert!(!out.to_string().contains("rev1-vetoed-skill"), "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn improve_enforces_top_level_rights_allowlist_and_propose_repo_mismatch() -> TestResult {
+    let cli = CliFixture::new()?;
+    let open_repo = create_git_repo(&cli, "repos/open", "https://github.com/acme/open.git")?;
+
+    let open_id = write_and_collect_claude(
+        &cli,
+        "allowlist-open",
+        &open_repo,
+        &waste_and_skill_session_lines("open-skill", "cargo test --open"),
+        "own-open",
+        "normal",
+        true,
+    )?;
+
+    // Top-level data_rights = "own_private" excludes own_open cases when --allow-rights own-open.
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\ndata_rights = \"own_private\"\n",
+    )?;
+    for args in [
+        &["improve", "--allow-rights", "own-open", "waste"][..],
+        &["improve", "--allow-rights", "own-open", "skill-coverage"][..],
+    ] {
+        let out = cli.json(args)?;
+        assert_eq!(out["total_cases"], 0, "args={args:?} out={out}");
+        assert!(!out.to_string().contains(&open_id), "{out}");
+    }
+
+    // unmatched_data_rights = "client_nda" with allow_repos admits only listed repos.
+    fs::write(
+        cli.path("home/policy.toml"),
+        "schema_version = \"0.2\"\nunmatched_data_rights = \"client_nda\"\nallow_repos = [\"github.com/acme/open\"]\n",
+    )?;
+    let allowlist_waste = cli.json(&["improve", "waste"])?;
+    assert_eq!(allowlist_waste["analyzed_cases"], 1);
+    assert_eq!(allowlist_waste["cases"][0]["case_id"], open_id);
+
+    // If cases.repo_id is updated to an unlisted repo while card_json keeps github.com/acme/open,
+    // propose, waste, and skill-coverage all exclude it.
+    let conn = rusqlite::Connection::open(cli.path("home/index.sqlite"))?;
+    let raw_open: String = conn.query_row(
+        "SELECT card_json FROM cases WHERE case_id = ?1",
+        [open_id.as_str()],
+        |row| row.get(0),
+    )?;
+    let mut tagged_open: Value = serde_json::from_str(&raw_open)?;
+    tagged_open["error_tags"] = serde_json::json!(["mismatch_tag"]);
+    tagged_open["outcome"] = Value::from("failed");
+    tagged_open["dead_ends"] = serde_json::json!(["blocked"]);
+    conn.execute(
+        "UPDATE cases SET repo_id = 'github.com/unlisted/private', card_json = ?1 WHERE case_id = ?2",
+        [serde_json::to_string(&tagged_open)?.as_str(), open_id.as_str()],
+    )?;
+    drop(conn);
+
+    assert_eq!(
+        cli.json(&["improve", "propose", "--min-cases", "1"])?,
+        serde_json::json!([])
+    );
+    assert_eq!(cli.json(&["improve", "waste"])?["total_cases"], 0);
+    assert_eq!(cli.json(&["improve", "skill-coverage"])?["total_cases"], 0);
+    Ok(())
+}
+
+#[test]
+fn improve_reads_large_event_stream_beyond_page_limit_in_single_pass_without_cache() -> TestResult {
+    let cli = CliFixture::new()?;
+    let open_repo = create_git_repo(&cli, "repos/open", "https://github.com/acme/open.git")?;
+
+    // Build > 250 events (exceeding the legacy MAX_EVENTS_LIMIT = 200 page boundary)
+    // with the waste + skill events placed at the very end of the stream.
+    let mut lines = Vec::new();
+    for i in 0..240u32 {
+        lines.push(serde_json::json!({
+            "type": "assistant",
+            "uuid": format!("pad-{i}"),
+            "timestamp": "2026-12-03T10:00:00Z",
+            "message": { "role": "assistant", "content": format!("progress step {i}") }
+        }));
+    }
+    lines.extend(waste_and_skill_session_lines(
+        "tail-stream-skill",
+        "cargo test --tail",
+    ));
+
+    let case_id = write_and_collect_claude(
+        &cli,
+        "large-stream",
+        &open_repo,
+        &lines,
+        "own-open",
+        "normal",
+        true,
+    )?;
+
+    let waste_json = cli.json(&["improve", "waste"])?;
+    assert_eq!(waste_json["analyzed_cases"], 1);
+    assert_eq!(waste_json["rework_loop_count"], 1);
+    assert_eq!(waste_json["redundant_read_count"], 1);
+    assert_eq!(waste_json["steering_rework_count"], 1);
+    assert_eq!(waste_json["cases"][0]["case_id"], case_id);
+
+    let skill_json = cli.json(&["improve", "skill-coverage"])?;
+    assert_eq!(skill_json["analyzed_cases"], 1);
+    assert_eq!(skill_json["skills"][0]["skill_name"], "tail-stream-skill");
+
+    let cache_dir = cli.path("home/cache");
+    if cache_dir.exists() {
+        assert_eq!(fs::read_dir(&cache_dir)?.count(), 0);
+    }
     Ok(())
 }

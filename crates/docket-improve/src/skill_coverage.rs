@@ -301,12 +301,13 @@ fn extract_skill_md_references(text: &str, out: &mut BTreeSet<String>) {
                     .is_none_or(|ch| is_path_boundary(ch) || matches!(ch, ':' | '#' | '?'))
             });
             if valid_after && let Some(prefix) = text.get(..i) {
-                let start = prefix
+                let trimmed = prefix.trim_end_matches(['/', '\\']);
+                let start = trimmed
                     .char_indices()
                     .rev()
                     .find(|&(_, ch)| ch == '/' || ch == '\\' || is_path_boundary(ch) || ch == ':')
                     .map_or(0, |(pos, ch)| pos + ch.len_utf8());
-                if let Some(segment) = prefix.get(start..)
+                if let Some(segment) = trimmed.get(start..)
                     && let Some(skill) = normalize_skill_name(segment)
                 {
                     out.insert(skill);
@@ -347,8 +348,8 @@ fn extract_skill_tool_argument(content: &str, out: &mut BTreeSet<String>) {
             && let Some(skill) = normalize_skill_name(text)
         {
             out.insert(skill);
-            return;
         }
+        return;
     }
     if let Some(first) = content.split_whitespace().next()
         && let Some(skill) = normalize_skill_name(first)
