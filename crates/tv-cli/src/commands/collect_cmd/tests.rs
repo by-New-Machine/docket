@@ -111,7 +111,12 @@ fn atif_export_args(
     };
 
     ExportArgs {
+        split: None,
+        eval_ratio: None,
+        split_seed: None,
         assessments: None,
+        with_provenance: false,
+        training_reviews: None,
         format: CliExportFormat::Atif,
         output,
         allow_rights: vec![CliDataRights::OwnOpen],
@@ -243,4 +248,29 @@ fn load_and_collect_excluded_path_exit_codes_match() {
             .0,
         1
     );
+}
+
+#[test]
+fn pseudonymization_survives_resolution_escalation_and_either_merge_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let enabled = ArchivePolicy::parse_toml("pseudonymize = true")?;
+    let disabled = ArchivePolicy::parse_toml("pseudonymize = false")?;
+    assert_eq!(disabled, ArchivePolicy::default());
+    assert!(
+        serde_json::to_value(&disabled)?
+            .get("pseudonymize")
+            .is_none()
+    );
+    assert!(
+        ArchivePolicy::parse_toml("[[repo_rules]]\npattern = 'x'\npseudonymize = true").is_err()
+    );
+    for policy in [
+        enabled.materialize_resolution(&[], false)?,
+        enabled.escalate_client_nda()?,
+        merge_repo_policies(&[enabled.clone(), disabled.clone()])?.ok_or("missing policy")?,
+        merge_repo_policies(&[disabled, enabled])?.ok_or("missing policy")?,
+    ] {
+        assert_eq!(serde_json::to_value(policy)?["pseudonymize"], true);
+    }
+    Ok(())
 }

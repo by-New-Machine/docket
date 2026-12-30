@@ -234,6 +234,8 @@ impl PolicyRule {
 struct RawArchivePolicy {
     #[serde(default = "default_policy_version")]
     schema_version: String,
+    #[serde(default)]
+    pseudonymize: bool,
     data_rights: Option<DataRights>,
     default_sensitivity: Option<Sensitivity>,
     #[serde(default, deserialize_with = "deserialize_export_flag")]
@@ -258,6 +260,8 @@ struct RawArchivePolicy {
 #[serde(try_from = "RawArchivePolicy")]
 pub struct ArchivePolicy {
     schema_version: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pseudonymize: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     data_rights: Option<DataRights>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -292,6 +296,7 @@ impl Default for ArchivePolicy {
     fn default() -> Self {
         Self {
             schema_version: default_policy_version(),
+            pseudonymize: false,
             data_rights: None,
             default_sensitivity: None,
             explicit_allow_export: None,
@@ -312,6 +317,7 @@ impl TryFrom<RawArchivePolicy> for ArchivePolicy {
     fn try_from(raw: RawArchivePolicy) -> Result<Self, Self::Error> {
         let policy = Self {
             schema_version: raw.schema_version,
+            pseudonymize: raw.pseudonymize,
             data_rights: raw.data_rights,
             default_sensitivity: raw.default_sensitivity,
             explicit_allow_export: raw.allow_export,
@@ -462,6 +468,11 @@ impl ArchivePolicy {
         &self.schema_version
     }
 
+    #[must_use]
+    pub const fn pseudonymize(&self) -> bool {
+        self.pseudonymize
+    }
+
     /// Vault-home policy requires an explicit grant.
     #[must_use]
     pub const fn allow_export(&self) -> bool {
@@ -544,6 +555,7 @@ impl ArchivePolicy {
         );
         let merged = Self {
             schema_version: self.schema_version.clone(),
+            pseudonymize: self.pseudonymize,
             data_rights: rights,
             default_sensitivity: sensitivity,
             explicit_allow_export: allow_export,

@@ -141,6 +141,7 @@ async fn atif_v2_jsonl_writes_meta_header_and_unified_colocated_actions() -> Res
         format: ExportFormat::AtifV2Jsonl,
         output_path: out.clone(),
         allowed_rights: vec![DataRights::OwnOpen, DataRights::OwnPrivate],
+        with_provenance: false,
     };
     let report = exporter.with_filter(enabled()).export_report(&req).await?;
     assert_eq!(report.format, ExportFormat::AtifV2Jsonl);
@@ -252,6 +253,7 @@ async fn atif_v2_tar_zst_is_deterministic_valid_ustar_and_handles_max_len_case_i
             format: ExportFormat::AtifV2TarZst,
             output_path: out.clone(),
             allowed_rights: vec![DataRights::OwnOpen],
+            with_provenance: false,
         };
         let report = exporter.export_report(&req).await?;
         assert_eq!(report.format, ExportFormat::AtifV2TarZst);
@@ -363,6 +365,7 @@ async fn atif_v2_handles_duplicate_span_ids_and_preserves_call_exit_code() -> Re
         format: ExportFormat::AtifV2Jsonl,
         output_path: out.clone(),
         allowed_rights: vec![DataRights::OwnOpen],
+        with_provenance: false,
     };
     exporter.with_filter(enabled()).export_report(&req).await?;
     #[cfg(unix)]
@@ -419,6 +422,7 @@ async fn atif_v2_formats_enforce_client_nda_secret_and_repo_export_vetoes() -> R
             format,
             output_path: out.clone(),
             allowed_rights: vec![DataRights::OwnOpen, DataRights::OwnPrivate],
+            with_provenance: false,
         };
         let report = exporter.export_report(&req).await?;
         assert_eq!(report.exported_cases, 1);
@@ -438,6 +442,7 @@ async fn atif_v2_formats_enforce_client_nda_secret_and_repo_export_vetoes() -> R
                 format,
                 output_path: denied.clone(),
                 allowed_rights: vec![DataRights::OwnOpen, DataRights::OwnPrivate],
+                with_provenance: false,
             };
             let filter = ExportFilter {
                 case_ids: vec![CaseId::parse(blocked)?],
@@ -452,6 +457,7 @@ async fn atif_v2_formats_enforce_client_nda_secret_and_repo_export_vetoes() -> R
             format,
             output_path: policy_denied.clone(),
             allowed_rights: vec![DataRights::OwnOpen],
+            with_provenance: false,
         };
         let err = exporter
             .export_filtered(&req, &cases, &ExportFilter::default())

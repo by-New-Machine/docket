@@ -31,9 +31,18 @@ pub(super) enum Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(format: ExportFormat, file: &'a mut File) -> Result<Self, ExportError> {
+    pub fn new(
+        format: ExportFormat,
+        with_provenance: bool,
+        file: &'a mut File,
+    ) -> Result<Self, ExportError> {
         let format = match format {
-            ExportFormat::Parquet => return Ok(Self::Parquet(Box::new(ParquetWriter::new(file)?))),
+            ExportFormat::Parquet => {
+                return Ok(Self::Parquet(Box::new(ParquetWriter::new(
+                    file,
+                    with_provenance,
+                )?)));
+            }
             ExportFormat::AtifV2Jsonl => {
                 return Ok(Self::AtifV2Jsonl(AtifV2JsonlWriter::new(file)?));
             }
@@ -123,7 +132,7 @@ fn write_row(
     reader: impl BufRead,
 ) -> Result<usize, ExportError> {
     let card = &data.card;
-    let fields = match format {
+    let mut fields = match format {
         JsonFormat::AtifJson => json!({
             "schema_version": ATIF_SCHEMA_VERSION,
             "case_id": card.case_id,
@@ -166,6 +175,14 @@ fn write_row(
             "error_tags": card.error_tags,
         }),
     };
+    if let Some(provenance) = &data.provenance
+        && let Value::Object(map) = &mut fields
+    {
+        map.insert(
+            "provenance".to_owned(),
+            serde_json::to_value(provenance).map_err(std::io::Error::other)?,
+        );
+    }
     if matches!(format, JsonFormat::DpoJsonl | JsonFormat::SweBench) {
         let count = data.events(reader, |_| Ok(()))?;
         write_json(output, &fields)?;

@@ -54,4 +54,7 @@ pub enum SpecError {
 
     #[error("failed to parse archive policy TOML: {0}")]
     PolicyParse(String),
+
+    #[error("invalid training review: {0}")]
+    InvalidTrainingReview(&'static str),
 }

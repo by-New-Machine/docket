@@ -90,6 +90,9 @@ pub enum AdapterError {
     ExcludedPath(String),
 
     #[error(transparent)]
+    Pseudonym(#[from] tv_redact::PseudonymError),
+
+    #[error(transparent)]
     Spec(#[from] SpecError),
 }
 

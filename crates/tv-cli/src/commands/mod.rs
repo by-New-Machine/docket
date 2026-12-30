@@ -27,7 +27,7 @@ pub use self::collect_cmd::CollectArgs;
 use self::collect_cmd::cmd_collect;
 pub use self::discover_cmd::{DiscoverArgs, Source, SourcePaths};
 pub use self::evidence_cmd::{EvidenceArgs, EvidenceCommand};
-pub use self::export_cmd::{CliExportFormat, ExportArgs};
+pub use self::export_cmd::{CliExportFormat, CliExportSplit, ExportArgs};
 pub use self::improve_cmd::{ImproveArgs, ImproveCommand};
 pub use self::query_cmd::{ReadArgs, SearchArgs};
 use self::query_cmd::{cmd_gc, cmd_list, cmd_read, cmd_search, cmd_status};

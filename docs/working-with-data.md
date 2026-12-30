@@ -85,6 +85,19 @@ Check your downstream reader against a sample. A source may label a session succ
 - Choose a fresh file in a private directory. The [authorization rules](privacy-and-data-rights.md#export-authorization) require `--allow-rights` and an export grant. With no home policy file, `--allow-export` grants permission for that invocation. An existing home policy must explicitly allow export. A stored veto still wins.
 - Repeat `--case-id` to select cases, or filter by `--repo` and `--outcome`. `--limit` caps exported cases. Export selects each case's `latest_verified_revision` and checks its eligibility. It does not search older revisions for a match. There is no export flag to choose an older revision. Record the revision in the result when available and keep the selection criteria with the dataset.
 - Add `--json` to inspect `exported_cases`, `exported_events` and `skipped_cases`. Events processed and output rows can differ. Filters can omit cases from the report. An ineligible explicit ID can stop the export. For RLVR, `skipped_unassessed` counts cases lacking an independent verdict and can account for the entire selection. The [worked example](task-evidence.md#try-a-synthetic-case) shows an empty export and a verified negative example.
+- Add `--with-provenance` on `sft`, `dpo`, `rlvr`, `atif-v2-jsonl`, `atif-v2-tar-zst` or `parquet` to attach `content_origin` (`user`, `assistant`, `tool`, `system`, `mixed` or `unknown`), sorted deduplicated `sources` and `models`, `sensitivity`, and `training_eligibility` (`unknown` unless backed by a review file). `parquet` appends six columns (`content_origin`, `case_content_origin`, `training_eligibility`, `provider`, `terms_reference`, `models_json`), while `atif-v2-*` places `provenance` and per-step `content_origin` under `extensions["dev.docket"]`. `atif` and `swe-bench` reject provenance flags with exit status 2, and omitting both flags leaves output byte-for-byte unchanged.
+- Add `--training-reviews FILE` (implies `--with-provenance`) to require an explicit `approved` record matching `(case_id, revision, manifest_sha256)` from a private `0600` JSONL file matching the [training review schema](../spec/schemas/training-review.schema.json). Missing, stale, `unknown` or `denied` revisions are skipped and counted in `skipped_unapproved` without consuming `--limit`. Docket never infers `provider` from client or model names. See [training-rights reviews](privacy-and-data-rights.md#export-authorization).
+
+### Split training and evaluation data
+
+Run both exports against the same verified revisions with matching filters, ratio and seed. Each nonempty repository ID on a verified card stays in one split. Cases without a repository ID are assigned individually by case ID, so check `cases_without_repo` before relying on repository isolation.
+
+```sh
+docket --json export --format sft --allow-rights own-open --allow-export --split train --output train.jsonl
+docket --json export --format sft --allow-rights own-open --allow-export --split eval --output eval.jsonl
+```
+
+With `--split`, the defaults are `--eval-ratio 0.1` and `--split-seed 0`. Use a decimal strictly between 0 and 1 with up to six fractional digits. The ratio sets each group's chance of entering evaluation. Either split can contain zero cases. The JSON `split` summary counts eligible cases and distinct repositories on both sides before `--limit` caps writes to the selected file.
 
 ## Analyze past work
 

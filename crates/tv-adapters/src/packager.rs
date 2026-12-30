@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use tv_redact::Redactor;
+use tv_redact::{CasePseudonymizer, PseudonymError, Redactor};
 use tv_spec::{
     ArchivePolicy, CaseCard, CaseManifest, CaseManifestInit, CaseSignals, Classification,
     DataRights, EventSpan, HexDigest64, ManifestArtifactEntry, OTF_SCHEMA_VERSION, ProjectMetadata,
@@ -38,6 +38,7 @@ pub struct StageOptions<'a> {
     pub revision: RevisionNumber,
     pub repo_policy: Option<&'a ArchivePolicy>,
     pub user_policy: Option<&'a ArchivePolicy>,
+    pub pseudonymize: bool,
     pub cli_data_rights: Option<DataRights>,
     pub cli_sensitivity: Option<Sensitivity>,
     pub existing_classification: Option<Classification>,
@@ -55,6 +56,7 @@ impl<'a> StageOptions<'a> {
             revision,
             repo_policy: None,
             user_policy: None,
+            pseudonymize: false,
             cli_data_rights: None,
             cli_sensitivity: None,
             existing_classification: None,
@@ -63,6 +65,12 @@ impl<'a> StageOptions<'a> {
             dotfiles_sha: None,
             refuse_existing_stage_dir: true,
         }
+    }
+
+    fn should_pseudonymize(&self) -> bool {
+        self.pseudonymize
+            || self.user_policy.is_some_and(ArchivePolicy::pseudonymize)
+            || self.repo_policy.is_some_and(ArchivePolicy::pseudonymize)
     }
 
     fn resolve_policy(&self, secret: bool) -> (Classification, bool) {
@@ -107,16 +115,27 @@ struct Redactions<'a> {
     redactor: &'a dyn Redactor,
     counts: BTreeMap<String, usize>,
     secret: bool,
+    pseudonyms: Option<CasePseudonymizer>,
 }
 
 impl Redactions<'_> {
-    fn text(&mut self, value: &str) -> String {
+    fn redact_only(&mut self, value: &str) -> String {
         let redacted = self.redactor.redact(value);
         for (kind, count) in redacted.counts {
             *self.counts.entry(kind).or_default() += count;
         }
         self.secret |= redacted.escalated_secret;
         redacted.text
+    }
+
+    fn redact_and_pseudonymize(&mut self, value: &str) -> Result<String, PseudonymError> {
+        let text = self.redact_only(value);
+        if let Some(case) = &mut self.pseudonyms
+            && let std::borrow::Cow::Owned(masked) = case.pseudonymize(&text, &mut self.counts)?
+        {
+            return Ok(masked);
+        }
+        Ok(text)
     }
 
     fn excluded(&mut self) -> String {
@@ -197,8 +216,11 @@ fn redact_and_offload_events(
             (redactions.excluded(), None)
         } else {
             (
-                redactions.text(&raw.raw_content),
-                raw.reasoning.as_deref().map(|r| redactions.text(r)),
+                redactions.redact_and_pseudonymize(&raw.raw_content)?,
+                raw.reasoning
+                    .as_deref()
+                    .map(|r| redactions.redact_and_pseudonymize(r))
+                    .transpose()?,
             )
         };
         check_size("redacted event content", content.len())?;
@@ -213,7 +235,11 @@ fn redact_and_offload_events(
             source: raw.source.clone(),
             actor: raw.actor,
             event_type: raw.event_type,
-            tool_name: raw.tool_name.as_deref().map(|name| redactions.text(name)),
+            tool_name: raw
+                .tool_name
+                .as_deref()
+                .map(|name| redactions.redact_and_pseudonymize(name))
+                .transpose()?,
             exit_code: raw.exit_code,
             tokens: raw.tokens,
             duration_ms: raw.duration_ms,
@@ -244,7 +270,7 @@ fn build_project_and_provenance(
     sessions: &[SourceSession],
     redactions: &mut Redactions<'_>,
     opts: &StageOptions<'_>,
-) -> (ProjectMetadata, ProvenanceMetadata) {
+) -> Result<(ProjectMetadata, ProvenanceMetadata), PseudonymError> {
     let repo_id = sessions
         .iter()
         .rev()
@@ -256,11 +282,11 @@ fn build_project_and_provenance(
                 .rev()
                 .find_map(|s| s.cwd.as_deref().and_then(crate::infer_repo_id_from_cwd))
         })
-        .map(|r| redactions.text(&r));
+        .map(|r| redactions.redact_only(&r));
     let parent_session_id = sessions
         .first()
         .and_then(|s| s.parent_session_id.as_deref())
-        .map(|p| redactions.text(p));
+        .map(|p| redactions.redact_only(p));
     let cwd_hash = sessions.iter().find_map(|s| s.cwd.as_ref()).map(|p| {
         let normalized = p.to_string_lossy();
         format!("sha256:{}", sha256_hex_string(normalized.as_bytes()))
@@ -269,15 +295,16 @@ fn build_project_and_provenance(
     let branch = sessions
         .iter()
         .find_map(|s| s.branch.as_deref())
-        .map(|b| redactions.text(b));
+        .map(|b| redactions.redact_and_pseudonymize(b))
+        .transpose()?;
     let base_commit = sessions
         .iter()
         .find_map(|s| s.base_commit.as_deref())
-        .map(|s| redactions.text(s));
+        .map(|s| redactions.redact_only(s));
     let final_commit = sessions
         .iter()
         .find_map(|s| s.final_commit.as_deref())
-        .map(|s| redactions.text(s));
+        .map(|s| redactions.redact_only(s));
 
     let mut clients = Vec::new();
     let mut models = Vec::new();
@@ -286,14 +313,14 @@ fn build_project_and_provenance(
             clients.push(s.source.clone());
         }
         for m in &s.models {
-            let model = redactions.text(m);
+            let model = redactions.redact_only(m);
             if !models.contains(&model) {
                 models.push(model);
             }
         }
     }
 
-    (
+    Ok((
         ProjectMetadata {
             repo_id,
             cwd_hash,
@@ -304,11 +331,17 @@ fn build_project_and_provenance(
         ProvenanceMetadata {
             clients,
             models: Some(models),
-            home_rules_sha: opts.home_rules_sha.as_deref().map(|s| redactions.text(s)),
-            dotfiles_sha: opts.dotfiles_sha.as_deref().map(|s| redactions.text(s)),
+            home_rules_sha: opts
+                .home_rules_sha
+                .as_deref()
+                .map(|s| redactions.redact_only(s)),
+            dotfiles_sha: opts
+                .dotfiles_sha
+                .as_deref()
+                .map(|s| redactions.redact_only(s)),
             parent_session_id,
         },
-    )
+    ))
 }
 
 fn assemble_staged_files(
@@ -386,6 +419,7 @@ pub fn stage_case(
         redactor,
         counts: BTreeMap::new(),
         secret: false,
+        pseudonyms: opts.should_pseudonymize().then(CasePseudonymizer::new),
     };
     let RedactedEvents {
         events,
@@ -393,10 +427,10 @@ pub fn stage_case(
         jsonl,
         checks,
     } = redact_and_offload_events(linked, &mut redactions, &exclusions)?;
+    let redacted_title = redactions.redact_and_pseudonymize(&primary.title)?;
+    let outcome = redactions.redact_and_pseudonymize(&primary.outcome)?;
     let (project, provenance) =
-        build_project_and_provenance(&linked.sessions, &mut redactions, opts);
-    let redacted_title = redactions.text(&primary.title);
-    let outcome = redactions.text(&primary.outcome);
+        build_project_and_provenance(&linked.sessions, &mut redactions, opts)?;
 
     let default_distiller = DeterministicCardDistiller;
     let card_distiller = distiller.unwrap_or(&default_distiller);

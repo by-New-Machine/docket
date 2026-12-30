@@ -169,6 +169,19 @@ pub(super) enum CollectError {
     Command(u8, String),
 }
 
+impl From<AdapterError> for CollectError {
+    fn from(error: AdapterError) -> Self {
+        match error {
+            AdapterError::InvalidPolicy(msg) => Self::Command(2, msg),
+            AdapterError::Pseudonym(_) => Self::Skippable("case pseudonym limit exceeded"),
+            AdapterError::ExcludedPath(_) => Self::ExcludedPath,
+            AdapterError::MalformedRecord(_) => Self::Skippable("malformed source record"),
+            AdapterError::OversizedRecord(_) => Self::Skippable("source record exceeds size limit"),
+            other => Self::Command(1, other.to_string()),
+        }
+    }
+}
+
 impl CollectError {
     pub(super) fn into_command(self) -> (u8, String) {
         match self {
@@ -311,28 +324,15 @@ pub(super) fn collect_linked(
         &redactor,
         None,
         &StageOptions {
-            staging_root: &paths.staging_dir,
-            revision,
             repo_policy: repo_policy.as_ref(),
             user_policy: user_policy.as_ref(),
             cli_data_rights: rights.map(Into::into),
             cli_sensitivity: sensitivity.map(Into::into),
             existing_classification: existing.as_ref().map(|c| c.classification),
             existing_allow_export: existing.as_ref().map(|c| c.allow_export),
-            home_rules_sha: None,
-            dotfiles_sha: None,
-            refuse_existing_stage_dir: true,
+            ..StageOptions::new(&paths.staging_dir, revision)
         },
-    )
-    .map_err(|e| match e {
-        AdapterError::InvalidPolicy(msg) => CollectError::Command(2, msg),
-        AdapterError::ExcludedPath(_) => CollectError::ExcludedPath,
-        AdapterError::MalformedRecord(_) => CollectError::Skippable("malformed source record"),
-        AdapterError::OversizedRecord(_) => {
-            CollectError::Skippable("source record exceeds size limit")
-        }
-        other => CollectError::Command(1, other.to_string()),
-    })?;
+    )?;
 
     let purge_cache = || -> Result<(), CollectError> {
         let cache = SecureCache::new(paths.cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES)

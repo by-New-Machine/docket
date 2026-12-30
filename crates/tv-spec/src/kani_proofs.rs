@@ -1,6 +1,7 @@
 use crate::{
-    ArchivePolicy, ArtifactState, Classification, DataRights, LinkConfidence, NativeDeleteProof,
-    Sensitivity, TransitionGuards, check_state_transition,
+    ArchivePolicy, ArtifactState, Classification, ContentOrigin, DataRights, LinkConfidence,
+    NativeDeleteProof, RlvrGate, Sensitivity, TrainingEligibility, TransitionGuards,
+    can_export_with_training_gate, check_state_transition,
 };
 
 fn any_classification() -> Classification {
@@ -154,4 +155,87 @@ fn prove_materialize_resolution_enforces_unmatched_client_nda() {
             assert!(resolved.is_vault_only());
         }
     }
+}
+
+#[kani::proof]
+fn prove_training_gate_only_narrows_export_eligibility() {
+    let rights: DataRights = kani::any();
+    let sensitivity: Sensitivity = kani::any();
+    let class = Classification::new(rights, sensitivity);
+    let case_allow_export: bool = kani::any();
+    let policy_allow_export: bool = kani::any();
+    let repo_vetoed: bool = kani::any();
+    let allowed_rights = kani::any::<u8>() & 0b111;
+    let selected = |right: DataRights| allowed_rights & (1 << (right as u8)) != 0;
+    let rights_allowed = selected(class.data_rights()) && !selected(DataRights::ClientNda);
+    let effective_policy = policy_allow_export && !repo_vetoed;
+    let rlvr: RlvrGate = kani::any();
+    let training_gate: Option<TrainingEligibility> = kani::any();
+
+    let base_allowed = can_export_with_training_gate(
+        class,
+        case_allow_export,
+        effective_policy,
+        rights_allowed,
+        rlvr,
+        None,
+    );
+    let gated_allowed = can_export_with_training_gate(
+        class,
+        case_allow_export,
+        effective_policy,
+        rights_allowed,
+        rlvr,
+        training_gate,
+    );
+
+    // Training review gate can only narrow eligible exports, never widen them.
+    assert!(!gated_allowed || base_allowed);
+    // Approved review never overrides rights, sensitivity, export flags, repo veto, or RLVR.
+    let approved_allowed = can_export_with_training_gate(
+        class,
+        case_allow_export,
+        effective_policy,
+        rights_allowed,
+        rlvr,
+        Some(TrainingEligibility::Approved),
+    );
+    assert!(approved_allowed == base_allowed);
+    if rights == DataRights::ClientNda
+        || sensitivity == Sensitivity::Secret
+        || !case_allow_export
+        || !policy_allow_export
+        || repo_vetoed
+        || !rights_allowed
+        || rlvr == RlvrGate::Unverified
+    {
+        assert!(!approved_allowed);
+        assert!(!gated_allowed);
+    }
+    if matches!(
+        training_gate,
+        Some(TrainingEligibility::Unknown | TrainingEligibility::Denied)
+    ) {
+        assert!(!gated_allowed);
+    }
+}
+
+#[kani::proof]
+fn prove_content_origin_combine_monoid_laws() {
+    let a: ContentOrigin = kani::any();
+    let b: ContentOrigin = kani::any();
+    let c: ContentOrigin = kani::any();
+
+    // Identity: Unknown
+    assert!(ContentOrigin::Unknown.combine(a) == a);
+    assert!(a.combine(ContentOrigin::Unknown) == a);
+    // Absorbing: Mixed
+    assert!(ContentOrigin::Mixed.combine(a) == ContentOrigin::Mixed);
+    assert!(a.combine(ContentOrigin::Mixed) == ContentOrigin::Mixed);
+    // Idempotence
+    assert!(a.combine(a) == a);
+    // Commutativity
+    assert!(a.combine(b) == b.combine(a));
+    // Associativity
+    assert!(a.combine(b).combine(c) == a.combine(b.combine(c)));
 }

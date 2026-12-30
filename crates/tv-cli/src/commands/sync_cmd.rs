@@ -28,7 +28,7 @@ pub struct SyncArgs {
     /// Skip sessions updated less than N minutes ago (0 disables; recommended for background sync).
     #[arg(long, value_name = "N")]
     pub min_idle_minutes: Option<u64>,
-    /// Skip individual malformed, oversized, or missing sessions and continue.
+    /// Skip malformed, oversized or missing sessions and those exceeding pseudonymization limits.
     #[arg(long)]
     pub skip_errors: bool,
     /// Upload pending revisions and verify a complete restore.

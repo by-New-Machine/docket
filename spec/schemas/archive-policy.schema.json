@@ -7,6 +7,10 @@
       "type": "string",
       "default": "0.2"
     },
+    "pseudonymize": {
+      "type": "boolean",
+      "default": false
+    },
     "data_rights": {
       "anyOf": [
         {

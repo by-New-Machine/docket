@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TrainingReviewRecord",
+  "description": "Private owner-authored training-rights review bound to an exact revision manifest.",
+  "type": "object",
+  "properties": {
+    "case_id": {
+      "$ref": "#/$defs/CaseId"
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 1
+    },
+    "manifest_sha256": {
+      "$ref": "#/$defs/HexDigest64"
+    },
+    "training_eligibility": {
+      "$ref": "#/$defs/TrainingEligibility",
+      "default": "unknown"
+    },
+    "provider": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "terms_reference": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
+          "not": {
+            "pattern": "\\.\\."
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "case_id",
+    "revision",
+    "manifest_sha256"
+  ],
+  "$defs": {
+    "CaseId": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+    },
+    "HexDigest64": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "TrainingEligibility": {
+      "description": "Explicit training-rights review status for a specific revision.",
+      "type": "string",
+      "enum": [
+        "unknown",
+        "approved",
+        "denied"
+      ]
+    }
+  }
+}

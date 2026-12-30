@@ -395,3 +395,172 @@ proptest! {
         prop_assert_eq!(staged.events[0].content.as_str(), "[REDACTED:EXCLUDED_PATH]");
     }
 }
+
+#[test]
+fn pseudonyms_follow_event_order_before_blob_card_and_metadata() -> TestResult {
+    let tmp = TempDir::new()?;
+    let mut session = sample_session()?;
+    let id = "person@id.test";
+    session.repo_id = Some(id.into());
+    session.models = vec![id.into()];
+    session.base_commit = Some(id.into());
+    session.final_commit = Some(id.into());
+    session.parent_session_id = Some(id.into());
+    session.raw_artifact.source_path = "/home/person/raw".into();
+    session.title = "Alice@Corp.COM title@corp.com".into();
+    session.outcome = "outcome@corp.com".into();
+    session.branch = Some("branch@corp.com".into());
+    let mut first = tool_event(
+        id,
+        &format!("alice@corp.com {} Alice@Corp.com", "x".repeat(9000)),
+    );
+    first.actor = tv_spec::Actor::User;
+    first.event_type = tv_spec::EventType::Message;
+    first.reasoning = Some("reason@corp.com".into());
+    first.tool_name = Some("tool@corp.com".into());
+    let mut next = tool_event(
+        "second",
+        r#"{"path":"C:\\Users\\alice\\repo","contact":"next@corp.com"}"#,
+    );
+    next.parent_span_id = Some(id.into());
+    next.ts = "2026-12-03T08:55:01Z".into();
+    session.events = vec![next, first];
+    let linked = link_sessions(session, vec![], LinkConfidence::Exact)?;
+    let redactor = RedactionEngine::default_engine()?;
+    let on = ArchivePolicy::parse_toml("pseudonymize = true")?;
+    let off = ArchivePolicy::parse_toml("pseudonymize = false")?;
+    for (revision, user, repo) in [(1, &on, &off), (2, &off, &on)] {
+        let opts = StageOptions {
+            user_policy: Some(user),
+            repo_policy: Some(repo),
+            home_rules_sha: Some(id.into()),
+            dotfiles_sha: Some(id.into()),
+            ..StageOptions::new(tmp.path(), RevisionNumber::new(revision)?)
+        };
+        let staged = stage_case(&linked, &redactor, None, &opts)?;
+        let manifest = &staged.manifest;
+        assert_eq!(manifest.case_id(), &linked.case_id);
+        assert_eq!(manifest.classification().sensitivity(), Sensitivity::Normal);
+        assert_eq!(manifest.project().repo_id.as_deref(), Some(id));
+        assert_eq!(manifest.project().base_commit.as_deref(), Some(id));
+        assert_eq!(manifest.project().final_commit.as_deref(), Some(id));
+        assert_eq!(manifest.provenance().parent_session_id.as_deref(), Some(id));
+        assert_eq!(
+            manifest.provenance().models.as_ref(),
+            Some(&linked.sessions[0].models)
+        );
+        assert_eq!(manifest.provenance().home_rules_sha.as_deref(), Some(id));
+        assert_eq!(manifest.provenance().dotfiles_sha.as_deref(), Some(id));
+        assert_eq!(manifest.artifacts()[0].source_path, "/home/person/raw");
+        assert_eq!(staged.events[0].span_id, id);
+        assert_eq!(staged.events[1].parent_span_id.as_deref(), Some(id));
+        let blob = &staged.blobs[staged.events[0].blob_ref.as_ref().ok_or("missing blob")?];
+        assert_eq!(
+            std::str::from_utf8(blob)?,
+            format!("[REDACTED:EMAIL_1] {} [REDACTED:EMAIL_1]", "x".repeat(9000))
+        );
+        assert!(staged.card.goal.starts_with("[REDACTED:EMAIL_1]"));
+        assert_eq!(
+            staged.events[0].reasoning.as_deref(),
+            Some("[REDACTED:EMAIL_2]")
+        );
+        assert_eq!(
+            staged.events[0].tool_name.as_deref(),
+            Some("[REDACTED:EMAIL_3]")
+        );
+        let tool: serde_json::Value = serde_json::from_str(&staged.events[1].content)?;
+        assert_eq!(tool["path"], r"C:\Users\[REDACTED:USER_1]\repo");
+        assert_eq!(tool["contact"], "[REDACTED:EMAIL_4]");
+        assert_eq!(staged.card.title, "[REDACTED:EMAIL_1] [REDACTED:EMAIL_5]");
+        assert_eq!(staged.card.outcome, "[REDACTED:EMAIL_6]");
+        assert_eq!(
+            manifest.project().branch.as_deref(),
+            Some("[REDACTED:EMAIL_7]")
+        );
+        assert_eq!(staged.redaction_counts["PSEUDONYM_EMAIL"], 9);
+        assert_eq!(staged.redaction_counts.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn secret_rules_consume_matches_before_pseudonymization() -> TestResult {
+    let tmp = TempDir::new()?;
+    let mut session = sample_session()?;
+    session.events.push(tool_event(
+        "first",
+        &format!(
+            "PASSWORD=secret@corp.com custom@corp.com {} visible@corp.com [REDACTED:USER_8]",
+            "a".repeat(64)
+        ),
+    ));
+    let linked = link_sessions(session, vec![], LinkConfidence::Exact)?;
+    let policy = ArchivePolicy::parse_toml("pseudonymize = true")?;
+    let opts = StageOptions {
+        user_policy: Some(&policy),
+        ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
+    };
+    let engine = RedactionEngine::new(&[r"custom@corp\.com".into()])?;
+    let staged = stage_case(&linked, &engine, None, &opts)?;
+    let text = &staged.events[0].content;
+    assert!(!text.contains("corp.com"));
+    assert!(
+        text.contains(
+            "[REDACTED:CUSTOM_SECRET] [REDACTED:HIGH_ENTROPY] [REDACTED:EMAIL_1] [REDACTED:USER_8]"
+        ),
+        "{text}"
+    );
+    assert_eq!(staged.redaction_counts["PSEUDONYM_EMAIL"], 1);
+    Ok(())
+}
+
+#[test]
+fn pseudonymized_tool_json_retains_nested_paths_and_verification_commands() -> TestResult {
+    let tmp = TempDir::new()?;
+    let mut session = sample_session()?;
+    for (n, input) in [
+        r#"{"command":"printf 'hi'\nalice@corp.test\ncargo test"}"#,
+        r#"{"output":"Working dir:\n/Users/alice/project"}"#,
+        r#"{"output":"Working dir:\r\nC:\\Users\\alice\\project"}"#,
+        r#"{"output":"Server:\n10.0.0.8"}"#,
+        r#"{"output":"Server:\n2001:db8::1"}"#,
+        r#"{"arguments":"{\"path\":\"C:\\\\Users\\\\alice\\\\repo\"}"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut event = tool_event(&n.to_string(), input);
+        event.event_type = tv_spec::EventType::ToolCall;
+        session.events.push(event);
+    }
+    let linked = link_sessions(session, vec![], LinkConfidence::Exact)?;
+    let opts = StageOptions {
+        pseudonymize: true,
+        ..StageOptions::new(tmp.path(), RevisionNumber::new(1)?)
+    };
+    let staged = stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts)?;
+    let values = staged
+        .events
+        .iter()
+        .map(|event| serde_json::from_str::<serde_json::Value>(&event.content))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        values[0]["command"],
+        "printf 'hi'\n[REDACTED:EMAIL_1]\ncargo test"
+    );
+    assert_eq!(
+        values[1]["output"],
+        "Working dir:\n/Users/[REDACTED:USER_1]/project"
+    );
+    assert_eq!(
+        values[2]["output"],
+        "Working dir:\r\nC:\\Users\\[REDACTED:USER_1]\\project"
+    );
+    assert_eq!(values[3]["output"], "Server:\n[REDACTED:IP_1]");
+    assert_eq!(values[4]["output"], "Server:\n[REDACTED:IP_2]");
+    let nested: serde_json::Value =
+        serde_json::from_str(values[5]["arguments"].as_str().ok_or("missing arguments")?)?;
+    assert_eq!(nested["path"], r"C:\Users\[REDACTED:USER_1]\repo");
+    assert_eq!(staged.card.verification_commands, ["cargo test"]);
+    Ok(())
+}

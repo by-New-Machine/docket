@@ -4,7 +4,9 @@ mod binding;
 mod exporter;
 mod formats;
 mod parquet_writer;
+pub mod split;
 mod tar_writer;
+mod training_review;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -14,7 +16,9 @@ pub use assessment::{Acceptance, Assessment, AssessmentSet, Verification};
 pub use binding::verified_evidence_manifest;
 pub use exporter::VaultTrajectoryExporter;
 use serde::Serialize;
+pub use split::{ExportSplit, SplitConfig, SplitSummary, assign_split, parse_eval_ratio};
 use thiserror::Error;
+pub use training_review::TrainingReviewSet;
 use tv_spec::{CaseId, Classification, DataRights, SpecError};
 
 /// Schema version of each trajectory in the ATIF-v1.6 JSON array.
@@ -38,6 +42,11 @@ pub enum ExportError {
     #[error("export request must specify at least one allowed data_rights tier")]
     EmptyRightsFilter,
 
+    #[error(
+        "eval ratio must be 0 followed by a decimal point and 1 to 6 digits, with at least one nonzero digit"
+    )]
+    InvalidEvalRatio,
+
     #[error("output error: {0}")]
     Io(String),
 
@@ -46,6 +55,12 @@ pub enum ExportError {
 
     #[error("invalid assessments JSONL: {0}")]
     InvalidAssessments(&'static str),
+
+    #[error("invalid training reviews JSONL: {0}")]
+    InvalidTrainingReviews(&'static str),
+
+    #[error("format {0:?} does not support provenance or training-rights metadata")]
+    UnsupportedProvenanceFormat(ExportFormat),
 
     #[error(transparent)]
     Index(#[from] tv_index::IndexError),
@@ -86,6 +101,21 @@ pub enum ExportFormat {
     SweBench,
 }
 
+impl ExportFormat {
+    #[must_use]
+    pub const fn supports_provenance(self) -> bool {
+        matches!(
+            self,
+            Self::Parquet
+                | Self::AtifV2Jsonl
+                | Self::AtifV2TarZst
+                | Self::SftJsonl
+                | Self::DpoJsonl
+                | Self::RlvrJsonl
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportFilter {
     pub repo_id: Option<String>,
@@ -104,6 +134,10 @@ pub struct ExportReport {
     pub skipped_cases: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_unassessed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_unapproved: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<SplitSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +145,7 @@ pub struct ExportRequest {
     pub format: ExportFormat,
     pub output_path: PathBuf,
     pub allowed_rights: Vec<DataRights>,
+    pub with_provenance: bool,
 }
 
 impl ExportRequest {
@@ -124,6 +159,9 @@ impl ExportRequest {
             .any(|r| matches!(r, DataRights::ClientNda))
         {
             return Err(ExportError::RightsViolation);
+        }
+        if self.with_provenance && !self.format.supports_provenance() {
+            return Err(ExportError::UnsupportedProvenanceFormat(self.format));
         }
         Ok(())
     }

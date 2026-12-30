@@ -1,6 +1,7 @@
 use schemars::schema_for;
 
 use crate::policy::ArchivePolicy;
+use crate::training::TrainingReviewRecord;
 use crate::trajectory::{CaseCard, CaseManifest, EventSpan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +27,10 @@ pub fn generate_all_schemas() -> Result<Vec<GeneratedSchema>, serde_json::Error>
         (
             "archive-policy.schema.json",
             serde_json::to_string_pretty(&schema_for!(ArchivePolicy))?,
+        ),
+        (
+            "training-review.schema.json",
+            serde_json::to_string_pretty(&schema_for!(TrainingReviewRecord))?,
         ),
     ];
 

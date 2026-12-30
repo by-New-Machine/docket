@@ -15,7 +15,9 @@ use tv_spec::{CaseId, DataRights, KeyDomain, SafeRelPath};
 use tv_vault::{OpenDalVault, VaultBackend, seal_sanitized_object};
 
 mod atif_v2;
+mod provenance;
 mod rlvr;
+mod split;
 mod support;
 use support::{
     EscalatingKeys, Fixture, NDA, OPEN, PRIVATE, Result, SECRET, Seed, SplitIndex, Veto,
@@ -33,6 +35,7 @@ fn request(dir: &TempDir, format: ExportFormat) -> ExportRequest {
         format,
         output_path: dir.path().join("export"),
         allowed_rights: vec![DataRights::OwnOpen, DataRights::OwnPrivate],
+        with_provenance: false,
     }
 }
 
