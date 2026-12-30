@@ -122,7 +122,7 @@ done
 case "$url" in
     */releases/latest)
         if [ -n "$write_out" ]; then
-            printf 'https://github.com/loutab4k/tracevault/releases/tag/v0.2.0'
+            printf 'https://github.com/by-New-Machine/tracevault/releases/tag/v0.2.0'
         fi
         ;;
     */SHA256SUMS.txt)
@@ -202,7 +202,8 @@ fn install_script_verifies_checksum_version_and_attestation() -> TestResult {
     assert!(gh_log.contains("attestation verify"), "{gh_log}");
     assert!(gh_log.contains(".tar.gz"), "{gh_log}");
     assert!(
-        gh_log.contains("--signer-workflow loutab4k/tracevault/.github/workflows/release.yml"),
+        gh_log
+            .contains("--signer-workflow by-New-Machine/tracevault/.github/workflows/release.yml"),
         "{gh_log}"
     );
 
