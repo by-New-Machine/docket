@@ -1,3 +1,4 @@
+mod entry;
 mod parse;
 
 use std::cmp::Reverse;
@@ -9,13 +10,11 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use docket_spec::{Actor, HexDigest64, OutcomeOrigin, SafeFilename};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use self::parse::{
-    PiHeader, extract_content_blocks, parse_header_obj, parse_stream, read_line_bounded,
-    valid_session_id,
-};
+use self::entry::{PiHeader, parse_header_obj, read_line_bounded, valid_session_id};
+use self::parse::{discover_stream, parse_stream};
 use crate::codex::RolloutLimits;
 use crate::hash::{safe_id_part, truncate_chars};
 use crate::{
@@ -24,7 +23,6 @@ use crate::{
 };
 
 const SOURCE: &str = "pi";
-const HEADER_PEEK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PiAdapter {
@@ -120,13 +118,15 @@ impl PiAdapter {
             .iter()
             .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
             .map_or_else(String::new, |e| e.raw_content.clone());
+        let first_user_title = parsed
+            .events
+            .iter()
+            .find(|e| e.actor == Actor::User && !e.raw_content.trim().is_empty())
+            .map(|e| truncate_chars(e.raw_content.trim(), 160));
         let title = parsed
             .title
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                (!first_user_text.trim().is_empty())
-                    .then(|| truncate_chars(first_user_text.trim(), 160))
-            })
+            .or(first_user_title)
             .unwrap_or_else(|| parsed.header.id.clone());
         let title = truncate_chars(title.trim(), 200);
 
@@ -205,13 +205,18 @@ fn collect_subdir_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn peek_header(path: &Path) -> Option<PiHeader> {
+fn peek_header(path: &Path, limits: RolloutLimits) -> Option<PiHeader> {
     let (file, _) = open_regular_source_file(path).ok()?;
-    let mut reader = BufReader::new(file.take(u64::try_from(HEADER_PEEK_BYTES).unwrap_or(65536)));
+    let mut reader = BufReader::new(file.take(limits.max_stream_bytes.saturating_add(1)));
     let mut line = Vec::new();
+    let mut read_bytes = 0u64;
     loop {
-        let n = read_line_bounded(&mut reader, &mut line, HEADER_PEEK_BYTES).ok()?;
+        let n = read_line_bounded(&mut reader, &mut line, limits.max_line_bytes).ok()?;
         if n == 0 {
+            return None;
+        }
+        read_bytes = read_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if read_bytes > limits.max_stream_bytes {
             return None;
         }
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -229,51 +234,9 @@ fn discover_file(path: &Path, limits: RolloutLimits) -> Option<DiscoveredSession
     if len > limits.max_raw_bytes {
         return None;
     }
-    let mut reader = BufReader::new(file.take(limits.max_stream_bytes.saturating_add(1)));
-    let mut line = Vec::new();
-    let mut header: Option<PiHeader> = None;
-    let mut latest_title: Option<String> = None;
-    let mut first_user: Option<String> = None;
-    let mut updated_at = String::new();
-    let mut stream_bytes = 0u64;
-
-    loop {
-        let n = read_line_bounded(&mut reader, &mut line, limits.max_line_bytes).ok()?;
-        if n == 0 {
-            break;
-        }
-        stream_bytes = stream_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if stream_bytes > limits.max_stream_bytes {
-            return None;
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let Ok(Value::Object(record)) = serde_json::from_slice::<Value>(&line) else {
-            header.as_ref()?;
-            continue;
-        };
-        if header.is_none() {
-            let parsed = parse_header_obj(&record)?;
-            updated_at.clone_from(&parsed.timestamp);
-            header = Some(parsed);
-            continue;
-        }
-        if let Some(ts) = record
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            ts.clone_into(&mut updated_at);
-        }
-        update_discovery_fields(&record, &mut latest_title, &mut first_user);
-    }
-
-    let header = header?;
-    let title = latest_title
-        .or(first_user)
-        .unwrap_or_else(|| header.id.clone());
-    let repo_id = header
+    let summary = discover_stream(file, limits)?;
+    let repo_id = summary
+        .header
         .cwd
         .as_deref()
         .and_then(crate::infer_repo_id_from_cwd)
@@ -281,41 +244,12 @@ fn discover_file(path: &Path, limits: RolloutLimits) -> Option<DiscoveredSession
 
     Some(DiscoveredSession {
         source: SOURCE.to_owned(),
-        native_id: header.id,
-        title: truncate_chars(title.trim(), 200),
-        cwd: header.cwd,
+        native_id: summary.header.id,
+        title: summary.title,
+        cwd: summary.header.cwd,
         repo_id,
-        updated_at,
+        updated_at: summary.updated_at,
     })
-}
-
-fn update_discovery_fields(
-    record: &Map<String, Value>,
-    latest_title: &mut Option<String>,
-    first_user: &mut Option<String>,
-) {
-    match record.get("type").and_then(Value::as_str).unwrap_or("") {
-        "session_info" => {
-            if let Some(name) = record
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                *latest_title = Some(name.to_owned());
-            }
-        }
-        "message" if first_user.is_none() => {
-            if let Some(msg) = record.get("message").and_then(Value::as_object)
-                && msg.get("role").and_then(Value::as_str) == Some("user")
-            {
-                let text = extract_content_blocks(msg.get("content"));
-                if !text.trim().is_empty() {
-                    *first_user = Some(truncate_chars(text.trim(), 160));
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 struct Capture {
@@ -487,22 +421,35 @@ impl SourceAdapter for PiAdapter {
         if !valid_session_id(native_id) {
             return Err(not_found());
         }
-        let mut best: Option<((String, Reverse<PathBuf>), PathBuf)> = None;
+        let mut matches = Vec::new();
         for path in self.collect_jsonl_files()? {
-            let Some(header) = peek_header(&path) else {
+            let Some(header) = peek_header(&path, self.rollout_limits) else {
                 continue;
             };
-            if header.id != native_id {
-                continue;
-            }
-            let updated = discover_file(&path, self.rollout_limits)
-                .map_or(header.timestamp, |summary| summary.updated_at);
-            let rank = (updated, Reverse(path.clone()));
-            if best.as_ref().is_none_or(|(current, _)| rank > *current) {
-                best = Some((rank, path));
+            if header.id == native_id {
+                matches.push((path, header.timestamp));
             }
         }
-        let (_, path) = best.ok_or_else(not_found)?;
+        let path = match matches.len() {
+            0 => return Err(not_found()),
+            1 => matches
+                .into_iter()
+                .next()
+                .map(|(path, _)| path)
+                .ok_or_else(not_found)?,
+            _ => {
+                let mut best: Option<((String, Reverse<PathBuf>), PathBuf)> = None;
+                for (path, header_ts) in matches {
+                    let updated = discover_file(&path, self.rollout_limits)
+                        .map_or(header_ts, |summary| summary.updated_at);
+                    let rank = (updated, Reverse(path.clone()));
+                    if best.as_ref().is_none_or(|(current, _)| rank > *current) {
+                        best = Some((rank, path));
+                    }
+                }
+                best.map(|(_, path)| path).ok_or_else(not_found)?
+            }
+        };
         self.load_file(&path)
     }
 }

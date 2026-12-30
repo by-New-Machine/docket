@@ -1,13 +1,28 @@
 use std::fs;
 use std::path::Path;
 
-use docket_adapters::{AdapterError, HermesAdapter, SourceAdapter, hash::sha256_digest};
-use docket_spec::{Actor, CheckBasis, EventType, OutcomeOrigin};
+use docket_adapters::{
+    AdapterError, HermesAdapter, SourceAdapter, SourceSession, StageOptions, StagedCase,
+    hash::sha256_digest, link_sessions, stage_case,
+};
+use docket_redact::RedactionEngine;
+use docket_spec::{Actor, CheckBasis, EventType, LinkConfidence, OutcomeOrigin, RevisionNumber};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn stage_session(session: SourceSession) -> Result<StagedCase, Box<dyn std::error::Error>> {
+    let linked = link_sessions(session, vec![], LinkConfidence::Exact)?;
+    let tmp = TempDir::new()?;
+    Ok(stage_case(
+        &linked,
+        &RedactionEngine::default_engine()?,
+        None,
+        &StageOptions::new(tmp.path(), RevisionNumber::new(1)?),
+    )?)
+}
 
 fn assert_no_sidecars(db: &Path) {
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -173,11 +188,11 @@ fn full_schema_wal_snapshot_parses_openai_and_flat_tool_calls_reasoning_and_time
     assert_eq!(session.events[4].tool_name.as_deref(), Some("read_file"));
     assert_eq!(session.events[4].raw_content, "{\"path\":\"README.md\"}");
 
-    // Tool results.
+    // Tool results: parsed from unstructured messages.content, NEVER certified as ExitCode.
     assert_eq!(session.events[5].actor, Actor::Tool);
     assert_eq!(session.events[5].event_type, EventType::ToolResult);
     assert_eq!(session.events[5].exit_code, Some(0));
-    assert_eq!(session.events[5].check_basis, CheckBasis::ExitCode);
+    assert_eq!(session.events[5].check_basis, CheckBasis::OutputText);
     assert_eq!(
         session.events[5].parent_span_id.as_deref(),
         Some("hermes:tool:call-oai")
@@ -186,12 +201,13 @@ fn full_schema_wal_snapshot_parses_openai_and_flat_tool_calls_reasoning_and_time
     assert_eq!(session.events[6].actor, Actor::Tool);
     assert_eq!(session.events[6].event_type, EventType::Error);
     assert_eq!(session.events[6].tool_name.as_deref(), Some("read_file"));
-    assert_eq!(session.events[6].check_basis, CheckBasis::ToolStatus);
+    assert_eq!(session.events[6].exit_code, None);
+    assert_eq!(session.events[6].check_basis, CheckBasis::Unknown);
 
-    // Deterministic raw artifact export.
+    // Deterministic raw artifact export with safe session-scoped filename.
     assert_eq!(
         session.raw_artifact.raw_filename.as_str(),
-        "hermes-session.json"
+        "hermes_h-sess-1.json"
     );
     let raw_bytes = session
         .raw_artifact
@@ -284,5 +300,216 @@ fn rejects_symlink_database_and_symlink_sidecar() -> TestResult {
         HermesAdapter::new(real_db).discover(),
         Err(AdapterError::SourceIo(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn sql_bounds_and_framing_overhead_reject_row_amplification_and_oversized_columns() -> TestResult {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("bounded.db");
+    let conn = Connection::open(&db_path)?;
+    conn.execute_batch(
+        "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT,
+            started_at TEXT
+         );
+         CREATE TABLE messages (
+            id INTEGER PRIMARY KEY,
+            session_id TEXT,
+            role TEXT,
+            content TEXT,
+            tool_name TEXT,
+            finish_reason TEXT,
+            reasoning TEXT,
+            timestamp TEXT
+         );",
+    )?;
+
+    // 1. Many empty-content rows amplify JSON export via per-row framing overhead.
+    conn.execute(
+        "INSERT INTO sessions VALUES ('many-empty', 'Many Empty', '2026-03-11T10:00:00Z')",
+        [],
+    )?;
+    for idx in 1..=20 {
+        conn.execute(
+            "INSERT INTO messages VALUES (?1, 'many-empty', 'assistant', '', NULL, NULL, NULL, '2026-03-11T10:00:01Z')",
+            [idx],
+        )?;
+    }
+
+    // 2. Oversized non-body column (finish_reason / reasoning) must be bounded in SQL octet_length.
+    conn.execute(
+        "INSERT INTO sessions VALUES ('big-meta', 'Big Meta', '2026-03-11T10:00:00Z')",
+        [],
+    )?;
+    let big_reason = "r".repeat(5000);
+    conn.execute(
+        "INSERT INTO messages VALUES (100, 'big-meta', 'assistant', '', NULL, ?1, NULL, '2026-03-11T10:00:01Z')",
+        [&big_reason],
+    )?;
+
+    // 3. Multiple small rows whose combined octet_length exceeds the cap.
+    conn.execute(
+        "INSERT INTO sessions VALUES ('sum-over', 'Sum Over', '2026-03-11T10:00:00Z')",
+        [],
+    )?;
+    let chunk = "c".repeat(1500);
+    for idx in 200..=203 {
+        conn.execute(
+            "INSERT INTO messages VALUES (?1, 'sum-over', 'user', ?2, NULL, NULL, NULL, '2026-03-11T10:00:01Z')",
+            params![idx, &chunk],
+        )?;
+    }
+
+    // 4. Oversized session metadata row skipped in discover and rejected on load.
+    let huge_title = "t".repeat(5000);
+    conn.execute(
+        "INSERT INTO sessions VALUES ('huge-title', ?1, '2026-03-11T10:00:00Z')",
+        [&huge_title],
+    )?;
+
+    // 5. Normal small session still loads cleanly.
+    conn.execute(
+        "INSERT INTO sessions VALUES ('small-ok', 'Small Ok', '2026-03-11T10:00:00Z')",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO messages VALUES (300, 'small-ok', 'user', 'hi', NULL, NULL, NULL, '2026-03-11T10:00:01Z')",
+        [],
+    )?;
+    drop(conn);
+
+    let adapter = HermesAdapter::new(db_path).with_max_export_bytes(4096);
+
+    let discovered = adapter.discover()?;
+    assert!(discovered.iter().any(|s| s.native_id == "small-ok"));
+    assert!(!discovered.iter().any(|s| s.native_id == "huge-title"));
+
+    assert!(matches!(
+        adapter.load_session("many-empty"),
+        Err(AdapterError::OversizedRecord(_))
+    ));
+    assert!(matches!(
+        adapter.load_session("big-meta"),
+        Err(AdapterError::OversizedRecord(_))
+    ));
+    assert!(matches!(
+        adapter.load_session("sum-over"),
+        Err(AdapterError::OversizedRecord(_))
+    ));
+    assert!(matches!(
+        adapter.load_session("huge-title"),
+        Err(AdapterError::OversizedRecord(_))
+    ));
+
+    let ok = adapter.load_session("small-ok")?;
+    assert_eq!(ok.events.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn tool_content_never_certifies_exit_code_and_flags_duplicate_or_conflicting_keys() -> TestResult {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("evidence.db");
+    let conn = Connection::open(&db_path)?;
+    conn.execute_batch(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at TEXT);
+         CREATE TABLE messages (
+            id INTEGER PRIMARY KEY,
+            session_id TEXT,
+            role TEXT,
+            content TEXT,
+            tool_call_id TEXT,
+            tool_calls TEXT,
+            tool_name TEXT,
+            timestamp TEXT
+         );",
+    )?;
+    conn.execute(
+        "INSERT INTO sessions VALUES ('h-ev', '2026-03-11T10:00:00Z')",
+        [],
+    )?;
+    let calls = json!([
+        {"id": "c-pass", "name": "shell", "arguments": {"cmd": "cargo test"}},
+        {"id": "c-dup", "name": "shell", "arguments": {"cmd": "cargo test"}},
+        {"id": "c-alias", "name": "shell", "arguments": {"cmd": "cargo test"}},
+        {"id": "c-contra", "name": "shell", "arguments": {"cmd": "cargo test"}},
+        {"id": "c-plain", "name": "shell", "arguments": {"cmd": "cargo test"}}
+    ])
+    .to_string();
+    conn.execute(
+        "INSERT INTO messages VALUES (1, 'h-ev', 'assistant', '', NULL, ?1, NULL, '2026-03-11T10:00:01Z')",
+        [calls],
+    )?;
+    // Unstructured JSON claiming exit_code: 0 MUST NOT certify tests_passed = true.
+    conn.execute(
+        "INSERT INTO messages VALUES (2, 'h-ev', 'tool', '{\"exit_code\":0}', 'c-pass', NULL, 'shell', '2026-03-11T10:00:02Z')",
+        [],
+    )?;
+    // Duplicate key JSON -> Ambiguous + exit_code None.
+    conn.execute(
+        "INSERT INTO messages VALUES (3, 'h-ev', 'tool', '{\"exit_code\":1,\"exit_code\":0}', 'c-dup', NULL, 'shell', '2026-03-11T10:00:03Z')",
+        [],
+    )?;
+    // Conflicting aliases exit_code=0 vs exitCode=2 -> Error + Ambiguous + exit_code None.
+    conn.execute(
+        "INSERT INTO messages VALUES (4, 'h-ev', 'tool', '{\"exit_code\":0,\"exitCode\":2}', 'c-alias', NULL, 'shell', '2026-03-11T10:00:04Z')",
+        [],
+    )?;
+    // Contradictory exit_code=0 + is_error=true -> Error + Ambiguous + exit_code None.
+    conn.execute(
+        "INSERT INTO messages VALUES (5, 'h-ev', 'tool', '{\"exit_code\":0,\"is_error\":true}', 'c-contra', NULL, 'shell', '2026-03-11T10:00:05Z')",
+        [],
+    )?;
+    // Plain tool output / is_error:false without exit_code MUST NOT synthesize exit_code Some(0).
+    conn.execute(
+        "INSERT INTO messages VALUES (6, 'h-ev', 'tool', '{\"is_error\":false,\"stdout\":\"ok\"}', 'c-plain', NULL, 'shell', '2026-03-11T10:00:06Z')",
+        [],
+    )?;
+    // Duplicate keys in tool_calls JSON -> ToolCall marked Ambiguous.
+    conn.execute(
+        "INSERT INTO messages VALUES (7, 'h-ev', 'assistant', '', NULL, '[{\"id\":\"c-tc-dup\",\"name\":\"shell\",\"arguments\":{\"cmd\":\"ls\"},\"arguments\":{\"cmd\":\"cargo test\"}}]', NULL, '2026-03-11T10:00:07Z')",
+        [],
+    )?;
+    drop(conn);
+
+    let session = HermesAdapter::new(db_path).load_session("h-ev")?;
+    let by_id = |id: &str| {
+        session
+            .events
+            .iter()
+            .find(|e| e.span_id == id)
+            .ok_or_else(|| format!("missing span {id}"))
+    };
+
+    let pass_ev = by_id("hermes:msg:2")?;
+    assert_eq!(pass_ev.check_basis, CheckBasis::OutputText);
+    assert_ne!(pass_ev.check_basis, CheckBasis::ExitCode);
+
+    let dup_ev = by_id("hermes:msg:3")?;
+    assert_eq!(dup_ev.exit_code, None);
+    assert_eq!(dup_ev.check_basis, CheckBasis::Ambiguous);
+
+    let alias_ev = by_id("hermes:msg:4")?;
+    assert_eq!(alias_ev.event_type, EventType::Error);
+    assert_eq!(alias_ev.exit_code, None);
+    assert_eq!(alias_ev.check_basis, CheckBasis::Ambiguous);
+
+    let contra_ev = by_id("hermes:msg:5")?;
+    assert_eq!(contra_ev.event_type, EventType::Error);
+    assert_eq!(contra_ev.exit_code, None);
+    assert_eq!(contra_ev.check_basis, CheckBasis::Ambiguous);
+
+    let plain_ev = by_id("hermes:msg:6")?;
+    assert_eq!(plain_ev.exit_code, None);
+    assert_eq!(plain_ev.check_basis, CheckBasis::Unknown);
+
+    let dup_call = by_id("hermes:tool:c-tc-dup")?;
+    assert_eq!(dup_call.check_basis, CheckBasis::Ambiguous);
+
+    let staged = stage_session(session)?;
+    assert!(!staged.manifest.signals().tests_passed);
+    assert!(!staged.manifest.signals().verification_ran);
     Ok(())
 }

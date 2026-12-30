@@ -632,6 +632,8 @@ fn legacy_native_exit_values_have_no_reliable_origin() -> TestResult {
         "gemini-cli",
         "claude",
         "zed",
+        "pi",
+        "hermes",
         "example-plugin",
     ] {
         let mut observer = CheckObserver::default();

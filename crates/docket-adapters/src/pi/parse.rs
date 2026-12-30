@@ -1,22 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::io::{BufReader, Read};
 
 use docket_spec::{Actor, CheckBasis, EventType};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
+use super::entry::{
+    AssistantBlock, AssistantMessage, BashExecutionMessage, DiscoveryEntry, ExitCodeState,
+    ParsedEntry, ParsedEntryKind, ParsedMessage, PiHeader, ToolResultMessage,
+    active_branch_indices, discovery_entry_memory_bytes, parse_discovery_record,
+    parse_entry_record, parse_header_obj, parsed_entry_memory_bytes, read_line_bounded,
+};
 use crate::codex::RolloutLimits;
-use crate::{AdapterError, RawAdapterEvent, numeric_exit_code};
-
-const ENTRY_OVERHEAD_BYTES: u64 = 128;
-
-#[derive(Debug, Clone)]
-pub(super) struct PiHeader {
-    pub(super) id: String,
-    pub(super) timestamp: String,
-    pub(super) cwd: Option<PathBuf>,
-    pub(super) parent_session: Option<String>,
-}
+use crate::hash::truncate_chars;
+use crate::{AdapterError, RawAdapterEvent};
 
 #[derive(Debug)]
 pub(super) struct ParsedSession {
@@ -28,94 +24,11 @@ pub(super) struct ParsedSession {
     pub(super) events: Vec<RawAdapterEvent>,
 }
 
-struct RawEntry {
-    id: Option<String>,
-    parent_id: Option<String>,
-    record: Map<String, Value>,
-}
-
-pub(super) fn valid_session_id(id: &str) -> bool {
-    !id.trim().is_empty()
-        && id != "."
-        && id != ".."
-        && !id.contains(['/', '\\', '\0'])
-        && !id.chars().any(char::is_control)
-}
-
-pub(super) fn read_line_bounded(
-    reader: &mut impl BufRead,
-    out: &mut Vec<u8>,
-    max_line_bytes: usize,
-) -> Result<usize, AdapterError> {
-    out.clear();
-    let mut total = 0usize;
-    loop {
-        let available = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
-                return Err(AdapterError::OversizedRecord(
-                    "Pi session file exceeds raw byte limit".to_owned(),
-                ));
-            }
-            Err(e) => {
-                return Err(AdapterError::SourceIo(format!(
-                    "read Pi session failed: {e}"
-                )));
-            }
-        };
-        if available.is_empty() {
-            return Ok(total);
-        }
-        let (consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
-            Some(idx) => (idx + 1, true),
-            None => (available.len(), false),
-        };
-        if total.saturating_add(consume) > max_line_bytes {
-            return Err(AdapterError::OversizedRecord(format!(
-                "Pi session line exceeds {max_line_bytes} byte limit"
-            )));
-        }
-        out.extend_from_slice(&available[..consume]);
-        reader.consume(consume);
-        total += consume;
-        if found_newline {
-            return Ok(total);
-        }
-    }
-}
-
-pub(super) fn parse_header_obj(record: &Map<String, Value>) -> Option<PiHeader> {
-    if record.get("type").and_then(Value::as_str) != Some("session") {
-        return None;
-    }
-    let id = record
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| valid_session_id(id))?
-        .to_owned();
-    let timestamp = record
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let cwd = record
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let parent_session = record
-        .get("parentSession")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    Some(PiHeader {
-        id,
-        timestamp,
-        cwd,
-        parent_session,
-    })
+#[derive(Debug)]
+pub(super) struct DiscoveredSummary {
+    pub(super) header: PiHeader,
+    pub(super) title: String,
+    pub(super) updated_at: String,
 }
 
 pub(super) fn parse_stream(
@@ -127,7 +40,7 @@ pub(super) fn parse_stream(
     let mut retained_bytes = 0u64;
     let mut line = Vec::new();
     let mut header: Option<PiHeader> = None;
-    let mut entries: Vec<RawEntry> = Vec::new();
+    let mut entries: Vec<ParsedEntry> = Vec::new();
     let mut line_number = 0usize;
 
     loop {
@@ -146,6 +59,8 @@ pub(super) fn parse_stream(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+
+        let unambiguous = crate::unique_keys::unambiguous(&line);
         let Value::Object(record) = serde_json::from_slice::<Value>(&line).map_err(|_| {
             AdapterError::MalformedRecord(format!("invalid Pi session JSONL at line {line_number}"))
         })?
@@ -167,23 +82,17 @@ pub(super) fn parse_stream(
             continue;
         }
 
-        retained_bytes = retained_bytes
-            .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX))
-            .saturating_add(ENTRY_OVERHEAD_BYTES);
+        let entry = parse_entry_record(&record, unambiguous);
+        drop(record);
+
+        retained_bytes = retained_bytes.saturating_add(parsed_entry_memory_bytes(&entry));
         if retained_bytes > limits.max_extracted_events_bytes {
             return Err(AdapterError::OversizedRecord(format!(
                 "Pi session retained entries exceed {} byte limit",
                 limits.max_extracted_events_bytes
             )));
         }
-
-        let id = non_empty_str(record.get("id")).map(str::to_owned);
-        let parent_id = non_empty_str(record.get("parentId")).map(str::to_owned);
-        entries.push(RawEntry {
-            id,
-            parent_id,
-            record,
-        });
+        entries.push(entry);
     }
 
     let header =
@@ -191,56 +100,118 @@ pub(super) fn parse_stream(
     build_session(header, &entries, limits.max_extracted_events_bytes)
 }
 
-fn active_branch_indices(entries: &[RawEntry]) -> Vec<usize> {
-    let mut id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut last_id_idx = None;
-    for (idx, entry) in entries.iter().enumerate() {
-        if let Some(id) = entry.id.as_deref() {
-            id_to_idx.insert(id, idx);
-            last_id_idx = Some(idx);
-        }
-    }
-    let Some(leaf_idx) = last_id_idx else {
-        return (0..entries.len()).collect();
-    };
+pub(super) fn discover_stream(
+    reader: impl Read,
+    limits: RolloutLimits,
+) -> Option<DiscoveredSummary> {
+    let mut reader = BufReader::new(reader.take(limits.max_stream_bytes.saturating_add(1)));
+    let mut line = Vec::new();
+    let mut header: Option<PiHeader> = None;
+    let mut entries: Vec<DiscoveryEntry> = Vec::new();
+    let mut stream_bytes = 0u64;
+    let mut retained_bytes = 0u64;
 
-    let mut path = Vec::new();
-    let mut visited = BTreeSet::new();
-    let mut cursor = Some(leaf_idx);
-    while let Some(idx) = cursor {
-        if !visited.insert(idx) {
+    loop {
+        let n = read_line_bounded(&mut reader, &mut line, limits.max_line_bytes).ok()?;
+        if n == 0 {
             break;
         }
-        path.push(idx);
-        cursor = entries[idx]
-            .parent_id
-            .as_deref()
-            .and_then(|parent| id_to_idx.get(parent).copied());
+        stream_bytes = stream_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if stream_bytes > limits.max_stream_bytes {
+            return None;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(Value::Object(record)) = serde_json::from_slice::<Value>(&line) else {
+            header.as_ref()?;
+            continue;
+        };
+        if header.is_none() {
+            header = Some(parse_header_obj(&record)?);
+            continue;
+        }
+        if record.get("type").and_then(Value::as_str) == Some("session") {
+            continue;
+        }
+
+        let entry = parse_discovery_record(&record);
+        drop(record);
+
+        retained_bytes = retained_bytes.saturating_add(discovery_entry_memory_bytes(&entry));
+        if retained_bytes > limits.max_extracted_events_bytes {
+            return None;
+        }
+        entries.push(entry);
     }
-    path.reverse();
-    path
+
+    let header = header?;
+    let indices = active_branch_indices(
+        &entries,
+        |entry| entry.id.as_deref(),
+        |entry| entry.parent_id.as_deref(),
+    );
+    let mut updated_at = header.timestamp.clone();
+    let mut latest_title: Option<String> = None;
+    let mut first_user: Option<String> = None;
+
+    for idx in indices {
+        let entry = &entries[idx];
+        if !entry.timestamp.is_empty() {
+            updated_at.clone_from(&entry.timestamp);
+        }
+        if let Some(name) = &entry.session_info_name {
+            latest_title = Some(name.clone());
+        }
+        if first_user.is_none()
+            && let Some(snippet) = &entry.user_snippet
+        {
+            first_user = Some(snippet.clone());
+        }
+    }
+
+    for entry in &entries {
+        if entry.id.is_none()
+            && let Some(name) = &entry.session_info_name
+        {
+            latest_title = Some(name.clone());
+        }
+    }
+
+    let title = latest_title
+        .filter(|t| !t.trim().is_empty())
+        .or(first_user)
+        .unwrap_or_else(|| header.id.clone());
+
+    Some(DiscoveredSummary {
+        header,
+        title: truncate_chars(title.trim(), 200),
+        updated_at,
+    })
 }
 
 fn build_session(
     header: PiHeader,
-    entries: &[RawEntry],
+    entries: &[ParsedEntry],
     max_events_bytes: u64,
 ) -> Result<ParsedSession, AdapterError> {
-    let indices = active_branch_indices(entries);
+    let indices = active_branch_indices(
+        entries,
+        |entry| entry.id.as_deref(),
+        |entry| entry.parent_id.as_deref(),
+    );
     let mut state = SessionBuilder::new(&header, max_events_bytes);
 
     for idx in indices {
-        let entry = &entries[idx];
-        state.process_entry(&entry.record, idx)?;
+        state.process_entry(&entries[idx], idx)?;
     }
 
     // Apply session_info entries that carry no tree id (e.g. unlinked metadata lines).
     for entry in entries {
         if entry.id.is_none()
-            && entry.record.get("type").and_then(Value::as_str) == Some("session_info")
-            && let Some(name) = non_empty_str(entry.record.get("name"))
+            && let ParsedEntryKind::SessionInfo { name: Some(name) } = &entry.kind
         {
-            state.title = Some(name.to_owned());
+            state.title = Some(name.clone());
         }
     }
 
@@ -314,91 +285,80 @@ impl SessionBuilder {
         }
     }
 
-    fn process_entry(
-        &mut self,
-        record: &Map<String, Value>,
-        idx: usize,
-    ) -> Result<(), AdapterError> {
-        let entry_id =
-            non_empty_str(record.get("id")).map_or_else(|| format!("entry-{idx}"), str::to_owned);
-        let ts = non_empty_str(record.get("timestamp")).unwrap_or_default();
+    fn process_entry(&mut self, entry: &ParsedEntry, idx: usize) -> Result<(), AdapterError> {
+        let entry_id = entry.id.clone().unwrap_or_else(|| format!("entry-{idx}"));
+        let ts = entry.timestamp.as_str();
         self.record_ts(ts);
 
-        match record.get("type").and_then(Value::as_str).unwrap_or("") {
-            "session_info" => {
-                if let Some(name) = non_empty_str(record.get("name")) {
-                    self.title = Some(name.to_owned());
+        match &entry.kind {
+            ParsedEntryKind::SessionInfo { name } => {
+                if let Some(name) = name {
+                    self.title = Some(name.clone());
                 }
             }
-            "model_change" => {
-                let model = format_model(
-                    non_empty_str(record.get("provider")),
-                    non_empty_str(record.get("modelId"))
-                        .or_else(|| non_empty_str(record.get("model"))),
-                );
+            ParsedEntryKind::ModelChange { model } => {
                 if let Some(model) = model {
                     self.active_model = Some(model.clone());
-                    self.record_model(model);
+                    self.record_model(model.clone());
                 }
             }
-            "compaction" => {
-                let summary = non_empty_str(record.get("summary")).unwrap_or("compaction");
+            ParsedEntryKind::Compaction { summary } => {
                 self.push_event(base_event(
                     format!("pi:compaction:{entry_id}"),
                     ts,
                     Actor::System,
                     EventType::Compaction,
-                    summary.to_owned(),
+                    summary.clone(),
                 ))?;
             }
-            "branch_summary" => {
-                if let Some(summary) = non_empty_str(record.get("summary")) {
+            ParsedEntryKind::BranchSummary { summary } => {
+                if let Some(summary) = summary {
                     self.push_event(base_event(
                         format!("pi:branch_summary:{entry_id}"),
                         ts,
                         Actor::System,
                         EventType::Compaction,
-                        summary.to_owned(),
+                        summary.clone(),
                     ))?;
                 }
             }
-            "message" => {
-                if let Some(msg) = record.get("message").and_then(Value::as_object) {
-                    self.process_message(msg, &entry_id, ts)?;
-                }
-            }
-            _ => {}
+            ParsedEntryKind::Message(msg) => self.process_message(msg, &entry_id, ts)?,
+            ParsedEntryKind::Other => {}
         }
         Ok(())
     }
 
     fn process_message(
         &mut self,
-        msg: &Map<String, Value>,
+        msg: &ParsedMessage,
         entry_id: &str,
         ts: &str,
     ) -> Result<(), AdapterError> {
-        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-        match role {
-            "user" => {
-                let text = extract_content_blocks(msg.get("content"));
-                if !text.is_empty() {
+        match msg {
+            ParsedMessage::User { content } => {
+                if !content.is_empty() {
                     self.push_event(base_event(
                         format!("pi:{entry_id}"),
                         ts,
                         Actor::User,
                         EventType::Message,
-                        text,
+                        content.clone(),
                     ))?;
                 }
             }
-            "assistant" => self.process_assistant_message(msg, entry_id, ts)?,
-            "toolResult" => self.process_tool_result(msg, entry_id, ts)?,
-            "bashExecution" => self.process_bash_execution(msg, entry_id, ts)?,
-            "custom" | "hookMessage" | "system" | "compactionSummary" | "branchSummary" => {
-                let text = extract_content_blocks(msg.get("content"));
-                if !text.is_empty() {
-                    let event_type = if matches!(role, "compactionSummary" | "branchSummary") {
+            ParsedMessage::Assistant(assistant) => {
+                self.process_assistant_message(assistant, entry_id, ts)?;
+            }
+            ParsedMessage::ToolResult(res) => self.process_tool_result(res, entry_id, ts)?,
+            ParsedMessage::BashExecution(bash) => {
+                self.process_bash_execution(bash, entry_id, ts)?;
+            }
+            ParsedMessage::System {
+                is_compaction,
+                content,
+            } => {
+                if !content.is_empty() {
+                    let event_type = if *is_compaction {
                         EventType::Compaction
                     } else {
                         EventType::Message
@@ -408,65 +368,37 @@ impl SessionBuilder {
                         ts,
                         Actor::System,
                         event_type,
-                        text,
+                        content.clone(),
                     ))?;
                 }
             }
-            _ => {}
         }
         Ok(())
     }
 
     fn process_assistant_message(
         &mut self,
-        msg: &Map<String, Value>,
+        msg: &AssistantMessage,
         entry_id: &str,
         ts: &str,
     ) -> Result<(), AdapterError> {
-        if let Some(model) = format_model(
-            non_empty_str(msg.get("provider")),
-            non_empty_str(msg.get("model")),
-        )
-        .or_else(|| self.active_model.clone())
-        {
+        if let Some(model) = msg.model.clone().or_else(|| self.active_model.clone()) {
             self.record_model(model);
         }
 
-        let mut remaining_tokens = extract_usage_tokens(msg.get("usage"));
-        let mut pending_reasoning = collect_thinking(msg.get("content"));
+        let mut remaining_tokens = msg.tokens;
+        let mut pending_reasoning = msg.reasoning.clone();
         let mut emitted_any = false;
 
-        match msg.get("content") {
-            Some(Value::String(text)) if !text.is_empty() => {
-                let mut ev = base_event(
-                    format!("pi:{entry_id}"),
-                    ts,
-                    Actor::Assistant,
-                    EventType::Message,
-                    text.clone(),
-                );
-                ev.tokens = remaining_tokens.take();
-                ev.reasoning = pending_reasoning.take();
-                self.push_event(ev)?;
-                emitted_any = true;
-            }
-            Some(Value::Array(blocks)) => {
-                for (block_idx, block) in blocks.iter().enumerate() {
-                    if let Some(obj) = block.as_object()
-                        && self.process_assistant_block(
-                            obj,
-                            entry_id,
-                            block_idx,
-                            ts,
-                            &mut remaining_tokens,
-                            &mut pending_reasoning,
-                        )?
-                    {
-                        emitted_any = true;
-                    }
-                }
-            }
-            _ => {}
+        for block in &msg.blocks {
+            self.process_assistant_block(
+                block,
+                entry_id,
+                ts,
+                &mut remaining_tokens,
+                &mut pending_reasoning,
+            )?;
+            emitted_any = true;
         }
 
         if let Some(reasoning) = pending_reasoning.take() {
@@ -483,13 +415,15 @@ impl SessionBuilder {
             emitted_any = true;
         }
 
-        let stop_reason = non_empty_str(msg.get("stopReason"));
-        let error_message = non_empty_str(msg.get("errorMessage"));
-        if matches!(stop_reason, Some("error" | "aborted")) || error_message.is_some() {
-            let content = error_message.map_or_else(
-                || format!("assistant stopped: {}", stop_reason.unwrap_or("error")),
-                str::to_owned,
-            );
+        if matches!(msg.stop_reason.as_deref(), Some("error" | "aborted"))
+            || msg.error_message.is_some()
+        {
+            let content = msg.error_message.clone().unwrap_or_else(|| {
+                format!(
+                    "assistant stopped: {}",
+                    msg.stop_reason.as_deref().unwrap_or("error")
+                )
+            });
             let mut ev = base_event(
                 format!("pi:error:{entry_id}"),
                 ts,
@@ -507,46 +441,59 @@ impl SessionBuilder {
 
     fn process_assistant_block(
         &mut self,
-        obj: &Map<String, Value>,
+        block: &AssistantBlock,
         entry_id: &str,
-        block_idx: usize,
         ts: &str,
         remaining_tokens: &mut Option<u64>,
         pending_reasoning: &mut Option<String>,
-    ) -> Result<bool, AdapterError> {
-        match obj.get("type").and_then(Value::as_str).unwrap_or("") {
-            "text" => {
-                if let Some(text) = obj.get("text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    let mut ev = base_event(
-                        format!("pi:{entry_id}:{block_idx}"),
-                        ts,
-                        Actor::Assistant,
-                        EventType::Message,
-                        text.to_owned(),
-                    );
-                    ev.tokens = remaining_tokens.take();
-                    ev.reasoning = pending_reasoning.take();
-                    self.push_event(ev)?;
-                    return Ok(true);
-                }
-                Ok(false)
+    ) -> Result<(), AdapterError> {
+        match block {
+            AssistantBlock::StringContent(text) => {
+                let mut ev = base_event(
+                    format!("pi:{entry_id}"),
+                    ts,
+                    Actor::Assistant,
+                    EventType::Message,
+                    text.clone(),
+                );
+                ev.tokens = remaining_tokens.take();
+                ev.reasoning = pending_reasoning.take();
+                self.push_event(ev)
             }
-            "image" => {
+            AssistantBlock::Text { block_idx, text } => {
                 let mut ev = base_event(
                     format!("pi:{entry_id}:{block_idx}"),
                     ts,
                     Actor::Assistant,
                     EventType::Message,
-                    format_image_placeholder(obj),
+                    text.clone(),
                 );
                 ev.tokens = remaining_tokens.take();
                 ev.reasoning = pending_reasoning.take();
-                self.push_event(ev)?;
-                Ok(true)
+                self.push_event(ev)
             }
-            "toolCall" => {
+            AssistantBlock::Image {
+                block_idx,
+                placeholder,
+            } => {
+                let mut ev = base_event(
+                    format!("pi:{entry_id}:{block_idx}"),
+                    ts,
+                    Actor::Assistant,
+                    EventType::Message,
+                    placeholder.clone(),
+                );
+                ev.tokens = remaining_tokens.take();
+                ev.reasoning = pending_reasoning.take();
+                self.push_event(ev)
+            }
+            AssistantBlock::ToolCall {
+                block_idx,
+                call_id,
+                tool_name,
+                arguments,
+                ambiguous,
+            } => {
                 if let Some(reasoning) = pending_reasoning.take() {
                     let mut r_ev = base_event(
                         format!("pi:{entry_id}:thinking"),
@@ -559,125 +506,135 @@ impl SessionBuilder {
                     r_ev.reasoning = Some(reasoning);
                     self.push_event(r_ev)?;
                 }
-                let call_id = non_empty_str(obj.get("id"))
-                    .map_or_else(|| format!("{entry_id}:tc:{block_idx}"), str::to_owned);
-                let tool_name = non_empty_str(obj.get("name")).unwrap_or("tool").to_owned();
-                let arguments = stringify_arguments(obj.get("arguments"));
-                self.call_tools.insert(call_id.clone(), tool_name.clone());
+                let resolved_call_id = call_id
+                    .clone()
+                    .unwrap_or_else(|| format!("{entry_id}:tc:{block_idx}"));
+                self.call_tools
+                    .insert(resolved_call_id.clone(), tool_name.clone());
                 let mut ev = base_event(
-                    format!("pi:tool:{call_id}"),
+                    format!("pi:tool:{resolved_call_id}"),
                     ts,
                     Actor::Assistant,
                     EventType::ToolCall,
-                    arguments,
+                    arguments.clone(),
                 );
-                ev.tool_name = Some(tool_name);
+                ev.tool_name = Some(tool_name.clone());
                 ev.tokens = remaining_tokens.take();
-                self.push_event(ev)?;
-                Ok(true)
+                if *ambiguous {
+                    ev.check_basis = CheckBasis::Ambiguous;
+                }
+                self.push_event(ev)
             }
-            _ => Ok(false),
         }
     }
 
     fn process_tool_result(
         &mut self,
-        msg: &Map<String, Value>,
+        msg: &ToolResultMessage,
         entry_id: &str,
         ts: &str,
     ) -> Result<(), AdapterError> {
-        let tool_call_id = non_empty_str(msg.get("toolCallId"));
-        let tool_name = non_empty_str(msg.get("toolName"))
-            .map(str::to_owned)
+        let tool_call_id = msg.tool_call_id.as_deref();
+        let resolved_tool = msg
+            .tool_name
+            .clone()
             .or_else(|| tool_call_id.and_then(|id| self.call_tools.get(id).cloned()));
-        let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
-        let explicit_exit = msg
-            .get("exitCode")
-            .or_else(|| msg.get("exit_code"))
-            .or_else(|| msg.get("details").and_then(|d| d.get("exitCode")))
-            .or_else(|| msg.get("details").and_then(|d| d.get("exit_code")))
-            .and_then(numeric_exit_code);
-        let exit_code = explicit_exit.or(Some(i32::from(is_error)));
-        let event_type = if is_error || exit_code.is_some_and(|code| code != 0) {
-            EventType::Error
-        } else {
-            EventType::ToolResult
-        };
-        let content = extract_content_blocks(msg.get("content"));
+        let (event_type, exit_code, check_basis) =
+            classify_tool_outcome(msg.is_error, msg.exit_state, msg.ambiguous);
+
         let mut ev = base_event(
             format!("pi:res:{entry_id}"),
             ts,
             Actor::Tool,
             event_type,
-            content,
+            msg.content.clone(),
         );
         ev.parent_span_id = tool_call_id.map(|id| format!("pi:tool:{id}"));
-        ev.tool_name = tool_name;
+        ev.tool_name = resolved_tool;
         ev.exit_code = exit_code;
-        ev.check_basis = if explicit_exit.is_some() {
-            CheckBasis::ExitCode
-        } else {
-            CheckBasis::ToolStatus
-        };
+        ev.check_basis = check_basis;
         self.push_event(ev)
     }
 
     fn process_bash_execution(
         &mut self,
-        msg: &Map<String, Value>,
+        msg: &BashExecutionMessage,
         entry_id: &str,
         ts: &str,
     ) -> Result<(), AdapterError> {
-        let command = msg
-            .get("command")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let output = msg
-            .get("output")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let exit_code = msg.get("exitCode").and_then(numeric_exit_code);
-        let cancelled = msg
-            .get("cancelled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
         let call_span = format!("pi:bash:{entry_id}");
         let mut call = base_event(
             call_span.clone(),
             ts,
             Actor::Assistant,
             EventType::ToolCall,
-            command,
+            msg.command.clone(),
         );
         call.tool_name = Some("bash".to_owned());
+        if msg.ambiguous {
+            call.check_basis = CheckBasis::Ambiguous;
+        }
         self.push_event(call)?;
 
-        let event_type = if cancelled || exit_code.is_some_and(|code| code != 0) {
-            EventType::Error
-        } else {
-            EventType::ToolResult
-        };
+        let (event_type, exit_code, check_basis) =
+            classify_tool_outcome(msg.cancelled, msg.exit_state, msg.ambiguous);
         let mut result = base_event(
             format!("pi:bash-res:{entry_id}"),
             ts,
             Actor::Tool,
             event_type,
-            output,
+            msg.output.clone(),
         );
         result.parent_span_id = Some(call_span);
         result.tool_name = Some("bash".to_owned());
         result.exit_code = exit_code;
-        result.check_basis = if exit_code.is_some() {
-            CheckBasis::ExitCode
-        } else if cancelled {
-            CheckBasis::ToolStatus
-        } else {
-            CheckBasis::Unknown
-        };
+        result.check_basis = check_basis;
         self.push_event(result)
+    }
+}
+
+fn classify_tool_outcome(
+    flagged_error: bool,
+    exit_state: ExitCodeState,
+    ambiguous: bool,
+) -> (EventType, Option<i32>, CheckBasis) {
+    if ambiguous {
+        let is_err = flagged_error
+            || matches!(
+                exit_state,
+                ExitCodeState::Explicit(code) if code != 0
+            )
+            || matches!(exit_state, ExitCodeState::Conflict { any_nonzero: true });
+        let event_type = if is_err {
+            EventType::Error
+        } else {
+            EventType::ToolResult
+        };
+        return (event_type, None, CheckBasis::Ambiguous);
+    }
+
+    match exit_state {
+        ExitCodeState::Conflict { any_nonzero } => {
+            let event_type = if flagged_error || any_nonzero {
+                EventType::Error
+            } else {
+                EventType::ToolResult
+            };
+            (event_type, None, CheckBasis::Ambiguous)
+        }
+        ExitCodeState::Explicit(0) if flagged_error => {
+            (EventType::Error, None, CheckBasis::Ambiguous)
+        }
+        ExitCodeState::Explicit(code) => {
+            let event_type = if code != 0 {
+                EventType::Error
+            } else {
+                EventType::ToolResult
+            };
+            (event_type, Some(code), CheckBasis::ExitCode)
+        }
+        ExitCodeState::None if flagged_error => (EventType::Error, None, CheckBasis::ToolStatus),
+        ExitCodeState::None => (EventType::ToolResult, None, CheckBasis::Unknown),
     }
 }
 
@@ -703,105 +660,6 @@ fn base_event(
         raw_content,
         reasoning: None,
     }
-}
-
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-}
-
-fn format_model(provider: Option<&str>, model: Option<&str>) -> Option<String> {
-    let model = model?;
-    match provider {
-        Some(provider) if !model.contains('/') => Some(format!("{provider}/{model}")),
-        _ => Some(model.to_owned()),
-    }
-}
-
-fn format_image_placeholder(obj: &Map<String, Value>) -> String {
-    let mime = non_empty_str(obj.get("mimeType"))
-        .or_else(|| non_empty_str(obj.get("mime_type")))
-        .or_else(|| {
-            obj.get("source")
-                .and_then(|s| non_empty_str(s.get("media_type")))
-        })
-        .unwrap_or("unknown");
-    format!("[image: {mime}]")
-}
-
-pub(super) fn extract_content_blocks(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => {
-            let mut parts = Vec::new();
-            for block in blocks {
-                match block {
-                    Value::String(s) if !s.is_empty() => parts.push(s.clone()),
-                    Value::Object(obj) => {
-                        match obj.get("type").and_then(Value::as_str).unwrap_or("") {
-                            "text" => {
-                                if let Some(text) = obj.get("text").and_then(Value::as_str)
-                                    && !text.is_empty()
-                                {
-                                    parts.push(text.to_owned());
-                                }
-                            }
-                            "image" => parts.push(format_image_placeholder(obj)),
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            parts.join("\n")
-        }
-        _ => String::new(),
-    }
-}
-
-fn collect_thinking(content: Option<&Value>) -> Option<String> {
-    let Value::Array(blocks) = content? else {
-        return None;
-    };
-    let mut parts = Vec::new();
-    for block in blocks {
-        let Some(obj) = block.as_object() else {
-            continue;
-        };
-        if obj.get("type").and_then(Value::as_str) != Some("thinking") {
-            continue;
-        }
-        if obj.get("redacted").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if let Some(thinking) = obj.get("thinking").and_then(Value::as_str)
-            && !thinking.is_empty()
-        {
-            parts.push(thinking);
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-fn stringify_arguments(val: Option<&Value>) -> String {
-    match val {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => serde_json::to_string(other).unwrap_or_default(),
-    }
-}
-
-fn extract_usage_tokens(usage: Option<&Value>) -> Option<u64> {
-    let obj = usage?.as_object()?;
-    if let Some(total) = obj.get("totalTokens").and_then(Value::as_u64) {
-        return Some(total);
-    }
-    let mut sum: Option<u64> = None;
-    for key in ["input", "output", "cacheRead", "cacheWrite"] {
-        if let Some(count) = obj.get(key).and_then(Value::as_u64) {
-            sum = Some(sum.unwrap_or(0).saturating_add(count));
-        }
-    }
-    sum
 }
 
 fn event_memory_bytes(event: &RawAdapterEvent) -> u64 {
