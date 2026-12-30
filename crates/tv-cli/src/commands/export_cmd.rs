@@ -108,6 +108,21 @@ fn export_error(error: ExportError) -> (u8, String) {
     }
 }
 
+fn split_config(
+    split: Option<CliExportSplit>,
+    eval_ratio: Option<u32>,
+    split_seed: Option<u64>,
+) -> Option<SplitConfig> {
+    split.map(|split| SplitConfig {
+        split: match split {
+            CliExportSplit::Train => ExportSplit::Train,
+            CliExportSplit::Eval => ExportSplit::Eval,
+        },
+        eval_ratio_ppm: eval_ratio.unwrap_or(SplitConfig::DEFAULT_EVAL_RATIO_PPM),
+        seed: split_seed.unwrap_or(SplitConfig::DEFAULT_SEED),
+    })
+}
+
 pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> CommandResult {
     let request = ExportRequest {
         format: args.format.into(),
@@ -142,17 +157,8 @@ pub(super) async fn run(paths: &VaultPaths, args: ExportArgs, as_json: bool) -> 
     let index = SqliteIndex::open_readonly(&paths.index_db).map_err(failure)?;
     let (vault, keys) = open_primary(paths)?;
     let mut exporter = VaultTrajectoryExporter::new(index, vault, keys).with_filter(filter);
-    if let Some(split) = args.split {
-        exporter = exporter.with_split(SplitConfig {
-            split: match split {
-                CliExportSplit::Train => ExportSplit::Train,
-                CliExportSplit::Eval => ExportSplit::Eval,
-            },
-            eval_ratio_ppm: args
-                .eval_ratio
-                .unwrap_or(SplitConfig::DEFAULT_EVAL_RATIO_PPM),
-            seed: args.split_seed.unwrap_or(SplitConfig::DEFAULT_SEED),
-        });
+    if let Some(config) = split_config(args.split, args.eval_ratio, args.split_seed) {
+        exporter = exporter.with_split(config);
     }
     let assessment_source = if rlvr {
         let (records, source) = super::evidence_cmd::assessments(args.assessments)?;

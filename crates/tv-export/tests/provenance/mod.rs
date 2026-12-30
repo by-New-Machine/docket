@@ -10,8 +10,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tv_export::{
-    AssessmentSet, ExportError, ExportFilter, ExportFormat, ExportRequest, TrainingReviewSet,
-    VaultTrajectoryExporter, Verification,
+    AssessmentSet, ExportError, ExportFilter, ExportFormat, ExportRequest, ExportSplit,
+    SplitConfig, TrainingReviewSet, VaultTrajectoryExporter, Verification,
 };
 use tv_index::{IndexReader, SqliteIndex};
 use tv_spec::{CaseId, DataRights, HexDigest64, RevisionNumber, Sensitivity, TrainingEligibility};
@@ -1166,5 +1166,113 @@ async fn ratcheted_manifest_rights_override_downgraded_index_across_formats() ->
         Err(ExportError::RightsViolation)
     ));
     assert!(!open_only.output_path.exists());
+    Ok(())
+}
+
+async fn seed_split_reviews_fixture(dir: &TempDir) -> Result<(Fixture, TrainingReviewSet)> {
+    let fixture = Fixture::empty(dir)?;
+    for (id, repo) in [
+        ("a-1", Some("alpha")),
+        ("a-2", Some("alpha")),
+        ("a-3", Some("alpha")),
+        ("g-1", Some("gamma")),
+        ("g-2", Some("gamma")),
+    ] {
+        fixture
+            .seed(Seed {
+                repo,
+                ..Seed::open(id)
+            })
+            .await?;
+    }
+    let mut records = Vec::new();
+    for (id, eligibility, provider, terms) in [
+        ("a-1", TrainingEligibility::Approved, "openai", "tos-2026"),
+        ("a-2", TrainingEligibility::Approved, "openai", "tos-2026"),
+        ("a-3", TrainingEligibility::Denied, "openai", "tos-2026"),
+        (
+            "g-1",
+            TrainingEligibility::Approved,
+            "anthropic",
+            "commercial-2026",
+        ),
+    ] {
+        records.push(bound_review(
+            &fixture,
+            id,
+            1,
+            eligibility,
+            Some(provider),
+            Some(terms),
+        )?);
+    }
+    Ok((fixture, parse_reviews(&records)?))
+}
+
+#[tokio::test]
+async fn split_and_training_reviews_exclude_unapproved_from_summary_and_enforce_limit() -> Result {
+    let dir = TempDir::new()?;
+    let (fixture, reviews) = seed_split_reviews_fixture(&dir).await?;
+    let (exporter, _) = fixture.exporter()?;
+    let train_req = provenance_request(&dir, "train-split.jsonl", ExportFormat::SftJsonl);
+    let exporter = exporter
+        .with_training_reviews(reviews)
+        .with_filter(ExportFilter {
+            limit: Some(1),
+            ..enabled()
+        })
+        .with_split(SplitConfig {
+            split: ExportSplit::Train,
+            eval_ratio_ppm: 500_000,
+            seed: 0,
+        });
+    let train_report = exporter.export_report(&train_req).await?;
+    assert_eq!(train_report.exported_cases, 1);
+    assert_eq!(train_report.skipped_cases, 2);
+    assert_eq!(train_report.skipped_unapproved, Some(2));
+    let summary = train_report.split.as_ref().ok_or("missing train split")?;
+    assert_eq!((summary.train_cases, summary.eval_cases), (2, 1));
+    assert_eq!(
+        (
+            summary.train_repos,
+            summary.eval_repos,
+            summary.cases_without_repo
+        ),
+        (1, 1, 0)
+    );
+    let train_rows: Vec<Value> = fs::read_to_string(&train_req.output_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(train_rows.len(), 1);
+    assert_eq!(train_rows[0]["case_id"], "a-1");
+    assert_eq!(
+        train_rows[0]["provenance"]["training_eligibility"],
+        "approved"
+    );
+    assert_eq!(train_rows[0]["provenance"]["provider"], "openai");
+
+    let eval_req = provenance_request(&dir, "eval-split.jsonl", ExportFormat::SftJsonl);
+    let eval_report = exporter
+        .with_filter(enabled())
+        .with_split(SplitConfig {
+            split: ExportSplit::Eval,
+            eval_ratio_ppm: 500_000,
+            seed: 0,
+        })
+        .export_report(&eval_req)
+        .await?;
+    assert_eq!(eval_report.exported_cases, 1);
+    assert_eq!(eval_report.skipped_unapproved, Some(2));
+    let eval_rows: Vec<Value> = fs::read_to_string(&eval_req.output_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(eval_rows.len(), 1);
+    assert_eq!(eval_rows[0]["case_id"], "g-1");
+    assert_eq!(eval_rows[0]["provenance"]["provider"], "anthropic");
+    let report_json = serde_json::to_value(&eval_report)?;
+    assert_eq!(report_json["skipped_unapproved"], 2);
+    assert_eq!(report_json["split"]["eval_cases"], 1);
     Ok(())
 }

@@ -6,6 +6,9 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ### Added
 
+- Opt-in per-case pseudonymization (`pseudonymize = true` in `policy.toml`) replacing emails, IPv4/IPv6 addresses, and Unix/Windows home usernames with consistent per-case `[REDACTED:<KIND>_N]` placeholders while preserving JSON escapes, code/URL syntax, and byte-identical default-off output ([privacy-and-data-rights.md](docs/privacy-and-data-rights.md#per-case-pseudonyms)).
+- Content provenance and training-rights export metadata (`--with-provenance`, `--training-reviews`) with manifest-bound approvals, ratcheted `data_rights`, `training-review.schema.json`, 6-column Parquet provenance support, ATIF v2 `dev.docket` fields, and Kani formal proofs for `ContentOrigin::combine` and `can_export_with_training_gate`.
+- Deterministic repository-grouped train/eval export partitioning (`--split <train|eval>`, `--eval-ratio`, `--split-seed`) keyed on verified historical `card.repo_id` via versioned BLAKE3 hashing and exact `u128` fixed-point thresholds ([working-with-data.md](docs/working-with-data.md#split-training-and-evaluation-data)).
 - Search [bounded, sanitized event text](docs/working-with-data.md#find-a-case-and-open-the-right-revision) with `search --events` and MCP `search_events`. A writable index upgrade adds the v3 tables without filling them from prior sessions.
 - Export [ATIF v2](docs/working-with-data.md#choose-an-export-format) as JSON Lines or a Zstandard-compressed tar archive.
 - Inspect [recorded checks](docs/task-evidence.md) on new cards, rebuild a separate encrypted history from eligible revisions and supply independent assessments for specific manifests.

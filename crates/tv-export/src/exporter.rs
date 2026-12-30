@@ -580,6 +580,40 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
         (permitted, classification, review, unassessed, unapproved)
     }
 
+    async fn load_authorized_case(
+        &self,
+        request: &ExportRequest,
+        mode: SelectionMode,
+        strict_binding: bool,
+        case: &Selection,
+    ) -> Result<Option<(Option<CaseManifest>, Trajectory)>, ExportError> {
+        let manifest = if strict_binding {
+            let manifest =
+                crate::verified_evidence_manifest(&self.vault, &self.key_ring, &case.binding)
+                    .await?;
+            let classification = case.classification.ratchet(manifest.classification());
+            request.allows_case(classification, manifest.allow_export())?;
+            Some(manifest)
+        } else {
+            None
+        };
+        let data = self.load(case).await?;
+        let manifest_repo_vetoed = manifest.as_ref().is_some_and(|m| {
+            m.project().repo_id != data.card.repo_id
+                && self.is_repo_vetoed(m.project().repo_id.as_deref())
+        });
+        if manifest_repo_vetoed {
+            return Err(ExportError::RightsViolation);
+        }
+        if self.is_repo_vetoed(data.card.repo_id.as_deref()) {
+            return match mode {
+                SelectionMode::Bulk => Ok(None),
+                SelectionMode::ExplicitIds => Err(ExportError::RightsViolation),
+            };
+        }
+        Ok(Some((manifest, data)))
+    }
+
     async fn stage_rows(
         &self,
         request: &ExportRequest,
@@ -605,34 +639,13 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
             if stop_counting && !explicit_strict {
                 break;
             }
-            let manifest = if strict_binding {
-                let manifest =
-                    crate::verified_evidence_manifest(&self.vault, &self.key_ring, &case.binding)
-                        .await?;
-                let classification = case.classification.ratchet(manifest.classification());
-                request.allows_case(classification, manifest.allow_export())?;
-                Some(manifest)
-            } else {
-                None
+            let Some((manifest, mut data)) = self
+                .load_authorized_case(request, mode, strict_binding, &case)
+                .await?
+            else {
+                staged.skipped_cases += 1;
+                continue;
             };
-            let mut data = self.load(&case).await?;
-            let manifest_repo_vetoed = manifest.as_ref().is_some_and(|m| {
-                m.project().repo_id != data.card.repo_id
-                    && self.is_repo_vetoed(m.project().repo_id.as_deref())
-            });
-            if manifest_repo_vetoed {
-                return Err(ExportError::RightsViolation);
-            }
-            let card_repo_vetoed = self.is_repo_vetoed(data.card.repo_id.as_deref());
-            if card_repo_vetoed {
-                match mode {
-                    SelectionMode::Bulk => {
-                        staged.skipped_cases += 1;
-                        continue;
-                    }
-                    SelectionMode::ExplicitIds => return Err(ExportError::RightsViolation),
-                }
-            }
             // Match select(): filter-excluded cases are omitted, not counted as skipped.
             if stop_counting
                 || !matches_summary
@@ -643,12 +656,10 @@ impl<I: IndexReader, V: SanitizedVaultReader, K: SanitizedKeyRing>
                 }
                 continue;
             }
-            let policy_allowed =
-                filter.policy_allow_export && !card_repo_vetoed && !manifest_repo_vetoed;
             let (permitted, effective_classification, review, unassessed, unapproved) = self
                 .check_training_and_rlvr_gates(
                     request,
-                    policy_allowed,
+                    filter.policy_allow_export,
                     &case,
                     manifest.as_ref(),
                     &mut data,
@@ -776,7 +787,12 @@ where
         &self,
         request: &ExportRequest,
     ) -> Result<ExportReport, ExportError> {
-        validate(request, &self.filter, self.training_reviews.is_some(), self.split)?;
+        validate(
+            request,
+            &self.filter,
+            self.training_reviews.is_some(),
+            self.split,
+        )?;
         let selected = match SelectionMode::from_filter(&self.filter) {
             SelectionMode::Bulk => self.select_all(request)?,
             SelectionMode::ExplicitIds => {
