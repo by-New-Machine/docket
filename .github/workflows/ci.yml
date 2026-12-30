@@ -169,7 +169,7 @@ jobs:
       && needs.changes.outputs.code_changed == 'true'
       && format('{0}', inputs.skip_platform_checks) != 'true'
       && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-macos'))
-      && needs.checks-macos.result == 'cancelled'
+      && (needs.checks-macos.result == 'cancelled' || needs.checks-macos.result == 'abandoned')
       && needs.checks-macos.outputs.started != 'true'
     runs-on: macos-15
     timeout-minutes: 30
@@ -470,7 +470,7 @@ jobs:
             if [[ "$CHECKS_MACOS_RESULT" == "success" && "$CHECKS_MACOS_FALLBACK_RESULT" == "skipped" ]]; then
               exit 0
             fi
-            if [[ "$CHECKS_MACOS_RESULT" == "cancelled" && "$CHECKS_MACOS_STARTED" != "true" && "$CHECKS_MACOS_FALLBACK_RESULT" == "success" ]]; then
+            if [[ ("$CHECKS_MACOS_RESULT" == "cancelled" || "$CHECKS_MACOS_RESULT" == "abandoned") && "$CHECKS_MACOS_STARTED" != "true" && "$CHECKS_MACOS_FALLBACK_RESULT" == "success" ]]; then
               exit 0
             fi
             echo "CI gate failed: checks-macos='$CHECKS_MACOS_RESULT' (started='$CHECKS_MACOS_STARTED'), checks-macos-fallback='$CHECKS_MACOS_FALLBACK_RESULT'" >&2
