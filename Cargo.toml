@@ -16,7 +16,7 @@ members = [
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 license = "Apache-2.0"
 repository = "https://github.com/by-New-Machine/docket"
 documentation = "https://github.com/by-New-Machine/docket/tree/main/docs"

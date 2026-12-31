@@ -308,6 +308,7 @@ fn open_sanitized_gateway(
     ))
 }
 
+#[optimize(size)]
 fn completions(shell: Shell) -> CommandResult {
     let mut buffer = Vec::new();
     clap_complete::generate(shell, &mut Cli::command(), "docket", &mut buffer);

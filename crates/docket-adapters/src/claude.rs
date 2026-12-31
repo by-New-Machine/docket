@@ -348,12 +348,11 @@ fn push_record(
         let content = rec
             .get("message")
             .map(|m| m.get("content").unwrap_or(m))
-            .map(|value| {
+            .map_or_default(|value| {
                 value
                     .as_str()
                     .map_or_else(|| value.to_string(), str::to_owned)
-            })
-            .unwrap_or_default();
+            });
         events.push(base_claude_event(
             format!("claude:{uuid}"),
             ts,

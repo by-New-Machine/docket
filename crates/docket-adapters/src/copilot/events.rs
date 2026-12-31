@@ -488,8 +488,7 @@ impl ParserState {
         let requests = data
             .get("toolRequests")
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+            .map_or_default(Vec::as_slice);
 
         let mut tokens_attached = false;
         if !content.is_empty()

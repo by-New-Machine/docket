@@ -84,8 +84,7 @@ fn opt_text_from_cell(val: ValueRef<'_>) -> Option<String> {
 fn timestamp_from_cell(val: ValueRef<'_>) -> String {
     match val {
         ValueRef::Text(bytes) => std::str::from_utf8(bytes)
-            .map(str::trim)
-            .unwrap_or_default()
+            .map_or_default(str::trim)
             .to_owned(),
         ValueRef::Integer(n) => epoch_auto_to_iso(n),
         ValueRef::Real(f) => {
@@ -93,8 +92,7 @@ fn timestamp_from_cell(val: ValueRef<'_>) -> String {
                 format!("{:.0}", f.trunc())
                     .parse::<i64>()
                     .ok()
-                    .map(epoch_auto_to_iso)
-                    .unwrap_or_default()
+                    .map_or_default(epoch_auto_to_iso)
             } else {
                 String::new()
             }
@@ -395,14 +393,9 @@ fn row_to_summary(row: &Row<'_>) -> Option<ConversationSummary> {
     if !valid_native_id(&conversation_id) {
         return None;
     }
-    let title = opt_text_from_cell(row.get_ref(1).ok()?)
-        .map(|s| truncate_chars(s.trim(), 160))
-        .unwrap_or_default();
-    let last_modified_time = row
-        .get_ref(2)
-        .ok()
-        .map(timestamp_from_cell)
-        .unwrap_or_default();
+    let title =
+        opt_text_from_cell(row.get_ref(1).ok()?).map_or_default(|s| truncate_chars(s.trim(), 160));
+    let last_modified_time = row.get_ref(2).ok().map_or_default(timestamp_from_cell);
     let cwd = row
         .get_ref(3)
         .ok()

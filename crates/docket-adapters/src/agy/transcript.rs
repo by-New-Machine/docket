@@ -414,8 +414,7 @@ impl ParserState {
         let tool_calls = record
             .get("tool_calls")
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+            .map_or_default(Vec::as_slice);
 
         let mut tokens_attached = false;
         if !content.is_empty() || thinking.is_some() || (tool_calls.is_empty() && tokens.is_some())

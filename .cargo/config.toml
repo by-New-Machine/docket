@@ -1,0 +1,4 @@
+# Require a 7-day publish-age cooldown for new crates.io dependency resolutions
+# (Rust 1.100+ supply-chain hardening; matches the 7-day Dependabot cooldown).
+[registry]
+global-min-publish-age = "7 days"

@@ -3,7 +3,8 @@ name = "docket-spec"
 description = "Zero-I/O Open Trajectory Format (OTF) types, typestate lifecycle, archive policy, and JSON Schema generation"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Keep docket-spec compatible with kani-verifier 0.68.0 (bundled rustc 1.100.0-nightly).
+rust-version = "1.100"
 license.workspace = true
 repository.workspace = true
 documentation.workspace = true

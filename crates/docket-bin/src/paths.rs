@@ -127,15 +127,14 @@ pub(crate) fn toml_diagnostic(label: &str, raw: &str, error: &toml::de::Error) -
     let location = error
         .span()
         .and_then(|span| raw.get(..span.start))
-        .map(|prefix| {
+        .map_or_default(|prefix| {
             let line = prefix.lines().count().max(1) + usize::from(prefix.ends_with('\n'));
             let column = prefix
                 .rsplit('\n')
                 .next()
                 .map_or(1, |s| s.chars().count() + 1);
             format!(" at line {line}, column {column}")
-        })
-        .unwrap_or_default();
+        });
     // TOML's Display includes the source line and serde can quote input values in message().
     let message = error.message();
     let reason = if message.starts_with("invalid type") {

@@ -237,8 +237,8 @@ if [[ "$MODE" == "deep" ]]; then
         END { exit bad || !NR }
       '
   done
-  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p docket-bin
-  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p docket-daemon
+  CARGO_PROFILE_RELEASE_TRIM_PATHS=object CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p docket-bin
+  CARGO_PROFILE_RELEASE_TRIM_PATHS=object CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p docket-daemon
   LC_ALL=C nm -C target/release/docket | awk '/RawKeyRing/ { found = 1 } END { exit !found }'
   LC_ALL=C strings target/release/docket | awk '/raw\.agekey/ { found = 1 } END { exit !found }'
   LC_ALL=C nm -C target/release/docketd | awk '/docket_daemon|docketd/ { found = 1 } /RawKeyRing|raw\.agekey/ { bad = 1 } END { exit bad || !found }'

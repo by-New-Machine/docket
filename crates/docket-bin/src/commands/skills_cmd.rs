@@ -54,6 +54,7 @@ pub enum SkillsCommand {
     List,
 }
 
+#[optimize(size)]
 pub(super) fn run(args: &SkillsArgs, as_json: bool) -> CommandResult {
     match args.command {
         SkillsCommand::Get { audit } => {

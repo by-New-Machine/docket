@@ -397,6 +397,7 @@ fn apply_prefiltered_rules(
 }
 
 impl Redactor for RedactionEngine {
+    #[optimize(speed)]
     fn redact(&self, input: &str) -> RedactionOutcome {
         let rules = self.rules;
         let mut counts = BTreeMap::new();

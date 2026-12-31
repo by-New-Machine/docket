@@ -121,8 +121,9 @@ pub(crate) fn file_mtime_iso(file: &File) -> String {
     file.metadata()
         .ok()
         .and_then(|meta| meta.modified().ok())
-        .map(|modified| DateTime::<Utc>::from(modified).to_rfc3339_opts(SecondsFormat::Secs, true))
-        .unwrap_or_default()
+        .map_or_default(|modified| {
+            DateTime::<Utc>::from(modified).to_rfc3339_opts(SecondsFormat::Secs, true)
+        })
 }
 
 /// Parses an RFC 3339 string or Unix epoch integer (seconds or milliseconds) into UTC RFC 3339.

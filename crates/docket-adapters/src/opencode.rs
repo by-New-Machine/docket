@@ -246,12 +246,11 @@ fn push_opencode_tool_events(
                 .flatten()
                 .find(|value| !value.is_null() && value.as_str() != Some(""))
         })
-        .map(|value| {
+        .map_or_default(|value| {
             value
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_owned)
-        })
-        .unwrap_or_default();
+        });
     let failed = matches!(status, "error" | "failed");
     let terminal = (failed || status == "completed")
         && obj

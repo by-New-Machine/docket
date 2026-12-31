@@ -90,8 +90,7 @@ pub(super) fn extract_content_text(val: Option<&Value>, joiner: &str) -> String 
                     .get("resource")
                     .and_then(|r| r.get("text"))
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_default();
+                    .map_or_default(str::to_owned);
             }
             if kind == Some("diff") {
                 let path = non_blank(obj.get("path")).unwrap_or_default();
