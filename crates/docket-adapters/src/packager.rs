@@ -308,13 +308,14 @@ fn build_project_and_provenance(
 
     let mut clients = Vec::new();
     let mut models = Vec::new();
+    let mut seen_models = std::collections::BTreeSet::new();
     for s in sessions {
         if !clients.contains(&s.source) {
             clients.push(s.source.clone());
         }
         for m in &s.models {
             let model = redactions.redact_only(m);
-            if !models.contains(&model) {
+            if seen_models.insert(model.clone()) {
                 models.push(model);
             }
         }
@@ -344,14 +345,13 @@ fn build_project_and_provenance(
     ))
 }
 
-fn assemble_staged_files(
+fn assemble_raw_artifacts(
     sessions: &[SourceSession],
-    jsonl: Bytes,
-    blobs: &BTreeMap<HexDigest64, Bytes>,
-    card: &CaseCard,
 ) -> Result<(BTreeMap<SafeRelPath, Bytes>, Vec<ManifestArtifactEntry>), AdapterError> {
     let mut files_content: BTreeMap<SafeRelPath, Bytes> = BTreeMap::new();
+    let mut seen_artifact_ids = std::collections::BTreeSet::new();
     let mut seen_raw_stems = std::collections::BTreeSet::new();
+    let mut cumulative_raw_bytes = 0u64;
     let total_artifacts = sessions
         .iter()
         .map(|s| 1 + s.extra_raw_artifacts.len())
@@ -360,6 +360,17 @@ fn assemble_staged_files(
 
     for session in sessions {
         for raw in session.all_raw_artifacts() {
+            if raw.artifact_id.trim().is_empty() {
+                return Err(AdapterError::MalformedRecord(
+                    "raw artifact_id cannot be empty".to_owned(),
+                ));
+            }
+            if !seen_artifact_ids.insert(raw.artifact_id.as_str()) {
+                return Err(AdapterError::MalformedRecord(format!(
+                    "duplicate raw artifact id: {}",
+                    raw.artifact_id
+                )));
+            }
             let stem_key = raw.raw_filename.as_str().to_ascii_lowercase();
             if !seen_raw_stems.insert(stem_key) {
                 return Err(AdapterError::MalformedRecord(format!(
@@ -367,7 +378,24 @@ fn assemble_staged_files(
                     raw.raw_filename.as_str()
                 )));
             }
-            for (rel, bytes) in raw.staged_entries()? {
+            let entries = raw.staged_entries()?;
+            let size_bytes = raw.total_bytes();
+            cumulative_raw_bytes =
+                cumulative_raw_bytes
+                    .checked_add(size_bytes)
+                    .ok_or_else(|| {
+                        AdapterError::OversizedRecord(
+                            "cumulative raw artifacts exceeded the 1 GiB total raw artifact limit"
+                                .to_owned(),
+                        )
+                    })?;
+            if cumulative_raw_bytes > crate::DEFAULT_MAX_RAW_ARTIFACT_BYTES {
+                return Err(AdapterError::OversizedRecord(
+                    "cumulative raw artifacts exceeded the 1 GiB total raw artifact limit"
+                        .to_owned(),
+                ));
+            }
+            for (rel, bytes) in entries {
                 if files_content.contains_key(&rel) {
                     return Err(AdapterError::MalformedRecord(format!(
                         "duplicate raw artifact filename: {}",
@@ -382,11 +410,20 @@ fn assemble_staged_files(
                 storage_kind: raw.storage_kind.clone(),
                 source_path: raw.source_path.to_string_lossy().into_owned(),
                 raw_sha256: raw.raw_sha256.clone(),
-                size_bytes: raw.total_bytes(),
+                size_bytes,
             });
         }
     }
 
+    Ok((files_content, artifacts))
+}
+
+fn append_sanitized_and_distilled_files(
+    files_content: &mut BTreeMap<SafeRelPath, Bytes>,
+    jsonl: Bytes,
+    blobs: &BTreeMap<HexDigest64, Bytes>,
+    card: &CaseCard,
+) -> Result<(), AdapterError> {
     files_content.insert(SafeRelPath::parse("sanitized/events.jsonl")?, jsonl);
 
     for (digest, blob_bytes) in blobs {
@@ -399,7 +436,7 @@ fn assemble_staged_files(
         pretty_json(card)?,
     );
 
-    Ok((files_content, artifacts))
+    Ok(())
 }
 
 pub fn stage_case(
@@ -416,11 +453,7 @@ pub fn stage_case(
     let primary = &linked.sessions[0];
     let exclusions = ExcludedPaths::compile(opts)?;
     exclusions.check_cwds(&linked.sessions)?;
-    for session in &linked.sessions {
-        for raw in session.all_raw_artifacts() {
-            let _ = raw.staged_entries()?;
-        }
-    }
+    let (mut files_content, artifacts) = assemble_raw_artifacts(&linked.sessions)?;
 
     let mut redactions = Redactions {
         redactor,
@@ -457,7 +490,7 @@ pub fn stage_case(
     let tests_passed = evidence.checks.tests_passed;
     card.evidence = Some(evidence);
     let (final_class, allow_export) = opts.resolve_policy(redactions.secret);
-    let (files_content, artifacts) = assemble_staged_files(&linked.sessions, jsonl, &blobs, &card)?;
+    append_sanitized_and_distilled_files(&mut files_content, jsonl, &blobs, &card)?;
 
     let mut files_sha256 = BTreeMap::new();
     let mut files_blake3 = BTreeMap::new();

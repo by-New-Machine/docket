@@ -147,7 +147,10 @@ pub(super) fn unwrap_update_envelope(record: &Map<String, Value>) -> Option<Upda
             .or_else(|| params.contains_key("sessionUpdate").then_some(params))?;
         return Some((Some(params), update));
     }
-    if record.contains_key("result") || (record.contains_key("error") && record.contains_key("id"))
+    if !record.contains_key("sessionUpdate")
+        && !record.contains_key("update")
+        && (record.contains_key("result")
+            || (record.contains_key("error") && record.contains_key("id")))
     {
         return None;
     }
@@ -269,29 +272,67 @@ pub(super) fn resolve_tool_name(update: &Map<String, Value>) -> String {
     kind.unwrap_or("tool").to_owned()
 }
 
-pub(super) fn format_tool_call_content(update: &Map<String, Value>) -> String {
-    let raw_input = update
-        .get("rawInput")
-        .or_else(|| update.get("raw_input"))
-        .or_else(|| update.get("input"))
-        .filter(|v| !v.is_null());
-    let locations = update
-        .get("locations")
-        .and_then(Value::as_array)
-        .filter(|arr| !arr.is_empty());
+pub(super) struct CallIdInfo<'a> {
+    pub(super) primary: Option<&'a str>,
+    pub(super) all: Vec<&'a str>,
+    pub(super) conflict: bool,
+}
 
-    let content = match raw_input {
-        Some(Value::String(s)) => {
+pub(super) fn extract_call_ids(update: &Map<String, Value>) -> CallIdInfo<'_> {
+    let mut all: Vec<&str> = Vec::new();
+    let mut conflict = false;
+    for key in ["toolCallId", "tool_call_id", "id"] {
+        let Some(val) = update.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if !all.contains(&id) {
+                    all.push(id);
+                }
+            }
+            None => conflict = true,
+        }
+    }
+    if all.len() > 1 {
+        conflict = true;
+    }
+    let primary = all.first().copied();
+    CallIdInfo {
+        primary,
+        all,
+        conflict,
+    }
+}
+
+fn raw_input_values(update: &Map<String, Value>) -> Vec<&Value> {
+    ["rawInput", "raw_input", "input"]
+        .into_iter()
+        .filter_map(|key| update.get(key))
+        .filter(|v| !v.is_null())
+        .collect()
+}
+
+fn raw_output_values(update: &Map<String, Value>) -> Vec<&Value> {
+    ["rawOutput", "raw_output", "output"]
+        .into_iter()
+        .filter_map(|key| update.get(key))
+        .filter(|v| !v.is_null())
+        .collect()
+}
+
+fn render_raw_value(val: &Value, locations: Option<&Vec<Value>>) -> String {
+    match val {
+        Value::String(s) => {
             if is_inline_media_data_uri(s) {
                 String::new()
             } else {
                 s.clone()
             }
         }
-        Some(Value::Object(_)) => {
-            let mut cleaned = raw_input
-                .and_then(|v| strip_binary_blobs(v, 0))
-                .unwrap_or_else(|| Value::Object(Map::new()));
+        Value::Object(_) => {
+            let mut cleaned =
+                strip_binary_blobs(val, 0).unwrap_or_else(|| Value::Object(Map::new()));
             if let (Value::Object(map), Some(locs)) = (&mut cleaned, locations)
                 && !map.contains_key("locations")
                 && let Some(clean_locs) = strip_binary_blobs(&Value::Array(locs.clone()), 0)
@@ -300,144 +341,281 @@ pub(super) fn format_tool_call_content(update: &Map<String, Value>) -> String {
             }
             serde_json::to_string(&cleaned).unwrap_or_default()
         }
-        Some(other) => strip_binary_blobs(other, 0)
+        other => strip_binary_blobs(other, 0)
             .and_then(|v| serde_json::to_string(&v).ok())
             .unwrap_or_default(),
-        None => {
-            let mut fallback = Map::new();
-            if let Some(title) = non_blank(update.get("title")) {
-                fallback.insert("title".to_owned(), Value::String(title.to_owned()));
-            }
-            if let Some(locs) = locations
-                && let Some(clean_locs) = strip_binary_blobs(&Value::Array(locs.clone()), 0)
-            {
-                fallback.insert("locations".to_owned(), clean_locs);
-            }
-            if fallback.is_empty() {
-                String::new()
+    }
+}
+
+pub(super) fn format_tool_call_content(update: &Map<String, Value>) -> String {
+    let inputs = raw_input_values(update);
+    let locations = update
+        .get("locations")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty());
+
+    let content = if inputs.is_empty() {
+        let mut fallback = Map::new();
+        if let Some(title) = non_blank(update.get("title")) {
+            fallback.insert("title".to_owned(), Value::String(title.to_owned()));
+        }
+        if let Some(locs) = locations
+            && let Some(clean_locs) = strip_binary_blobs(&Value::Array(locs.clone()), 0)
+        {
+            fallback.insert("locations".to_owned(), clean_locs);
+        }
+        if fallback.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&Value::Object(fallback)).unwrap_or_default()
+        }
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        let mut locations_attached = false;
+        for input in inputs {
+            let attach = if !locations_attached && input.is_object() {
+                locations_attached = true;
+                locations
             } else {
-                serde_json::to_string(&Value::Object(fallback)).unwrap_or_default()
+                None
+            };
+            let rendered = render_raw_value(input, attach);
+            if !rendered.is_empty() && !parts.contains(&rendered) {
+                parts.push(rendered);
             }
         }
+        if !locations_attached
+            && let Some(locs) = locations
+            && let Some(clean_locs) = strip_binary_blobs(&Value::Array(locs.clone()), 0)
+            && let Ok(rendered) = serde_json::to_string(&clean_locs)
+        {
+            parts.push(rendered);
+        }
+        parts.join("\n")
     };
     truncate_utf8_bytes(content, MAX_TOOL_CONTENT_BYTES)
 }
 
-pub(super) fn collect_explicit_exit_codes(
+const EXIT_CODE_KEYS: [&str; 3] = ["exitCode", "exit_code", "exit"];
+const IS_ERROR_KEYS: [&str; 2] = ["isError", "is_error"];
+
+fn value_is_present_error(val: &Value) -> bool {
+    !val.is_null() && val.as_bool() != Some(false) && val.as_str().map(str::trim) != Some("")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolStatusKind {
+    PositiveTerminal,
+    FailedTerminal,
+    CanceledTerminal,
+    Intermediate,
+    Unverified,
+}
+
+fn classify_tool_status(status: Option<&str>) -> ToolStatusKind {
+    let Some(raw) = status else {
+        return ToolStatusKind::Unverified;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "completed" | "success" => ToolStatusKind::PositiveTerminal,
+        "failed" | "error" => ToolStatusKind::FailedTerminal,
+        "cancelled" | "canceled" | "aborted" | "timed_out" | "timeout" => {
+            ToolStatusKind::CanceledTerminal
+        }
+        "pending" | "in_progress" | "running" => ToolStatusKind::Intermediate,
+        _ => ToolStatusKind::Unverified,
+    }
+}
+
+pub(super) struct ToolUpdateSignals {
+    pub(super) status_kind: ToolStatusKind,
+    pub(super) explicit_codes: Vec<i32>,
+    pub(super) has_error: bool,
+    pub(super) alias_conflict: bool,
+    pub(super) has_payload: bool,
+}
+
+impl ToolUpdateSignals {
+    pub(super) fn is_failed(&self) -> bool {
+        matches!(
+            self.status_kind,
+            ToolStatusKind::FailedTerminal | ToolStatusKind::CanceledTerminal
+        ) || self.has_error
+    }
+
+    pub(super) fn is_terminal(&self) -> bool {
+        matches!(
+            self.status_kind,
+            ToolStatusKind::PositiveTerminal
+                | ToolStatusKind::FailedTerminal
+                | ToolStatusKind::CanceledTerminal
+        ) || self.has_error
+    }
+
+    pub(super) fn is_skippable_intermediate(&self) -> bool {
+        self.status_kind == ToolStatusKind::Intermediate
+            && self.explicit_codes.is_empty()
+            && !self.has_error
+            && !self.alias_conflict
+    }
+}
+
+fn is_pure_status_output(val: &Value) -> bool {
+    let Value::Object(map) = val else {
+        return false;
+    };
+    !map.is_empty()
+        && map.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "exitCode" | "exit_code" | "exit" | "isError" | "is_error"
+            )
+        })
+}
+
+pub(super) fn inspect_tool_update(
     params: Option<&Map<String, Value>>,
     update: &Map<String, Value>,
-) -> Vec<i32> {
-    let raw_output = update
-        .get("rawOutput")
-        .or_else(|| update.get("raw_output"))
-        .or_else(|| update.get("output"));
-    let candidates = [
-        update.get("exitCode"),
-        update.get("exit_code"),
-        raw_output.and_then(|v| v.get("exitCode")),
-        raw_output.and_then(|v| v.get("exit_code")),
-        raw_output
-            .and_then(|v| v.get("metadata"))
-            .and_then(|m| m.get("exitCode")),
-        raw_output
-            .and_then(|v| v.get("metadata"))
-            .and_then(|m| m.get("exit_code")),
-        update.get("meta").and_then(|m| m.get("exitCode")),
-        update.get("meta").and_then(|m| m.get("exit_code")),
-        update.get("_meta").and_then(|m| m.get("exitCode")),
-        update.get("_meta").and_then(|m| m.get("exit_code")),
-        params
-            .and_then(|p| p.get("_meta"))
-            .and_then(|m| m.get("exitCode")),
-        params
-            .and_then(|p| p.get("_meta"))
-            .and_then(|m| m.get("exit_code")),
-    ];
-    let mut distinct = Vec::new();
-    for val in candidates.into_iter().flatten() {
-        if let Some(code) = numeric_exit_code(val)
-            && !distinct.contains(&code)
-        {
-            distinct.push(code);
+) -> ToolUpdateSignals {
+    let status_val = update.get("status").filter(|v| !v.is_null());
+    let status = status_val
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut alias_conflict = status_val.is_some() && status.is_none();
+    if let Some(p) = params
+        && !std::ptr::eq(p, update)
+        && let Some(p_status) = p.get("status").filter(|v| !v.is_null())
+        && p_status
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|ps| status.is_none_or(|us| !ps.eq_ignore_ascii_case(us)))
+    {
+        alias_conflict = true;
+    }
+    let status_kind = classify_tool_status(status);
+
+    let outputs = raw_output_values(update);
+    if outputs.len() > 1 && outputs.iter().any(|v| *v != outputs[0]) {
+        alias_conflict = true;
+    }
+
+    let mut containers: Vec<&Map<String, Value>> = vec![update];
+    if let Some(p) = params
+        && !std::ptr::eq(p, update)
+    {
+        containers.push(p);
+    }
+    for key in ["meta", "_meta"] {
+        if let Some(m) = update.get(key).and_then(Value::as_object) {
+            containers.push(m);
+        }
+        if let Some(m) = params.and_then(|p| p.get(key)).and_then(Value::as_object) {
+            containers.push(m);
         }
     }
-    distinct
-}
+    for out in &outputs {
+        if let Some(obj) = out.as_object() {
+            containers.push(obj);
+            if let Some(meta) = obj.get("metadata").and_then(Value::as_object) {
+                containers.push(meta);
+            }
+        }
+    }
 
-pub(super) fn is_tool_error_flag(update: &Map<String, Value>) -> bool {
-    let raw_output = update
-        .get("rawOutput")
-        .or_else(|| update.get("raw_output"))
-        .or_else(|| update.get("output"));
-    [
-        update.get("isError"),
-        update.get("is_error"),
-        raw_output.and_then(|v| v.get("isError")),
-        raw_output.and_then(|v| v.get("is_error")),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|v| v.as_bool() == Some(true))
-}
+    let mut explicit_codes = Vec::new();
+    let mut seen_is_error_true = false;
+    let mut seen_is_error_false = false;
+    let mut has_error_field = params
+        .and_then(|p| p.get("error"))
+        .is_some_and(value_is_present_error);
 
-pub(super) fn has_meaningful_tool_output(update: &Map<String, Value>) -> bool {
+    for obj in containers {
+        for key in EXIT_CODE_KEYS {
+            if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                match numeric_exit_code(val) {
+                    Some(code) => {
+                        if !explicit_codes.contains(&code) {
+                            explicit_codes.push(code);
+                        }
+                    }
+                    None => alias_conflict = true,
+                }
+            }
+        }
+        for key in IS_ERROR_KEYS {
+            if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                match val.as_bool() {
+                    Some(true) => seen_is_error_true = true,
+                    Some(false) => seen_is_error_false = true,
+                    None => alias_conflict = true,
+                }
+            }
+        }
+        if obj.get("error").is_some_and(value_is_present_error) {
+            has_error_field = true;
+        }
+    }
+    if seen_is_error_true && seen_is_error_false {
+        alias_conflict = true;
+    }
+
     let has_content = !extract_content_text(update.get("content"), "\n")
         .trim()
         .is_empty();
-    let has_raw = update
-        .get("rawOutput")
-        .or_else(|| update.get("raw_output"))
-        .or_else(|| update.get("output"))
-        .is_some_and(|v| !v.is_null());
-    has_content || has_raw
+    let has_payload = has_content || !outputs.is_empty() || has_error_field;
+
+    ToolUpdateSignals {
+        status_kind,
+        explicit_codes,
+        has_error: seen_is_error_true || has_error_field,
+        alias_conflict,
+        has_payload,
+    }
 }
 
 pub(super) fn certify_tool_update(
     unambiguous: bool,
-    explicit_codes: &[i32],
-    status: Option<&str>,
-    status_failed: bool,
-    status_terminal: bool,
+    signals: &ToolUpdateSignals,
 ) -> (CheckBasis, Option<i32>, EventType) {
-    if !unambiguous {
-        let ev_type = if status_failed {
+    let failed = signals.is_failed();
+    let err_or_res = |is_err: bool| {
+        if is_err {
             EventType::Error
         } else {
             EventType::ToolResult
-        };
-        return (CheckBasis::Ambiguous, None, ev_type);
+        }
+    };
+    if !unambiguous || signals.alias_conflict {
+        return (CheckBasis::Ambiguous, None, err_or_res(failed));
     }
-    match explicit_codes {
+    match signals.explicit_codes.as_slice() {
         [] => {
-            let basis = if status_terminal {
+            let basis = if signals.is_terminal() {
                 CheckBasis::ToolStatus
             } else {
                 CheckBasis::Unknown
             };
-            let ev_type = if status_failed {
-                EventType::Error
-            } else {
-                EventType::ToolResult
-            };
-            (basis, None, ev_type)
+            (basis, None, err_or_res(failed))
         }
         [code] => {
-            let intermediate = matches!(status, Some("pending" | "in_progress"));
-            let contradicts = intermediate || (*code == 0 && status_failed);
-            if contradicts {
-                let ev_type = if status_failed {
-                    EventType::Error
+            if *code == 0 {
+                if signals.status_kind == ToolStatusKind::PositiveTerminal && !failed {
+                    (CheckBasis::ExitCode, Some(0), EventType::ToolResult)
                 } else {
-                    EventType::ToolResult
-                };
-                (CheckBasis::Ambiguous, None, ev_type)
+                    (CheckBasis::Ambiguous, None, err_or_res(failed))
+                }
             } else {
-                let ev_type = if *code != 0 || status_failed {
-                    EventType::Error
+                let can_certify_failure = matches!(
+                    signals.status_kind,
+                    ToolStatusKind::PositiveTerminal | ToolStatusKind::FailedTerminal
+                );
+                if can_certify_failure {
+                    (CheckBasis::ExitCode, Some(*code), EventType::Error)
                 } else {
-                    EventType::ToolResult
-                };
-                (CheckBasis::ExitCode, Some(*code), ev_type)
+                    (CheckBasis::Ambiguous, None, EventType::Error)
+                }
             }
         }
         _ => (CheckBasis::Ambiguous, None, EventType::Error),
@@ -446,28 +624,29 @@ pub(super) fn certify_tool_update(
 
 pub(super) fn format_tool_update_content(update: &Map<String, Value>) -> String {
     let content_text = extract_content_text(update.get("content"), "\n");
+    let mut parts: Vec<String> = Vec::new();
     if !content_text.trim().is_empty() {
-        return truncate_utf8_bytes(content_text, MAX_TOOL_CONTENT_BYTES);
+        parts.push(content_text);
     }
-    let raw_output = update
-        .get("rawOutput")
-        .or_else(|| update.get("raw_output"))
-        .or_else(|| update.get("output"))
-        .filter(|v| !v.is_null());
-    let rendered = match raw_output {
-        Some(Value::String(s)) => {
-            if is_inline_media_data_uri(s) {
-                String::new()
-            } else {
-                s.clone()
-            }
+    let has_text_content = !parts.is_empty();
+    for output in raw_output_values(update) {
+        if has_text_content && is_pure_status_output(output) {
+            continue;
         }
-        Some(other) => strip_binary_blobs(other, 0)
-            .and_then(|v| serde_json::to_string(&v).ok())
-            .unwrap_or_default(),
-        None => String::new(),
-    };
-    truncate_utf8_bytes(rendered, MAX_TOOL_CONTENT_BYTES)
+        let rendered = render_raw_value(output, None);
+        if !rendered.is_empty() && !parts.contains(&rendered) {
+            parts.push(rendered);
+        }
+    }
+    if parts.is_empty()
+        && let Some(err) = update.get("error").filter(|v| value_is_present_error(v))
+    {
+        let rendered = render_raw_value(err, None);
+        if !rendered.is_empty() {
+            parts.push(rendered);
+        }
+    }
+    truncate_utf8_bytes(parts.join("\n"), MAX_TOOL_CONTENT_BYTES)
 }
 
 pub(super) fn extract_usage_tokens(usage: Option<&Value>) -> Option<u64> {

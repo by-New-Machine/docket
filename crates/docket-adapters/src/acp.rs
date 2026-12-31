@@ -58,6 +58,7 @@ impl SourceAdapter for AcpAdapter {
         let candidates = scan_acp_sessions(&self.root_dir, self.limits)?;
         Ok(candidates
             .into_iter()
+            .filter(|item| !item.invalid_cwd)
             .map(|item| {
                 let repo_id = item.cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
                 DiscoveredSession {

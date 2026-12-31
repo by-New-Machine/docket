@@ -20,8 +20,8 @@ Start with the [synthetic walkthrough](../README.md#try-a-synthetic-session). Th
 | `hermes` | `--hermes-session ID` | `--hermes-db FILE` | Session and messages exported from Hermes SQLite |
 | `copilot` | `--copilot-session ID` | `--copilot-dir DIR` (`DOCKET_COPILOT_DIR`) | GitHub Copilot CLI session JSONL and workspace metadata |
 | `agy` | `--agy-session ID` | `--agy-dir DIR` (`DOCKET_AGY_DIR`) | Antigravity transcript JSONL and optional conversation summary index |
-| `acp` | `--acp-session ID` | `--acp-dir DIR` | Universal ACP JSON-RPC 2.0 `session/update` JSONL stream |
-| `grok` | `--grok-session ID` | `--grok-dir DIR` | Grok Build `updates.jsonl` stream with `summary.json` and `signals.json` metadata |
+| `acp` | `--acp-session ID` | `--acp-dir DIR` (`DOCKET_ACP_DIR`) | Universal ACP JSON-RPC 2.0 `session/update` JSONL stream |
+| `grok` | `--grok-session ID` | `--grok-dir DIR` (`DOCKET_GROK_DIR`) | Grok Build `updates.jsonl` stream with `summary.json` and `signals.json` metadata |
 | `plugin` | `--plugin-session ID` | `--plugin-bin PATH --plugin-name NAME`, repeatable `--plugin-input FILE` | The selected adapter's `load` response |
 
 The [default paths](../crates/docket-bin/src/paths.rs) come from the client layout. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked sessions from your default Codex, Antigravity, OpenCode and Claude Code stores unless you set `--codex-dir DIR`, `--agy-dir DIR` (or `DOCKET_AGY_DIR`), `--opencode-db FILE` and `--claude-dir DIR`. Set `--copilot-dir DIR` (or `DOCKET_COPILOT_DIR`) to isolate Copilot discovery. A recorded working directory can also lead to local Git configuration and a project policy.

@@ -8,19 +8,24 @@ use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 
 use crate::codex::RolloutLimits;
+use crate::hash::truncate_chars;
 use crate::{AdapterError, RawAdapterEvent, RawArtifactData, open_regular_source_file};
 
 pub(crate) use super::capture::{AcpPeek, peek_acp_stream};
 use super::capture::{Capture, read_line_bounded};
-use super::discover::{file_mtime_iso, sanitize_cwd};
+use super::discover::{file_mtime_iso, validate_cwd_values};
 use super::extract::{
-    MAX_TOOL_CONTENT_BYTES, certify_tool_update, collect_explicit_exit_codes, extract_content_text,
-    extract_models_from_objects, extract_timestamp, extract_usage_tokens, format_tool_call_content,
-    format_tool_update_content, has_meaningful_tool_output, is_tool_error_flag, non_blank,
+    MAX_TOOL_CONTENT_BYTES, ToolStatusKind, certify_tool_update, extract_call_ids,
+    extract_content_text, extract_models_from_objects, extract_timestamp, extract_usage_tokens,
+    format_tool_call_content, format_tool_update_content, inspect_tool_update, non_blank,
     resolve_tool_name, truncate_utf8_bytes, unwrap_update_envelope,
 };
 
 const CALL_SPAN_NODE_OVERHEAD: u64 = 64;
+const MODEL_ENTRY_OVERHEAD: u64 = 64;
+pub(crate) const MAX_DISTINCT_MODELS: usize = 64;
+pub(crate) const MAX_MODEL_ID_CHARS: usize = 256;
+pub(crate) const MAX_TITLE_CHARS: usize = 200;
 
 pub(crate) struct ParsedAcpStream {
     pub(crate) raw_data: RawArtifactData,
@@ -47,7 +52,9 @@ fn event_memory_bytes(event: &RawAdapterEvent) -> u64 {
     std::mem::size_of::<RawAdapterEvent>().saturating_add(heap) as u64
 }
 
-// Re-checks dispatch and correlation keys when a line contains duplicate JSON keys.
+// Re-checks all dispatch, identity, output, and metadata keys when a line contains duplicate
+// JSON keys. Explicit fields (without `#[serde(flatten)]`) ensure derived `Deserialize` rejects
+// any repeated key across JSON-RPC, params-direct, and update-direct envelopes.
 #[derive(Deserialize)]
 struct AcpEnvelopeIdentity {
     #[serde(rename = "method")]
@@ -56,42 +63,150 @@ struct AcpEnvelopeIdentity {
     _params: Option<AcpParamsIdentity>,
     #[serde(rename = "update")]
     _update: Option<AcpUpdateIdentity>,
+    #[serde(rename = "result")]
+    _result: Option<IgnoredAny>,
+    #[serde(rename = "sessionId")]
+    _session_id_camel: Option<IgnoredAny>,
+    #[serde(rename = "session_id")]
+    _session_id_snake: Option<IgnoredAny>,
     #[serde(rename = "sessionUpdate")]
     _session_update: Option<IgnoredAny>,
     #[serde(rename = "toolCallId")]
-    _tool_call_id: Option<IgnoredAny>,
+    _tool_call_id_camel: Option<IgnoredAny>,
+    #[serde(rename = "tool_call_id")]
+    _tool_call_id_snake: Option<IgnoredAny>,
+    #[serde(rename = "id")]
+    _id: Option<IgnoredAny>,
+    #[serde(rename = "status")]
+    _status: Option<IgnoredAny>,
+    #[serde(rename = "rawOutput")]
+    _raw_output_camel: Option<IgnoredAny>,
+    #[serde(rename = "raw_output")]
+    _raw_output_snake: Option<IgnoredAny>,
+    #[serde(rename = "output")]
+    _output: Option<IgnoredAny>,
+    #[serde(rename = "rawInput")]
+    _raw_input_camel: Option<IgnoredAny>,
+    #[serde(rename = "raw_input")]
+    _raw_input_snake: Option<IgnoredAny>,
+    #[serde(rename = "input")]
+    _input: Option<IgnoredAny>,
+    #[serde(rename = "content")]
+    _content: Option<IgnoredAny>,
+    #[serde(rename = "meta")]
+    _meta_plain: Option<IgnoredAny>,
+    #[serde(rename = "_meta")]
+    _meta_under: Option<IgnoredAny>,
+    #[serde(rename = "exitCode")]
+    _exit_code_camel: Option<IgnoredAny>,
+    #[serde(rename = "exit_code")]
+    _exit_code_snake: Option<IgnoredAny>,
+    #[serde(rename = "exit")]
+    _exit: Option<IgnoredAny>,
+    #[serde(rename = "isError")]
+    _is_error_camel: Option<IgnoredAny>,
+    #[serde(rename = "is_error")]
+    _is_error_snake: Option<IgnoredAny>,
+    #[serde(rename = "error")]
+    _error: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 struct AcpParamsIdentity {
     #[serde(rename = "sessionId")]
-    _session_id: Option<IgnoredAny>,
+    _session_id_camel: Option<IgnoredAny>,
+    #[serde(rename = "session_id")]
+    _session_id_snake: Option<IgnoredAny>,
     #[serde(rename = "update")]
     _update: Option<AcpUpdateIdentity>,
     #[serde(rename = "sessionUpdate")]
     _session_update: Option<IgnoredAny>,
     #[serde(rename = "toolCallId")]
-    _tool_call_id: Option<IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct AcpUpdateIdentity {
-    #[serde(rename = "sessionUpdate")]
-    _session_update: Option<IgnoredAny>,
-    #[serde(rename = "toolCallId")]
-    _tool_call_id: Option<IgnoredAny>,
+    _tool_call_id_camel: Option<IgnoredAny>,
+    #[serde(rename = "tool_call_id")]
+    _tool_call_id_snake: Option<IgnoredAny>,
+    #[serde(rename = "id")]
+    _id: Option<IgnoredAny>,
     #[serde(rename = "status")]
     _status: Option<IgnoredAny>,
     #[serde(rename = "rawOutput")]
-    _raw_output: Option<IgnoredAny>,
+    _raw_output_camel: Option<IgnoredAny>,
+    #[serde(rename = "raw_output")]
+    _raw_output_snake: Option<IgnoredAny>,
+    #[serde(rename = "output")]
+    _output: Option<IgnoredAny>,
+    #[serde(rename = "rawInput")]
+    _raw_input_camel: Option<IgnoredAny>,
+    #[serde(rename = "raw_input")]
+    _raw_input_snake: Option<IgnoredAny>,
+    #[serde(rename = "input")]
+    _input: Option<IgnoredAny>,
+    #[serde(rename = "content")]
+    _content: Option<IgnoredAny>,
+    #[serde(rename = "meta")]
+    _meta_plain: Option<IgnoredAny>,
+    #[serde(rename = "_meta")]
+    _meta_under: Option<IgnoredAny>,
     #[serde(rename = "exitCode")]
     _exit_code_camel: Option<IgnoredAny>,
     #[serde(rename = "exit_code")]
     _exit_code_snake: Option<IgnoredAny>,
+    #[serde(rename = "exit")]
+    _exit: Option<IgnoredAny>,
     #[serde(rename = "isError")]
     _is_error_camel: Option<IgnoredAny>,
     #[serde(rename = "is_error")]
     _is_error_snake: Option<IgnoredAny>,
+    #[serde(rename = "error")]
+    _error: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct AcpUpdateIdentity {
+    #[serde(rename = "sessionId")]
+    _session_id_camel: Option<IgnoredAny>,
+    #[serde(rename = "session_id")]
+    _session_id_snake: Option<IgnoredAny>,
+    #[serde(rename = "sessionUpdate")]
+    _session_update: Option<IgnoredAny>,
+    #[serde(rename = "toolCallId")]
+    _tool_call_id_camel: Option<IgnoredAny>,
+    #[serde(rename = "tool_call_id")]
+    _tool_call_id_snake: Option<IgnoredAny>,
+    #[serde(rename = "id")]
+    _id: Option<IgnoredAny>,
+    #[serde(rename = "status")]
+    _status: Option<IgnoredAny>,
+    #[serde(rename = "rawOutput")]
+    _raw_output_camel: Option<IgnoredAny>,
+    #[serde(rename = "raw_output")]
+    _raw_output_snake: Option<IgnoredAny>,
+    #[serde(rename = "output")]
+    _output: Option<IgnoredAny>,
+    #[serde(rename = "rawInput")]
+    _raw_input_camel: Option<IgnoredAny>,
+    #[serde(rename = "raw_input")]
+    _raw_input_snake: Option<IgnoredAny>,
+    #[serde(rename = "input")]
+    _input: Option<IgnoredAny>,
+    #[serde(rename = "content")]
+    _content: Option<IgnoredAny>,
+    #[serde(rename = "meta")]
+    _meta_plain: Option<IgnoredAny>,
+    #[serde(rename = "_meta")]
+    _meta_under: Option<IgnoredAny>,
+    #[serde(rename = "exitCode")]
+    _exit_code_camel: Option<IgnoredAny>,
+    #[serde(rename = "exit_code")]
+    _exit_code_snake: Option<IgnoredAny>,
+    #[serde(rename = "exit")]
+    _exit: Option<IgnoredAny>,
+    #[serde(rename = "isError")]
+    _is_error_camel: Option<IgnoredAny>,
+    #[serde(rename = "is_error")]
+    _is_error_snake: Option<IgnoredAny>,
+    #[serde(rename = "error")]
+    _error: Option<IgnoredAny>,
 }
 
 #[derive(Default)]
@@ -119,6 +234,31 @@ impl CallSpans {
             }
             Entry::Occupied(mut slot) => {
                 self.has_duplicates = true;
+                if let Some((prior_span, prior_tool)) = slot.get_mut().take() {
+                    self.bytes = self
+                        .bytes
+                        .saturating_sub(prior_span.len() as u64)
+                        .saturating_sub(prior_tool.as_deref().map_or(0, str::len) as u64);
+                }
+            }
+        }
+    }
+
+    fn mark_ambiguous(&mut self, call_id: String) {
+        use std::collections::btree_map::Entry;
+        if call_id.trim().is_empty() {
+            return;
+        }
+        self.has_duplicates = true;
+        match self.map.entry(call_id) {
+            Entry::Vacant(slot) => {
+                self.bytes = self
+                    .bytes
+                    .saturating_add(slot.key().len() as u64)
+                    .saturating_add(CALL_SPAN_NODE_OVERHEAD);
+                slot.insert(None);
+            }
+            Entry::Occupied(mut slot) => {
                 if let Some((prior_span, prior_tool)) = slot.get_mut().take() {
                     self.bytes = self
                         .bytes
@@ -176,6 +316,7 @@ struct StreamState<'a> {
     cwd: Option<PathBuf>,
     models: Vec<String>,
     seen_models: BTreeSet<String>,
+    models_bytes: u64,
     first_ts: Option<String>,
     last_ts: Option<String>,
     ambiguous_identity: bool,
@@ -196,6 +337,7 @@ impl<'a> StreamState<'a> {
             cwd: None,
             models: Vec::new(),
             seen_models: BTreeSet::new(),
+            models_bytes: 0,
             first_ts: None,
             last_ts: None,
             ambiguous_identity: false,
@@ -219,10 +361,13 @@ impl<'a> StreamState<'a> {
     }
 
     fn check_memory_budget(&self) -> Result<(), AdapterError> {
+        let title_bytes = self.title.as_deref().map_or(0, str::len) as u64;
         let total = self
             .extracted_bytes
             .saturating_add(self.pending_bytes())
-            .saturating_add(self.call_spans.bytes);
+            .saturating_add(self.call_spans.bytes)
+            .saturating_add(self.models_bytes)
+            .saturating_add(title_bytes);
         if total > self.limits.max_extracted_events_bytes {
             return Err(AdapterError::OversizedRecord(format!(
                 "ACP extracted events exceed {} byte limit",
@@ -255,13 +400,38 @@ impl<'a> StreamState<'a> {
         self.last_ts = Some(ts.to_owned());
     }
 
-    fn record_model(&mut self, model: Option<&str>) {
+    fn record_model(&mut self, model: Option<&str>) -> Result<(), AdapterError> {
         let Some(model) = model.map(str::trim).filter(|s| !s.is_empty()) else {
-            return;
+            return Ok(());
         };
-        if self.seen_models.insert(model.to_owned()) {
-            self.models.push(model.to_owned());
+        if self.models.len() >= MAX_DISTINCT_MODELS {
+            return Ok(());
         }
+        let bounded = truncate_chars(model, MAX_MODEL_ID_CHARS);
+        if self.seen_models.insert(bounded.clone()) {
+            self.models_bytes = self
+                .models_bytes
+                .saturating_add((bounded.len() as u64).saturating_mul(2))
+                .saturating_add(MODEL_ENTRY_OVERHEAD);
+            self.models.push(bounded);
+            self.check_memory_budget()?;
+        }
+        Ok(())
+    }
+
+    fn set_title(&mut self, raw: Option<&str>, overwrite: bool) -> Result<(), AdapterError> {
+        if !overwrite && self.title.is_some() {
+            return Ok(());
+        }
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let bounded = truncate_chars(trimmed, MAX_TITLE_CHARS);
+        if !bounded.is_empty() {
+            self.title = Some(bounded);
+            self.check_memory_budget()?;
+        }
+        Ok(())
     }
 
     fn flush_user(&mut self) -> Result<(), AdapterError> {
@@ -328,15 +498,27 @@ impl<'a> StreamState<'a> {
         let Some((params, update)) = unwrap_update_envelope(record) else {
             return Ok(());
         };
+        let record_cwd = validate_cwd_values([
+            update.get("cwd"),
+            params.and_then(|p| p.get("cwd")),
+            record.get("cwd"),
+        ])?;
         if self.cwd.is_none() {
-            let raw_cwd = non_blank(update.get("cwd"))
-                .or_else(|| params.and_then(|p| non_blank(p.get("cwd"))))
-                .or_else(|| non_blank(record.get("cwd")));
-            self.cwd = sanitize_cwd(raw_cwd);
+            self.cwd = record_cwd;
         }
         let ts = extract_timestamp(record, params, update).unwrap_or_default();
         self.record_ts(&ts);
-        extract_models_from_objects(record, params, update, |m| self.record_model(Some(m)));
+        let mut model_err = None;
+        extract_models_from_objects(record, params, update, |m| {
+            if model_err.is_none()
+                && let Err(err) = self.record_model(Some(m))
+            {
+                model_err = Some(err);
+            }
+        });
+        if let Some(err) = model_err {
+            return Err(err);
+        }
 
         let Some(kind) = non_blank(update.get("sessionUpdate")) else {
             return Ok(());
@@ -349,12 +531,7 @@ impl<'a> StreamState<'a> {
             "tool_call_update" => self.handle_tool_call_update(params, update, &ts, unambiguous),
             "plan" => self.handle_plan(update, &ts),
             "turn_completed" => self.handle_turn_completed(update, &ts),
-            "session_info_update" => {
-                if let Some(title) = non_blank(update.get("title")) {
-                    self.title = Some(title.to_owned());
-                }
-                Ok(())
-            }
+            "session_info_update" => self.set_title(non_blank(update.get("title")), true),
             _ => Ok(()),
         }
     }
@@ -364,11 +541,11 @@ impl<'a> StreamState<'a> {
         update: &Map<String, Value>,
         ts: &str,
     ) -> Result<(), AdapterError> {
+        self.flush_assistant()?;
         let text = extract_content_text(update.get("content"), "");
         if text.is_empty() {
             return Ok(());
         }
-        self.flush_assistant()?;
         match &mut self.pending_user {
             Some(pending) => {
                 if pending.ts.is_empty() && !ts.is_empty() {
@@ -457,17 +634,23 @@ impl<'a> StreamState<'a> {
     ) -> Result<(), AdapterError> {
         self.flush_all()?;
         let seq = self.next_seq();
-        let call_id = non_blank(update.get("toolCallId"))
-            .or_else(|| non_blank(update.get("tool_call_id")))
-            .or_else(|| non_blank(update.get("id")));
-        let span_id = call_id.map_or_else(|| format!("{}:tool:{seq}", self.source), str::to_owned);
+        let call_ids = extract_call_ids(update);
         let tool_name = resolve_tool_name(update);
-        if let Some(id) = call_id {
+        let span_id = if call_ids.conflict {
+            for id in &call_ids.all {
+                self.call_spans.mark_ambiguous((*id).to_owned());
+            }
+            format!("{}:tool:{seq}", self.source)
+        } else if let Some(id) = call_ids.primary {
+            let span = id.to_owned();
             self.call_spans
-                .insert(id.to_owned(), span_id.clone(), Some(tool_name.clone()));
-        }
+                .insert(span.clone(), span.clone(), Some(tool_name.clone()));
+            span
+        } else {
+            format!("{}:tool:{seq}", self.source)
+        };
         let raw_content = format_tool_call_content(update);
-        let check_basis = if unambiguous {
+        let check_basis = if unambiguous && !call_ids.conflict {
             CheckBasis::Unknown
         } else {
             CheckBasis::Ambiguous
@@ -496,23 +679,30 @@ impl<'a> StreamState<'a> {
         ts: &str,
         unambiguous: bool,
     ) -> Result<(), AdapterError> {
-        let status = non_blank(update.get("status"));
-        let explicit_codes = collect_explicit_exit_codes(params, update);
-        let is_error_true = is_tool_error_flag(update);
-        let has_payload = has_meaningful_tool_output(update);
-        let is_intermediate = matches!(status, Some("pending" | "in_progress"));
-        if is_intermediate && explicit_codes.is_empty() && !is_error_true {
+        let call_ids = extract_call_ids(update);
+        if call_ids.conflict {
+            for id in &call_ids.all {
+                self.call_spans.mark_ambiguous((*id).to_owned());
+            }
+            self.check_memory_budget()?;
+        }
+        let signals = inspect_tool_update(params, update);
+        if !call_ids.conflict && signals.is_skippable_intermediate() {
             return Ok(());
         }
-        if status.is_none() && explicit_codes.is_empty() && !is_error_true && !has_payload {
+        if !call_ids.conflict
+            && signals.status_kind == ToolStatusKind::Unverified
+            && signals.explicit_codes.is_empty()
+            && !signals.has_error
+            && !signals.alias_conflict
+            && !signals.has_payload
+        {
             return Ok(());
         }
 
         self.flush_all()?;
         let seq = self.next_seq();
-        let call_id = non_blank(update.get("toolCallId"))
-            .or_else(|| non_blank(update.get("tool_call_id")))
-            .or_else(|| non_blank(update.get("id")));
+        let call_id = (!call_ids.conflict).then_some(call_ids.primary).flatten();
         let linked = call_id.and_then(|id| self.call_spans.get(id).cloned());
         let duplicated_call = call_id.is_some_and(|id| self.call_spans.is_duplicated(id));
         let (parent_span_id, tool_name) = match linked {
@@ -524,19 +714,9 @@ impl<'a> StreamState<'a> {
         };
         let suffix = call_id.map_or_else(|| seq.to_string(), |id| format!("{id}:{seq}"));
 
-        let status_failed =
-            matches!(status, Some("failed" | "error" | "cancelled")) || is_error_true;
-        let status_terminal = matches!(
-            status,
-            Some("completed" | "success" | "failed" | "error" | "cancelled")
-        ) || is_error_true;
-
         let (check_basis, exit_code, event_type) = certify_tool_update(
-            unambiguous && !duplicated_call,
-            &explicit_codes,
-            status,
-            status_failed,
-            status_terminal,
+            unambiguous && !duplicated_call && !call_ids.conflict,
+            &signals,
         );
 
         let raw_content = format_tool_update_content(update);
@@ -561,11 +741,7 @@ impl<'a> StreamState<'a> {
     }
 
     fn handle_plan(&mut self, update: &Map<String, Value>, ts: &str) -> Result<(), AdapterError> {
-        if let Some(title) = non_blank(update.get("title"))
-            && self.title.is_none()
-        {
-            self.title = Some(title.to_owned());
-        }
+        self.set_title(non_blank(update.get("title")), false)?;
         let Some(entries) = update.get("entries").and_then(Value::as_array) else {
             return Ok(());
         };
@@ -609,11 +785,7 @@ impl<'a> StreamState<'a> {
         ts: &str,
     ) -> Result<(), AdapterError> {
         self.flush_all()?;
-        if let Some(title) = non_blank(update.get("title"))
-            && self.title.is_none()
-        {
-            self.title = Some(title.to_owned());
-        }
+        self.set_title(non_blank(update.get("title")), false)?;
         if let Some(tokens) = extract_usage_tokens(update.get("usage"))
             && let Some(last) = self
                 .events

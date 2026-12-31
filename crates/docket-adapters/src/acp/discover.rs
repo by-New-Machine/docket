@@ -21,6 +21,7 @@ pub(super) struct AcpCandidate {
     pub(super) path: PathBuf,
     pub(super) title: String,
     pub(super) cwd: Option<PathBuf>,
+    pub(super) invalid_cwd: bool,
     pub(super) updated_at: String,
 }
 
@@ -39,18 +40,79 @@ pub(crate) fn is_valid_native_id(id: &str) -> bool {
         && SafeFilename::parse(id).is_ok()
 }
 
-/// Validates a session `cwd`, rejecting disallowed repo paths, control chars, and non-local paths.
-#[must_use]
-pub(crate) fn sanitize_cwd(raw: Option<&str>) -> Option<PathBuf> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(char::is_control)
-        || crate::has_unsafe_repo_path(trimmed)
+fn is_valid_windows_drive_path(raw: &str) -> bool {
+    if let Some(after) = raw.strip_prefix(r"\\?\") {
+        if after.contains('/') {
+            return false;
+        }
+        let bytes = after.as_bytes();
+        return bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+            && !after.split('\\').any(|seg| seg == "." || seg == "..")
+            && !docket_spec::has_ntfs_ads(raw);
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !docket_spec::has_ntfs_ads(raw)
+}
+
+/// Validates a session `cwd`, preserving local Unix and Windows paths while failing closed on
+/// control characters, parent-dir traversal (`..`), NTFS ADS, relative paths, and UNC/device paths.
+pub(crate) fn validate_cwd(raw: Option<&str>) -> Result<Option<PathBuf>, AdapterError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(char::is_control)
+        || trimmed.contains("::$")
+        || (cfg!(windows) && docket_spec::has_ntfs_ads(trimmed))
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
     {
-        return None;
+        return Err(AdapterError::MalformedRecord(
+            "invalid session cwd".to_owned(),
+        ));
     }
     let path = PathBuf::from(trimmed);
-    docket_spec::is_allowed_local_disk_path(&path).then_some(path)
+    if docket_spec::has_parent_dir_segment(&path) {
+        return Err(AdapterError::MalformedRecord(
+            "invalid session cwd".to_owned(),
+        ));
+    }
+    let allowed =
+        docket_spec::is_allowed_local_disk_path(&path) || is_valid_windows_drive_path(trimmed);
+    if !allowed {
+        return Err(AdapterError::MalformedRecord(
+            "invalid session cwd".to_owned(),
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// Validates every present non-null `cwd` candidate (fail-closed) and returns the first valid path.
+pub(crate) fn validate_cwd_values<const N: usize>(
+    candidates: [Option<&Value>; N],
+) -> Result<Option<PathBuf>, AdapterError> {
+    let mut chosen = None;
+    for candidate in candidates {
+        let Some(val) = candidate.filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(raw) = val.as_str() else {
+            return Err(AdapterError::MalformedRecord(
+                "invalid session cwd".to_owned(),
+            ));
+        };
+        if let Some(valid) = validate_cwd(Some(raw))?
+            && chosen.is_none()
+        {
+            chosen = Some(valid);
+        }
+    }
+    Ok(chosen)
 }
 
 /// Formats an opened regular file's modification time as whole-second UTC RFC 3339.
@@ -270,6 +332,7 @@ pub(super) fn scan_acp_sessions(
                 path: cand.path,
                 title,
                 cwd: peek.cwd,
+                invalid_cwd: peek.invalid_cwd,
                 updated_at: peek.updated_at,
             });
         }
@@ -282,8 +345,8 @@ pub(super) fn scan_acp_sessions(
     Ok(sessions)
 }
 
-/// Checks whether a candidate file exists directly under `root` for `native_id` even if
-/// it is a symlink or FIFO, so `load_session` can surface `SourceIo` rather than hiding it.
+/// Checks whether a candidate file exists under `root` for `native_id` (flat, depth-1, or depth-2)
+/// even if it is a symlink or FIFO, so `load_session` can surface `SourceIo` rather than hiding it.
 pub(super) fn find_direct_nonregular_target(root: &Path, native_id: &str) -> Option<PathBuf> {
     let flat = root.join(format!("{native_id}.jsonl"));
     if let Ok(meta) = fs::symlink_metadata(&flat)
@@ -291,17 +354,38 @@ pub(super) fn find_direct_nonregular_target(root: &Path, native_id: &str) -> Opt
     {
         return Some(flat);
     }
-    let dir = root.join(native_id);
-    if let Ok(dir_meta) = fs::symlink_metadata(&dir)
-        && !dir_meta.file_type().is_symlink()
-        && dir_meta.is_dir()
-    {
-        let updates = dir.join("updates.jsonl");
-        if let Ok(meta) = fs::symlink_metadata(&updates)
-            && (meta.file_type().is_symlink() || !meta.is_file())
-        {
-            return Some(updates);
+    if let Some(found) = check_dir_nonregular_target(&root.join(native_id)) {
+        return Some(found);
+    }
+    let Ok(entries0) = read_dir_sorted(root, "ACP") else {
+        return None;
+    };
+    for entry0 in entries0 {
+        let Ok(meta0) = fs::symlink_metadata(&entry0) else {
+            continue;
+        };
+        if meta0.file_type().is_symlink() || !meta0.is_dir() {
+            continue;
+        }
+        if fs::symlink_metadata(entry0.join("updates.jsonl")).is_ok() {
+            continue;
+        }
+        if let Some(found) = check_dir_nonregular_target(&entry0.join(native_id)) {
+            return Some(found);
         }
     }
     None
+}
+
+fn check_dir_nonregular_target(dir: &Path) -> Option<PathBuf> {
+    let dir_meta = fs::symlink_metadata(dir).ok()?;
+    if dir_meta.file_type().is_symlink() {
+        return Some(dir.to_path_buf());
+    }
+    if !dir_meta.is_dir() {
+        return None;
+    }
+    let updates = dir.join("updates.jsonl");
+    let meta = fs::symlink_metadata(&updates).ok()?;
+    (meta.file_type().is_symlink() || !meta.is_file()).then_some(updates)
 }

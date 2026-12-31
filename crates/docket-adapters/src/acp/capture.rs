@@ -12,7 +12,7 @@ use crate::codex::RolloutLimits;
 use crate::hash::truncate_chars;
 use crate::{AdapterError, RawArtifactData, open_regular_source_file};
 
-use super::discover::{file_mtime_iso, sanitize_cwd};
+use super::discover::{file_mtime_iso, validate_cwd_values};
 use super::extract::{
     extract_content_text, extract_session_id, extract_timestamp, non_blank, unwrap_update_envelope,
 };
@@ -20,11 +20,13 @@ use super::extract::{
 const PEEK_HEAD_BYTES: u64 = 64 * 1024;
 const PEEK_TAIL_BYTES: u64 = 64 * 1024;
 const PEEK_HEAD_LINES: usize = 128;
+const PEEK_HEAD_SCAN_CAP: u64 = 4 * 1024 * 1024;
 
 pub(crate) struct AcpPeek {
     pub(crate) session_id: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) cwd: Option<PathBuf>,
+    pub(crate) invalid_cwd: bool,
     pub(crate) updated_at: String,
 }
 
@@ -201,6 +203,69 @@ pub(super) fn read_line_bounded(
     }
 }
 
+enum PeekLine {
+    Eof,
+    Line,
+    SkippedLong,
+}
+
+fn read_peek_line(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    max_capture: usize,
+    max_line_bytes: usize,
+) -> Result<PeekLine, AdapterError> {
+    out.clear();
+    let mut total = 0usize;
+    let mut skipped = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(AdapterError::MalformedRecord(format!(
+                    "ACP stream read failed: {e}"
+                )));
+            }
+        };
+        if available.is_empty() {
+            return Ok(if total == 0 {
+                PeekLine::Eof
+            } else if skipped {
+                PeekLine::SkippedLong
+            } else {
+                PeekLine::Line
+            });
+        }
+        let (consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+        if total.saturating_add(consume) > max_line_bytes {
+            return Err(AdapterError::OversizedRecord(format!(
+                "ACP stream line exceeds {max_line_bytes} byte limit"
+            )));
+        }
+        if !skipped {
+            if out.len().saturating_add(consume) <= max_capture {
+                out.extend_from_slice(&available[..consume]);
+            } else {
+                out.clear();
+                skipped = true;
+            }
+        }
+        reader.consume(consume);
+        total += consume;
+        if found_newline {
+            return Ok(if skipped {
+                PeekLine::SkippedLong
+            } else {
+                PeekLine::Line
+            });
+        }
+    }
+}
+
 /// Lightweight read-only metadata peek for discovery with guaranteed `updated_at`
 /// parity against `load_acp_stream()`.
 pub(crate) fn peek_acp_stream(path: &Path, limits: RolloutLimits) -> Result<AcpPeek, AdapterError> {
@@ -214,18 +279,20 @@ pub(crate) fn peek_acp_stream(path: &Path, limits: RolloutLimits) -> Result<AcpP
     let mut collecting_user = false;
     let mut user_done = false;
     let mut cwd = None;
+    let mut invalid_cwd = false;
     let mut head_last_ts = None;
 
-    let head_cap = PEEK_HEAD_BYTES.min(limits.max_stream_bytes);
-    let mut reader = BufReader::new((&mut file).take(head_cap));
+    let head_scan_cap = PEEK_HEAD_SCAN_CAP.min(limits.max_stream_bytes);
+    let capture_cap = usize::try_from(PEEK_HEAD_BYTES)
+        .unwrap_or(65_536)
+        .min(limits.max_line_bytes);
+    let mut reader = BufReader::new((&mut file).take(head_scan_cap));
     let mut line = Vec::new();
     for _ in 0..PEEK_HEAD_LINES {
-        let Ok(n) = read_line_bounded(&mut reader, &mut line, limits.max_line_bytes.min(65_536))
-        else {
-            break;
-        };
-        if n == 0 {
-            break;
+        match read_peek_line(&mut reader, &mut line, capture_cap, limits.max_line_bytes) {
+            Ok(PeekLine::Eof) | Err(_) => break,
+            Ok(PeekLine::SkippedLong) => continue,
+            Ok(PeekLine::Line) => {}
         }
         let Ok(Value::Object(record)) = serde_json::from_slice::<Value>(&line) else {
             continue;
@@ -238,11 +305,14 @@ pub(crate) fn peek_acp_stream(path: &Path, limits: RolloutLimits) -> Result<AcpP
         {
             session_id = Some(id.to_owned());
         }
-        if cwd.is_none() {
-            let raw_cwd = non_blank(update.get("cwd"))
-                .or_else(|| params.and_then(|p| non_blank(p.get("cwd"))))
-                .or_else(|| non_blank(record.get("cwd")));
-            cwd = sanitize_cwd(raw_cwd);
+        match validate_cwd_values([
+            update.get("cwd"),
+            params.and_then(|p| p.get("cwd")),
+            record.get("cwd"),
+        ]) {
+            Ok(Some(valid)) if cwd.is_none() => cwd = Some(valid),
+            Ok(_) => {}
+            Err(_) => invalid_cwd = true,
         }
         if let Some(ts) = extract_timestamp(&record, params, update) {
             head_last_ts = Some(ts);
@@ -277,7 +347,7 @@ pub(crate) fn peek_acp_stream(path: &Path, limits: RolloutLimits) -> Result<AcpP
     let tail_ts = read_tail_timestamp(&mut file, len);
     let last_ts = if tail_ts.is_some() {
         tail_ts
-    } else if len > PEEK_HEAD_BYTES.saturating_add(PEEK_TAIL_BYTES) {
+    } else if len > PEEK_TAIL_BYTES {
         scan_last_timestamp(&mut file, limits).or(head_last_ts)
     } else {
         head_last_ts
@@ -292,6 +362,7 @@ pub(crate) fn peek_acp_stream(path: &Path, limits: RolloutLimits) -> Result<AcpP
         session_id,
         title,
         cwd,
+        invalid_cwd,
         updated_at: last_ts.unwrap_or(file_mtime),
     })
 }

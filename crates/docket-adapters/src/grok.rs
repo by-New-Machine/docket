@@ -8,9 +8,12 @@ use docket_spec::{Actor, OutcomeOrigin, SafeFilename};
 use serde_json::Value;
 
 use crate::acp::discover::{
-    check_source_root, file_mtime_iso, is_valid_native_id, parse_timestamp_value, sanitize_cwd,
+    check_source_root, file_mtime_iso, is_valid_native_id, parse_timestamp_value,
+    validate_cwd_values,
 };
-use crate::acp::stream::{load_acp_stream, peek_acp_stream};
+use crate::acp::stream::{
+    MAX_DISTINCT_MODELS, MAX_MODEL_ID_CHARS, load_acp_stream, peek_acp_stream,
+};
 use crate::codex::RolloutLimits;
 use crate::hash::{safe_id_part, sha256_digest, sha256_hex_string, truncate_chars};
 use crate::{
@@ -53,6 +56,7 @@ struct GrokSummary {
     info_id: Option<String>,
     invalid_info_id: bool,
     cwd: Option<PathBuf>,
+    invalid_cwd: bool,
     title: Option<String>,
     created_at: Option<String>,
     updated_at: Option<String>,
@@ -91,6 +95,7 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>, AdapterError> {
 fn read_optional_metadata_json(
     path: &Path,
     label: &str,
+    max_bytes: u64,
 ) -> Result<Option<(Bytes, Value)>, AdapterError> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
@@ -103,18 +108,18 @@ fn read_optional_metadata_json(
     }
     let (file, len) = open_regular_source_file(path)
         .map_err(|err| AdapterError::SourceIo(format!("open Grok {label} failed: {err}")))?;
-    if len > MAX_GROK_METADATA_BYTES {
+    if len > max_bytes {
         return Err(AdapterError::OversizedRecord(format!(
-            "Grok {label} exceeds {MAX_GROK_METADATA_BYTES} byte limit"
+            "Grok {label} exceeds {max_bytes} byte limit"
         )));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
-    file.take(MAX_GROK_METADATA_BYTES.saturating_add(1))
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| AdapterError::SourceIo(format!("read Grok {label} failed: {err}")))?;
-    if bytes.len() as u64 > MAX_GROK_METADATA_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(AdapterError::OversizedRecord(format!(
-            "Grok {label} exceeds {MAX_GROK_METADATA_BYTES} byte limit"
+            "Grok {label} exceeds {max_bytes} byte limit"
         )));
     }
     let parsed: Value = serde_json::from_slice(&bytes)
@@ -129,11 +134,15 @@ fn parse_summary(value: &Value) -> GrokSummary {
         Some(_) => (None, true),
         None => (None, false),
     };
-    let raw_cwd = non_blank(value.pointer("/info/cwd"))
-        .or_else(|| non_blank(value.get("cwd")))
-        .or_else(|| non_blank(value.get("git_root_dir")))
-        .or_else(|| non_blank(value.pointer("/info/git_root_dir")));
-    let cwd = sanitize_cwd(raw_cwd);
+    let (cwd, invalid_cwd) = match validate_cwd_values([
+        value.pointer("/info/cwd"),
+        value.get("cwd"),
+        value.get("git_root_dir"),
+        value.pointer("/info/git_root_dir"),
+    ]) {
+        Ok(valid) => (valid, false),
+        Err(_) => (None, true),
+    };
     let title = non_blank(value.get("generated_title"))
         .or_else(|| non_blank(value.get("session_summary")))
         .or_else(|| non_blank(value.pointer("/info/title")))
@@ -147,7 +156,7 @@ fn parse_summary(value: &Value) -> GrokSummary {
         .or_else(|| created_at.clone());
     let current_model_id = non_blank(value.get("current_model_id"))
         .or_else(|| non_blank(value.pointer("/info/current_model_id")))
-        .map(str::to_owned);
+        .map(|m| truncate_chars(m, MAX_MODEL_ID_CHARS));
     let head_branch = non_blank(value.get("head_branch"))
         .or_else(|| non_blank(value.pointer("/info/head_branch")))
         .map(str::to_owned);
@@ -159,6 +168,7 @@ fn parse_summary(value: &Value) -> GrokSummary {
         info_id,
         invalid_info_id,
         cwd,
+        invalid_cwd,
         title,
         created_at,
         updated_at,
@@ -171,28 +181,40 @@ fn parse_summary(value: &Value) -> GrokSummary {
 fn parse_signals(value: &Value) -> GrokSignals {
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut push = |model: &str| {
-        let trimmed = model.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-            models.push(trimmed.to_owned());
+    let mut push = |model: &str| -> bool {
+        if models.len() >= MAX_DISTINCT_MODELS {
+            return false;
         }
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let bounded = truncate_chars(trimmed, MAX_MODEL_ID_CHARS);
+        if seen.insert(bounded.clone()) {
+            models.push(bounded);
+        }
+        models.len() < MAX_DISTINCT_MODELS
     };
     if let Some(primary) =
         non_blank(value.get("primaryModelId")).or_else(|| non_blank(value.get("primary_model_id")))
     {
-        push(primary);
+        let _ = push(primary);
     }
     match value.get("modelsUsed").or_else(|| value.get("models_used")) {
         Some(Value::Array(items)) => {
             for item in items {
-                if let Some(model) = non_blank(Some(item)) {
-                    push(model);
+                if let Some(model) = non_blank(Some(item))
+                    && !push(model)
+                {
+                    break;
                 }
             }
         }
         Some(Value::Object(map)) => {
             for key in map.keys() {
-                push(key);
+                if !push(key) {
+                    break;
+                }
             }
         }
         _ => {}
@@ -281,13 +303,17 @@ struct ResolvedGrokEntry {
     updates_mtime: String,
 }
 
-fn scan_grok_entries(root: &Path) -> Result<Vec<ResolvedGrokEntry>, AdapterError> {
+fn scan_grok_entries(
+    root: &Path,
+    limits: RolloutLimits,
+) -> Result<Vec<ResolvedGrokEntry>, AdapterError> {
     let Some(checked_root) = check_source_root(root, "Grok")? else {
         return Ok(Vec::new());
     };
     let candidates = collect_session_dirs(&checked_root)?;
     let mut grouped: BTreeMap<String, Vec<(SessionDirCandidate, Option<GrokSummary>, String)>> =
         BTreeMap::new();
+    let meta_cap = MAX_GROK_METADATA_BYTES.min(limits.max_raw_bytes);
 
     for cand in candidates {
         let updates_path = cand.dir.join("updates.jsonl");
@@ -302,7 +328,7 @@ fn scan_grok_entries(root: &Path) -> Result<Vec<ResolvedGrokEntry>, AdapterError
         if !is_absent_or_regular_file(&summary_path) || !is_absent_or_regular_file(&signals_path) {
             continue;
         }
-        let summary = match read_optional_metadata_json(&summary_path, "summary.json") {
+        let summary = match read_optional_metadata_json(&summary_path, "summary.json", meta_cap) {
             Ok(Some((_, val))) => Some(parse_summary(&val)),
             Ok(None) => None,
             Err(_) => continue,
@@ -343,12 +369,34 @@ fn scan_grok_entries(root: &Path) -> Result<Vec<ResolvedGrokEntry>, AdapterError
     Ok(resolved)
 }
 
-fn find_dir_by_name(root: &Path, native_id: &str) -> Result<Option<PathBuf>, AdapterError> {
+fn find_unresolved_dir_by_name(
+    root: &Path,
+    native_id: &str,
+    resolved_dirs: &BTreeSet<PathBuf>,
+    meta_cap: u64,
+) -> Result<Option<PathBuf>, AdapterError> {
     let candidates = collect_session_dirs(root)?;
-    Ok(candidates
-        .into_iter()
-        .find(|cand| cand.dir_name == native_id)
-        .map(|cand| cand.dir))
+    for cand in candidates {
+        if cand.dir_name != native_id || resolved_dirs.contains(&cand.dir) {
+            continue;
+        }
+        let summary_path = cand.dir.join("summary.json");
+        if is_absent_or_regular_file(&summary_path)
+            && let Ok(Some((_, val))) =
+                read_optional_metadata_json(&summary_path, "summary.json", meta_cap)
+        {
+            let parsed = parse_summary(&val);
+            if parsed
+                .info_id
+                .as_deref()
+                .is_some_and(|declared| declared != native_id)
+            {
+                continue;
+            }
+        }
+        return Ok(Some(cand.dir));
+    }
+    Ok(None)
 }
 
 fn build_metadata_artifact(
@@ -375,17 +423,22 @@ struct CompanionMetadata {
     summary: Option<GrokSummary>,
     signals: Option<GrokSignals>,
     extra_raw_artifacts: Vec<RawArtifactPayload>,
+    remaining_raw_bytes: u64,
 }
 
 fn load_companion_metadata(
     session_dir: &Path,
     native_id: &str,
+    max_raw_bytes: u64,
 ) -> Result<CompanionMetadata, AdapterError> {
     let summary_path = session_dir.join("summary.json");
     let signals_path = session_dir.join("signals.json");
     let mut extra_raw_artifacts = Vec::new();
+    let mut remaining_raw_bytes = max_raw_bytes;
+
+    let summary_cap = MAX_GROK_METADATA_BYTES.min(remaining_raw_bytes);
     let summary = if let Some((raw_bytes, val)) =
-        read_optional_metadata_json(&summary_path, "summary.json")?
+        read_optional_metadata_json(&summary_path, "summary.json", summary_cap)?
     {
         let parsed = parse_summary(&val);
         if parsed.invalid_info_id {
@@ -393,6 +446,12 @@ fn load_companion_metadata(
                 "invalid Grok summary info.id".to_owned(),
             ));
         }
+        if parsed.invalid_cwd {
+            return Err(AdapterError::MalformedRecord(
+                "invalid Grok session cwd".to_owned(),
+            ));
+        }
+        remaining_raw_bytes = remaining_raw_bytes.saturating_sub(raw_bytes.len() as u64);
         extra_raw_artifacts.push(build_metadata_artifact(
             native_id,
             "summary",
@@ -404,9 +463,11 @@ fn load_companion_metadata(
         None
     };
 
+    let signals_cap = MAX_GROK_METADATA_BYTES.min(remaining_raw_bytes);
     let signals = if let Some((raw_bytes, val)) =
-        read_optional_metadata_json(&signals_path, "signals.json")?
+        read_optional_metadata_json(&signals_path, "signals.json", signals_cap)?
     {
+        remaining_raw_bytes = remaining_raw_bytes.saturating_sub(raw_bytes.len() as u64);
         let parsed = parse_signals(&val);
         extra_raw_artifacts.push(build_metadata_artifact(
             native_id,
@@ -422,6 +483,7 @@ fn load_companion_metadata(
         summary,
         signals,
         extra_raw_artifacts,
+        remaining_raw_bytes,
     })
 }
 
@@ -433,9 +495,16 @@ fn collect_grok_models(
     let mut models = Vec::new();
     let mut seen_models = BTreeSet::new();
     let mut add_model = |model: String| {
+        if models.len() >= MAX_DISTINCT_MODELS {
+            return;
+        }
         let trimmed = model.trim();
-        if !trimmed.is_empty() && seen_models.insert(trimmed.to_owned()) {
-            models.push(trimmed.to_owned());
+        if trimmed.is_empty() {
+            return;
+        }
+        let bounded = truncate_chars(trimmed, MAX_MODEL_ID_CHARS);
+        if seen_models.insert(bounded.clone()) {
+            models.push(bounded);
         }
     };
     if let Some(sig) = signals {
@@ -458,10 +527,13 @@ impl SourceAdapter for GrokAdapter {
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
-        let entries = scan_grok_entries(&self.root_dir)?;
+        let entries = scan_grok_entries(&self.root_dir, self.limits)?;
         let mut sessions: Vec<DiscoveredSession> = entries
             .into_iter()
-            .map(|entry| {
+            .filter_map(|entry| {
+                if entry.summary.as_ref().is_some_and(|s| s.invalid_cwd) {
+                    return None;
+                }
                 let updated_at =
                     resolve_grok_updated_at(entry.summary.as_ref(), &entry.updates_mtime);
                 let mut cwd = entry.summary.as_ref().and_then(|s| s.cwd.clone());
@@ -469,6 +541,9 @@ impl SourceAdapter for GrokAdapter {
                 if (title.is_none() || cwd.is_none())
                     && let Ok(peek) = peek_acp_stream(&entry.dir.join("updates.jsonl"), self.limits)
                 {
+                    if peek.invalid_cwd {
+                        return None;
+                    }
                     if title.is_none() {
                         title = peek.title;
                     }
@@ -477,14 +552,14 @@ impl SourceAdapter for GrokAdapter {
                     }
                 }
                 let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
-                DiscoveredSession {
+                Some(DiscoveredSession {
                     source: SOURCE.to_owned(),
                     native_id: entry.native_id.clone(),
                     title: title.unwrap_or(entry.native_id),
                     cwd,
                     repo_id,
                     updated_at,
-                }
+                })
             })
             .collect();
         sessions.sort_by(|a, b| {
@@ -504,20 +579,31 @@ impl SourceAdapter for GrokAdapter {
         let Some(checked_root) = check_source_root(&self.root_dir, "Grok")? else {
             return Err(AdapterError::NotFound("Grok session not found".to_owned()));
         };
-        let session_dir = scan_grok_entries(&checked_root)?
+        let entries = scan_grok_entries(&checked_root, self.limits)?;
+        let resolved_dirs: BTreeSet<PathBuf> = entries.iter().map(|e| e.dir.clone()).collect();
+        let meta_cap = MAX_GROK_METADATA_BYTES.min(self.limits.max_raw_bytes);
+        let session_dir = entries
             .into_iter()
             .find(|entry| entry.native_id == native_id)
             .map(|entry| entry.dir)
-            .or(find_dir_by_name(&checked_root, native_id)?)
+            .map_or_else(
+                || find_unresolved_dir_by_name(&checked_root, native_id, &resolved_dirs, meta_cap),
+                |dir| Ok(Some(dir)),
+            )?
             .ok_or_else(|| AdapterError::NotFound("Grok session not found".to_owned()))?;
 
         let CompanionMetadata {
             summary,
             signals,
             extra_raw_artifacts,
-        } = load_companion_metadata(&session_dir, native_id)?;
+            remaining_raw_bytes,
+        } = load_companion_metadata(&session_dir, native_id, self.limits.max_raw_bytes)?;
         let updates_path = session_dir.join("updates.jsonl");
-        let parsed = load_acp_stream(&updates_path, SOURCE, self.limits)?;
+        let stream_limits = RolloutLimits {
+            max_raw_bytes: remaining_raw_bytes,
+            ..self.limits
+        };
+        let parsed = load_acp_stream(&updates_path, SOURCE, stream_limits)?;
         let updated_at = resolve_grok_updated_at(summary.as_ref(), &parsed.file_mtime);
         let created_at = summary
             .as_ref()
