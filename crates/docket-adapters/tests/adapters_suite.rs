@@ -367,6 +367,7 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
             raw_data: docket_adapters::RawArtifactData::Single(bytes::Bytes::from_static(b"{}")),
             raw_sha256: HexDigest64::parse("sha256", "a".repeat(64))?,
         },
+        extra_raw_artifacts: Vec::new(),
         events: Vec::new(),
     };
     let cid = make_case_id(&utf8_session)?;
@@ -513,6 +514,7 @@ fn sample_session() -> Result<SourceSession, docket_spec::SpecError> {
             raw_data: docket_adapters::RawArtifactData::Single(bytes::Bytes::from_static(b"{}")),
             raw_sha256: docket_adapters::hash::sha256_digest(b"{}")?,
         },
+        extra_raw_artifacts: Vec::new(),
         events: Vec::new(),
     })
 }

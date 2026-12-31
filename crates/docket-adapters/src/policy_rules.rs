@@ -903,8 +903,9 @@ impl CompiledPolicyRules {
         })
     }
 
-    /// Returns true if any matching `repo_rules` entry or `unmatched_data_rights` makes `repo_id`
-    /// ineligible for read/improvement analytics under `allowed_rights` (ignoring `allow_export = false`).
+    /// Returns true if top-level policy classification, any matching `repo_rules` entry, or
+    /// `unmatched_data_rights` makes `repo_id` ineligible for read/improvement analytics under
+    /// `allowed_rights` (ignoring `allow_export = false`).
     #[must_use]
     pub fn vetoes_repo_read_for_rights(
         &self,
@@ -912,7 +913,12 @@ impl CompiledPolicyRules {
         repo_id: Option<&str>,
         allowed_rights: &[DataRights],
     ) -> bool {
-        if self.unmatched_vetoes_rights(policy, repo_id, allowed_rights) {
+        if policy.classification().is_vault_only()
+            || policy
+                .explicit_data_rights()
+                .is_some_and(|required| !allowed_rights.contains(&required))
+            || self.unmatched_vetoes_rights(policy, repo_id, allowed_rights)
+        {
             return true;
         }
         let Some(repo) = repo_id.filter(|s| !s.is_empty()) else {

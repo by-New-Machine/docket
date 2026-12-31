@@ -308,6 +308,7 @@ fn open_sanitized_gateway(
     ))
 }
 
+#[optimize(size)]
 fn completions(shell: Shell) -> CommandResult {
     let mut buffer = Vec::new();
     clap_complete::generate(shell, &mut Cli::command(), "docket", &mut buffer);
@@ -349,7 +350,7 @@ async fn execute(paths: &VaultPaths, command: Command, as_json: bool) -> Command
         Command::Read(args) => cmd_read(paths, &args, as_json).await,
         Command::Export(args) => export_cmd::run(paths, args, as_json).await,
         Command::Evidence(args) => evidence_cmd::run(paths, args, as_json).await,
-        Command::Improve(args) => improve_cmd::run(paths, &args, as_json),
+        Command::Improve(args) => improve_cmd::run(paths, &args, as_json).await,
         Command::Replicate(args) => replicate_cmd::run(paths, &args, as_json).await,
         Command::Gc { execute, .. } => cmd_gc(paths, execute, as_json),
         Command::Mcp => {

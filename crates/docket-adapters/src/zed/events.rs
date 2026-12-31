@@ -121,7 +121,7 @@ fn result_content(content: Option<Value>, output: Option<Value>) -> String {
         None => String::new(),
     };
     if text.is_empty() {
-        output.map(display).unwrap_or_default()
+        output.map_or_default(display)
     } else {
         text
     }

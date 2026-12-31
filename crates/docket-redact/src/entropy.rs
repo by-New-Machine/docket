@@ -12,6 +12,7 @@ const UNIX_MIXED_ENTROPY: f64 = 4.2;
 const HIGH_ENTROPY_THRESHOLD: f64 = 4.4;
 
 #[must_use]
+#[optimize(speed)]
 pub fn shannon_entropy(token: &str) -> f64 {
     let bytes = token.as_bytes();
     if bytes.is_empty() {

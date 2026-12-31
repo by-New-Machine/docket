@@ -290,8 +290,7 @@ impl CardDistiller for DeterministicCardDistiller {
                         && e.event_type == EventType::Message
                         && !e.content.trim().is_empty()
                 })
-                .map(|e| vec![truncate_chars(e.content.trim(), 360)])
-                .unwrap_or_default()
+                .map_or_default(|e| vec![truncate_chars(e.content.trim(), 360)])
         } else {
             Vec::new()
         };

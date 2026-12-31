@@ -188,19 +188,27 @@ impl ExcludedPaths {
     }
 
     fn path_matches(&self, value: &str, cwd: Option<&Path>) -> bool {
+        self.path_matches_with_dir(value, cwd, false)
+    }
+
+    fn dir_matches(&self, value: &str, cwd: Option<&Path>) -> bool {
+        self.path_matches_with_dir(value, cwd, true)
+    }
+
+    fn path_matches_with_dir(&self, value: &str, cwd: Option<&Path>, directory: bool) -> bool {
         if value.starts_with("file:")
             && let Ok(url) = Url::parse(value)
         {
             if let Ok(path) = url.to_file_path()
-                && self.matches(&path, cwd, false)
+                && self.matches(&path, cwd, directory)
             {
                 return true;
             }
-            if self.matches(Path::new(url.path()), cwd, false) {
+            if self.matches(Path::new(url.path()), cwd, directory) {
                 return true;
             }
         }
-        self.matches(Path::new(value), cwd, false)
+        self.matches(Path::new(value), cwd, directory)
     }
 
     fn command_token_matches(&self, token: &str, cwd: Option<&Path>) -> bool {

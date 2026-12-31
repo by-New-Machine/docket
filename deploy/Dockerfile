@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.99-slim-bookworm AS builder
+FROM rust:1.101-slim-bookworm AS builder
 WORKDIR /build
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update --error-on=any && apt-get install -y --no-install-recommends pkg-config binutils build-essential
@@ -10,7 +10,7 @@ SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 RUN <<'BUILD'
 cargo tree --locked -p docket-daemon -e features -f '{p} {f}' |
     awk '/raw-custody|russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 } END { exit bad || !NR }'
-cargo build --release --locked -p docket-daemon --bin docketd
+CARGO_PROFILE_RELEASE_TRIM_PATHS=object cargo build --release --locked -p docket-daemon --bin docketd
 export LC_ALL=C
 nm -C target/release/docketd | awk '
     /docket_daemon|docketd/ { found = 1 }

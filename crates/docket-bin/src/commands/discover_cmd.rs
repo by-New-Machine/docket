@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 use docket_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, CompiledPolicyRules, DiscoveredSession,
-    GeminiCliAdapter, OpenCodeAdapter, PluginAdapter, PluginSandboxConfig, PolicySessionTarget,
+    AcpAdapter, AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CompiledPolicyRules,
+    CopilotAdapter, DiscoveredSession, GeminiCliAdapter, GrokAdapter, HermesAdapter,
+    OpenCodeAdapter, PiAdapter, PluginAdapter, PluginSandboxConfig, PolicySessionTarget,
     SourceAdapter, T3Adapter, ZedAdapter, discover_plugin_adapters,
 };
 use docket_redact::{RedactionEngine, Redactor};
@@ -31,6 +32,18 @@ pub enum Source {
     GeminiCli,
     /// Zed agent threads.
     Zed,
+    /// Pi coding agent sessions.
+    Pi,
+    /// Hermes agent sessions.
+    Hermes,
+    /// GitHub Copilot CLI sessions.
+    Copilot,
+    /// Antigravity standalone and T3-managed sessions.
+    Agy,
+    /// Universal ACP JSON-RPC 2.0 session logs.
+    Acp,
+    /// Grok Build sessions.
+    Grok,
     /// Executable docket-adapter-* plugins on PATH.
     Plugin,
 }
@@ -56,16 +69,64 @@ pub struct SourcePaths {
     /// Read Zed agent threads from this SQLite database.
     #[arg(long, value_name = "PATH")]
     pub zed_db: Option<PathBuf>,
+    /// Read Pi coding agent sessions from this directory.
+    #[arg(long, value_name = "PATH")]
+    pub pi_dir: Option<PathBuf>,
+    /// Read Hermes agent sessions from this SQLite database.
+    #[arg(long, value_name = "PATH")]
+    pub hermes_db: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read GitHub Copilot CLI sessions from this directory [env: DOCKET_COPILOT_DIR]"
+    )]
+    pub copilot_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read Antigravity sessions from this directory [env: DOCKET_AGY_DIR]"
+    )]
+    pub agy_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read ACP JSON-RPC session logs from this directory [env: DOCKET_ACP_DIR]"
+    )]
+    pub acp_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read Grok Build sessions from this directory [env: DOCKET_GROK_DIR]"
+    )]
+    pub grok_dir: Option<PathBuf>,
 }
 
 pub(super) fn reserved(name: &str) -> bool {
     matches!(
         name,
-        "t3" | "codex" | "claude" | "opencode" | "gemini-cli" | "zed"
+        "t3" | "codex"
+            | "claude"
+            | "opencode"
+            | "gemini-cli"
+            | "zed"
+            | "pi"
+            | "hermes"
+            | "copilot"
+            | "agy"
+            | "acp"
+            | "grok"
     )
 }
 
-fn codex_state(dir: &Path) -> bool {
+pub(super) fn is_regular_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+pub(super) fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+pub(super) fn codex_state(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             entry
@@ -106,12 +167,70 @@ impl SourcePaths {
     pub(super) fn zed_db(&self) -> PathBuf {
         self.zed_db.clone().unwrap_or_else(paths::default_zed_db)
     }
+    pub(super) fn pi_dir(&self) -> PathBuf {
+        self.pi_dir.clone().unwrap_or_else(paths::default_pi_dir)
+    }
+    pub(super) fn hermes_db(&self) -> PathBuf {
+        self.hermes_db
+            .clone()
+            .unwrap_or_else(paths::default_hermes_db)
+    }
+    pub(crate) fn copilot_explicit(&self) -> bool {
+        self.copilot_dir.is_some() || paths::env_copilot_dir().is_some()
+    }
+    pub(crate) fn agy_explicit(&self) -> bool {
+        self.agy_dir.is_some() || paths::env_agy_dir().is_some()
+    }
+    pub(crate) fn resolve_copilot_dir(&self) -> Result<(PathBuf, bool), String> {
+        if let Some(dir) = &self.copilot_dir {
+            return Ok((dir.clone(), true));
+        }
+        if let Some(env_dir) = paths::env_copilot_dir() {
+            return env_dir.map(|dir| (dir, true));
+        }
+        Ok((paths::default_copilot_dir(), false))
+    }
+    pub(crate) fn resolve_agy_adapter(&self) -> Result<(Option<AgyAdapter>, bool), String> {
+        if let Some(dir) = &self.agy_dir {
+            return Ok((Some(AgyAdapter::new(dir.clone())), true));
+        }
+        if let Some(env_dir) = paths::env_agy_dir() {
+            return env_dir.map(|dir| (Some(AgyAdapter::new(dir)), true));
+        }
+        let roots = paths::default_agy_dirs();
+        let adapter = (!roots.is_empty()).then(|| AgyAdapter::from_roots(roots));
+        Ok((adapter, false))
+    }
+    pub(crate) fn acp_explicit(&self) -> bool {
+        self.acp_dir.is_some() || paths::env_acp_dir().is_some()
+    }
+    pub(crate) fn grok_explicit(&self) -> bool {
+        self.grok_dir.is_some() || paths::env_grok_dir().is_some()
+    }
+    pub(crate) fn resolve_acp_dir(&self) -> Result<(PathBuf, bool), String> {
+        if let Some(dir) = &self.acp_dir {
+            return Ok((dir.clone(), true));
+        }
+        if let Some(env_dir) = paths::env_acp_dir() {
+            return env_dir.map(|dir| (dir, true));
+        }
+        Ok((paths::default_acp_dir(), false))
+    }
+    pub(crate) fn resolve_grok_dir(&self) -> Result<(PathBuf, bool), String> {
+        if let Some(dir) = &self.grok_dir {
+            return Ok((dir.clone(), true));
+        }
+        if let Some(env_dir) = paths::env_grok_dir() {
+            return env_dir.map(|dir| (dir, true));
+        }
+        Ok((paths::default_grok_dir(), false))
+    }
 
     pub(crate) fn adapters(
         &self,
         source: Option<Source>,
         plugin_sandbox: &PluginSandboxConfig,
-    ) -> Vec<Box<dyn SourceAdapter>> {
+    ) -> Result<Vec<Box<dyn SourceAdapter>>, String> {
         let mut adapters: Vec<Box<dyn SourceAdapter>> = Vec::new();
         let wanted = |kind| source.is_none_or(|selected| selected == kind);
         if wanted(Source::T3) && (self.t3_db.is_some() || self.t3_db().is_file()) {
@@ -120,10 +239,13 @@ impl SourcePaths {
         if wanted(Source::Codex) && (self.codex_dir.is_some() || codex_state(&self.codex_dir())) {
             adapters.push(Box::new(CodexAdapter::new(self.codex_dir())));
         }
-        if wanted(Source::Claude) && (self.claude_dir.is_some() || self.claude_dir().is_dir()) {
+        if wanted(Source::Claude)
+            && (self.claude_dir.is_some() || is_regular_dir(&self.claude_dir()))
+        {
             adapters.push(Box::new(ClaudeAdapter::new(self.claude_dir())));
         }
-        if wanted(Source::OpenCode) && (self.opencode_db.is_some() || self.opencode_db().is_file())
+        if wanted(Source::OpenCode)
+            && (self.opencode_db.is_some() || is_regular_file(&self.opencode_db()))
         {
             adapters.push(Box::new(OpenCodeAdapter::new(self.opencode_db())));
         }
@@ -133,6 +255,35 @@ impl SourcePaths {
         if wanted(Source::Zed) && (self.zed_db.is_some() || self.zed_db().is_file()) {
             adapters.push(Box::new(ZedAdapter::new(self.zed_db())));
         }
+        if wanted(Source::Pi) && (self.pi_dir.is_some() || self.pi_dir().is_dir()) {
+            adapters.push(Box::new(PiAdapter::new(self.pi_dir())));
+        }
+        if wanted(Source::Hermes) && (self.hermes_db.is_some() || self.hermes_db().is_file()) {
+            adapters.push(Box::new(HermesAdapter::new(self.hermes_db())));
+        }
+        if wanted(Source::Copilot) {
+            let (dir, explicit) = self.resolve_copilot_dir()?;
+            if explicit || is_regular_dir(&dir) {
+                adapters.push(Box::new(CopilotAdapter::new(dir)));
+            }
+        }
+        if wanted(Source::Agy)
+            && let (Some(adapter), _) = self.resolve_agy_adapter()?
+        {
+            adapters.push(Box::new(adapter));
+        }
+        if wanted(Source::Acp) {
+            let (dir, explicit) = self.resolve_acp_dir()?;
+            if explicit || is_regular_dir(&dir) {
+                adapters.push(Box::new(AcpAdapter::new(dir)));
+            }
+        }
+        if wanted(Source::Grok) {
+            let (dir, explicit) = self.resolve_grok_dir()?;
+            if explicit || is_regular_dir(&dir) {
+                adapters.push(Box::new(GrokAdapter::new(dir)));
+            }
+        }
         if wanted(Source::Plugin) {
             for plugin in discover_plugin_adapters() {
                 if !reserved(plugin.source_name()) {
@@ -140,7 +291,7 @@ impl SourcePaths {
                 }
             }
         }
-        adapters
+        Ok(adapters)
     }
 }
 
@@ -225,7 +376,9 @@ impl DiscoverArgs {
             return Ok(vec![Box::new(self.plugin.adapter(paths, extra)?)]);
         }
         let sandbox = paths.plugin_sandbox().with_deny_read_paths(extra);
-        Ok(self.inputs.adapters(self.source, &sandbox))
+        self.inputs
+            .adapters(self.source, &sandbox)
+            .map_err(invalid_argument)
     }
 }
 

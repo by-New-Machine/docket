@@ -1,18 +1,24 @@
-name: Feature or adapter request
-description: Propose a new capability or coding-agent adapter/plugin
+name: Feature request
+description: Propose a new capability or enhancement to Docket
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste real session transcripts, client databases, vault keys, bearer tokens, API keys, or private local paths. Public issues are never scraped into Docket training corpora; use synthetic examples only.
+
+        Larger proposals go through `ready-to-spec` (design and threat-model alignment) before receiving `ready-to-implement`. See `CONTRIBUTING.md` for the two-stage workflow. For a new coding-agent adapter, use the **Adapter request** form instead.
   - type: textarea
     id: problem
     attributes:
       label: Problem or use case
-      description: What workflow or coding agent does this enable?
+      description: What workflow or limitation does this address?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed design or storage layout
-      description: For an adapter request, note where the client stores sessions (SQLite, JSONL, etc.) without sharing real user data.
+      label: Proposed design
+      description: Outline the expected behavior, inputs/outputs, and any privacy, custody, or compatibility implications without sharing real user data.
     validations:
       required: true

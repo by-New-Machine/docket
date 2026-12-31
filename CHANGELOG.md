@@ -4,6 +4,32 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Added
+
+- **Deterministic silent-waste, skill-coverage, and anti-spam proposal gates (`docket-improve`, `docket-bin`):**
+  - `docket improve waste [--json]` scans authorized sanitized event streams in a single bounded pass to detect rework loops, redundant file reads (with write/patch reset), and post-user-turn file re-edits while enforcing `policy.toml`, `--allow-rights`, and verified revision bindings.
+  - `docket improve skill-coverage [--json] [--skill NAME]` reports per-skill coverage, success rates, and waste deltas against the archive baseline.
+  - `docket improve propose [--gate-report]` enforces replace-over-append anti-spam gates, emitting `## Replace or Retire First` and `## Signal Summary` while skipping low-signal clusters as `no_change_justified`.
+- **Privacy-safe `audit-pack` export and 4-rubric skill audit guide (`docket-export`, `docket-bin`, `skills/docket-audit`):**
+  - `docket export --format audit-pack` emits manifest-bound deterministic JSONL (`docket-audit-pack-v1`) with ratcheted `data_rights`, `noclobber` publication safety, and full compatibility with `--with-provenance`, `--training-reviews`, `--split`, `--repo`, `--outcome`, and `--limit`.
+  - Bundled [skills/docket-audit/SKILL.md](skills/docket-audit/SKILL.md) (4-rubric 0–3 scoring protocol with mandatory `No change justified` anti-bloat rule) accessible via `docket skills get --audit` and `docket skills list` without creating `vault_home`.
+- **Six new built-in read-only adapters and multi-provider T3 linking (`docket-adapters`, `docket-bin`):**
+  - **`pi`** (`--pi-dir`, `--pi-session`) — streaming Pi JSONL session tree parser with active-branch resolution and bounded memory.
+  - **`hermes`** (`--hermes-db`, `--hermes-session`) — read-only SQLite snapshot adapter for Hermes agent sessions.
+  - **`copilot`** (`--copilot-dir` / `DOCKET_COPILOT_DIR`, `--copilot-session`) — native GitHub Copilot CLI adapter (`events.jsonl`, `workspace.yaml` via zero-dependency parser, legacy `<id>.jsonl`, and `skill.invoked` extraction).
+  - **`agy`** (`--agy-dir` / `DOCKET_AGY_DIR`, `--agy-session`) — native Antigravity adapter supporting both standalone (`~/.gemini/antigravity`) and T3-managed (`~/.t3/userdata/providers/antigravity/*/antigravity-acp`) roots with optional `conversation_summaries.db` metadata.
+  - **`acp`** (`--acp-dir` / `DOCKET_ACP_DIR`, `--acp-session`) — universal streaming ACP JSON-RPC 2.0 `session/update` adapter covering the long tail of ACP-speaking agents.
+  - **`grok`** (`--grok-dir` / `DOCKET_GROK_DIR`, `--grok-session`) — native Grok Build adapter capturing `updates.jsonl` alongside `summary.json` and `signals.json` as extra raw artifacts (`SourceSession::extra_raw_artifacts`).
+  - **Multi-provider T3 linking:** `collect --t3-thread` and `sync --source t3` now link Codex, Antigravity, OpenCode, Grok Build, and Claude Code native sessions, and `T3Adapter` maps `file_search` and `subagent` turn items to structured tool calls.
+- **OSS governance, templates, and macOS `launchd` guide:** Updated [CONTRIBUTING.md](CONTRIBUTING.md) (`ready-to-spec` → `ready-to-implement`, AI-assisted PR verification, no-training guarantee), [docs/self-hosting.md](docs/self-hosting.md#macos-launchd-background-sync) (`/bin/sh -c 'exec ...'` wrapper avoiding repeated macOS Background Activity banners), and added [.github/ISSUE_TEMPLATE/adapter_request.yml](.github/ISSUE_TEMPLATE/adapter_request.yml).
+
+### Changed
+
+- **Rust `1.101.0` modernization and supply-chain hardening:** Bumped workspace MSRV to `rust-version = "1.101"` (`Cargo.toml`, CI MSRV job, and `deploy/Dockerfile`), enabled `CARGO_PROFILE_RELEASE_TRIM_PATHS=object` across release, Docker, and deep-check builds (keeping `Cargo.toml` compatible with `kani-verifier 0.68.0`), added `.cargo/config.toml` with `[registry] global-min-publish-age = "7 days"`, applied targeted `#[optimize(speed)]` on hot `docket-redact` scanners and `#[optimize(size)]` on cold CLI helper commands, and adopted Rust `1.101` `map_or_default` simplifications across the workspace.
+- Updated [docs/privacy-and-data-rights.md](docs/privacy-and-data-rights.md#export-authorization), [docs/architecture.md](docs/architecture.md), [docs/working-with-data.md](docs/working-with-data.md), [docs/roadmap.md](docs/roadmap.md), and [README.md](README.md) for `v0.4.0`.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

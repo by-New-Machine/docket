@@ -108,6 +108,7 @@ impl CasePseudonymizer {
 
     /// Process one already secret-redacted field in presentation order.
     /// On error discard the entire case, including this instance and its counts.
+    #[optimize(speed)]
     pub fn pseudonymize<'a>(
         &mut self,
         input: &'a str,

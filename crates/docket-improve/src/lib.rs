@@ -8,8 +8,10 @@ mod eval_loop;
 mod output;
 mod proposal;
 mod protected;
+mod skill_coverage;
 mod skill_reach;
 mod trajectory;
+mod waste;
 
 use std::fmt;
 
@@ -18,6 +20,7 @@ use docket_spec::{CaseId, DataRights};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use cards::authorized_cards;
 pub use catalog::{
     CanonicalModelRef, CardCostEstimate, CatalogRefreshOutcome, CatalogRefreshState,
     CostEfficiencyReport, ModelCatalog, ModelCatalogFile, ModelCostSummary, ModelEntry,
@@ -33,12 +36,23 @@ pub use eval_loop::{
     ScenarioRecord,
 };
 pub use output::write_proposal_atomic;
-pub use proposal::draft_proposal;
+pub use proposal::{
+    NoChangeReason, ProposalDisposition, ProposalGateConfig, ProposalGateReport, ProposalRejection,
+    draft_proposal, draft_proposals_checked, evaluate_proposal_gate,
+};
 pub use protected::{ProtectedBaseline, ProtectedPaths, TamperError};
+pub use skill_coverage::{
+    SkillCoverageAccumulator, SkillCoverageConfig, SkillCoverageReport, SkillCoverageRow,
+    analyze_skill_coverage, detect_case_skills,
+};
 pub use skill_reach::{LabeledTrajectory, SkillReachReport, TriggerSpec, measure_skill_reach};
 pub use trajectory::{
     ActualToolCall, ExpectedToolCall, MatchMode, TrajectoryScore, evaluate_trajectory,
     extract_tool_calls,
+};
+pub use waste::{
+    CaseWasteSummary, SanitizedEventSource, ToolWasteSummary, WasteAccumulator, WasteConfig,
+    WasteReport, analyze_case_waste, analyze_waste,
 };
 
 #[derive(Debug, Error)]
@@ -149,6 +163,22 @@ impl<'a> CardProposalEngine<'a> {
 
     pub fn evaluate_holdout(&self, config: &HoldoutConfig) -> Result<HoldoutReport, ImproveError> {
         evaluate_holdout_filtered(self.source, config, &self.filter)
+    }
+
+    pub fn draft_proposal_checked(
+        &self,
+        cluster: &FailureCluster,
+        config: &ProposalGateConfig,
+    ) -> Result<ProposalDisposition, ImproveError> {
+        evaluate_proposal_gate(self.source, cluster, &self.filter, config)
+    }
+
+    pub fn draft_proposals_checked(
+        &self,
+        clusters: &[FailureCluster],
+        config: &ProposalGateConfig,
+    ) -> Result<ProposalGateReport, ImproveError> {
+        draft_proposals_checked(self.source, clusters, &self.filter, config)
     }
 }
 

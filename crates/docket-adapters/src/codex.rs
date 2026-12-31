@@ -489,6 +489,7 @@ impl SourceAdapter for CodexAdapter {
                 raw_data,
                 raw_sha256,
             },
+            extra_raw_artifacts: Vec::new(),
             events,
         })
     }

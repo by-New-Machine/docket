@@ -3,11 +3,86 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use docket_index::SearchableCardSource;
-use docket_spec::CaseCard;
+use docket_spec::{CaseCard, CaseId};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cluster::{repo, summary, tags};
 use crate::{FailureCluster, FixLadderLevel, ImproveError, ImproveFilter, ProposalDraft};
+
+/// Deterministic anti-spam gate settings for Fix Ladder proposals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalGateConfig {
+    /// Minimum distinct cases required before drafting a proposal (default 2).
+    pub min_cases: usize,
+    /// When true (default), reject clusters whose evidence cards contain zero dead ends,
+    /// zero recorded verification commands, and zero failure outcomes.
+    pub strict: bool,
+}
+
+impl Default for ProposalGateConfig {
+    fn default() -> Self {
+        Self {
+            min_cases: 2,
+            strict: true,
+        }
+    }
+}
+
+impl ProposalGateConfig {
+    pub fn validate(&self) -> Result<(), ImproveError> {
+        if self.min_cases == 0 {
+            return Err(ImproveError::InsufficientEvidence(
+                "min_cases must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Machine-readable reason why a failure cluster was rejected by the proposal gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoChangeReason {
+    SingleCaseNoise,
+    InsufficientCaseCount,
+    NoActionableSignal,
+}
+
+impl NoChangeReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleCaseNoise => "single_case_noise",
+            Self::InsufficientCaseCount => "insufficient_case_count",
+            Self::NoActionableSignal => "no_actionable_signal",
+        }
+    }
+}
+
+/// Details for a cluster suppressed as `no_change_justified`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalRejection {
+    pub error_tag: String,
+    pub case_ids: Vec<CaseId>,
+    pub reason: NoChangeReason,
+    pub detail: String,
+}
+
+/// Outcome of evaluating a failure cluster through the anti-spam proposal gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum ProposalDisposition {
+    Draft(ProposalDraft),
+    NoChangeJustified(ProposalRejection),
+}
+
+/// Batch output separating accepted proposals from suppressed `no_change_justified` clusters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalGateReport {
+    pub proposals: Vec<ProposalDraft>,
+    pub skipped: Vec<ProposalRejection>,
+}
 
 fn ladder(tag: &str) -> FixLadderLevel {
     let tag = tag.to_ascii_lowercase();
@@ -107,11 +182,12 @@ fn code(text: &str) -> String {
     format!("{fence} {value} {fence}")
 }
 
+fn distinct_non_empty<'a>(values: impl Iterator<Item = &'a String>) -> BTreeSet<&'a str> {
+    values.map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
+}
+
 fn list<'a>(values: impl Iterator<Item = &'a String>) -> String {
-    let entries = values
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<BTreeSet<_>>();
+    let entries = distinct_non_empty(values);
     if entries.is_empty() {
         return "- None recorded.\n".into();
     }
@@ -122,6 +198,20 @@ fn list<'a>(values: impl Iterator<Item = &'a String>) -> String {
     text
 }
 
+fn is_failure_outcome(outcome: &str) -> bool {
+    matches!(
+        outcome.trim().to_ascii_lowercase().as_str(),
+        "failed"
+            | "failure"
+            | "error"
+            | "aborted"
+            | "cancelled"
+            | "canceled"
+            | "timeout"
+            | "timed_out"
+    )
+}
+
 fn markdown(
     id: &str,
     tag: &str,
@@ -130,7 +220,11 @@ fn markdown(
     cards: &[CaseCard],
 ) -> String {
     let title = code(tag);
-    let repo = code(target_repo);
+    let repo_code = code(target_repo);
+    let case_count = cards.len();
+    let unique_repo_count = cards.iter().filter_map(repo).collect::<BTreeSet<_>>().len();
+    let verification_command_count =
+        distinct_non_empty(cards.iter().flat_map(|c| &c.verification_commands)).len();
     let evidence = cards
         .iter()
         .map(|card| format!("- `{}`", card.case_id))
@@ -148,7 +242,13 @@ fn markdown(
 
 - Proposal ID: `{id}`
 - Fix Ladder level: `{level:?}`
-- Target repo: {repo}
+- Target repo: {repo_code}
+
+## Signal Summary
+
+- Evidence cases: {case_count}
+- Unique repos: {unique_repo_count}
+- Recorded verification commands: {verification_command_count}
 
 ## Evidence case IDs
 
@@ -165,6 +265,13 @@ Confirm the cause of {title} against the evidence before changing the repository
 ## Proposed Change
 
 {proposed}
+
+## Replace or Retire First
+
+Before appending a new rule or hint, review existing rules for {repo_code}:
+- [ ] Check whether an existing rule, linter, or skill already covers {title} and can be tightened in place.
+- [ ] Retire or delete obsolete, conflicting, or duplicate guidance instead of stacking an extra rule on top.
+- [ ] Confirm the change belongs at `{level:?}` rather than a lower-maintenance layer on the Fix Ladder.
 
 ## What worked
 
@@ -183,12 +290,11 @@ Review the recorded commands before running any of them.
     )
 }
 
-/// Rechecks every evidence ID under the current scope before rendering the proposal.
-pub fn draft_proposal(
+fn load_verified_evidence<'a>(
     source: &dyn SearchableCardSource,
-    cluster: &FailureCluster,
+    cluster: &'a FailureCluster,
     filter: &ImproveFilter,
-) -> Result<ProposalDraft, ImproveError> {
+) -> Result<(&'a str, Vec<CaseCard>), ImproveError> {
     let scope = filter.cards(source)?;
     let tag = cluster.error_tag.trim();
     if tag.is_empty() || cluster.case_ids.is_empty() {
@@ -202,15 +308,111 @@ pub fn draft_proposal(
             "evidence does not support the selected tag".into(),
         ));
     }
-    let proposal_id = proposal_id(tag, &cards);
+    Ok((tag, cards))
+}
+
+fn build_draft(tag: &str, cards: &[CaseCard]) -> ProposalDraft {
+    let proposal_id = proposal_id(tag, cards);
     let fix_ladder_level = ladder(tag);
-    let target_repo = target(&cards);
-    let markdown = markdown(&proposal_id, tag, fix_ladder_level, &target_repo, &cards);
-    Ok(ProposalDraft {
+    let target_repo = target(cards);
+    let markdown = markdown(&proposal_id, tag, fix_ladder_level, &target_repo, cards);
+    ProposalDraft {
         proposal_id,
         error_tag: tag.into(),
         fix_ladder_level,
         target_repo,
         markdown,
-    })
+    }
+}
+
+/// Rechecks every evidence ID under the current scope before rendering the proposal.
+pub fn draft_proposal(
+    source: &dyn SearchableCardSource,
+    cluster: &FailureCluster,
+    filter: &ImproveFilter,
+) -> Result<ProposalDraft, ImproveError> {
+    let (tag, cards) = load_verified_evidence(source, cluster, filter)?;
+    Ok(build_draft(tag, &cards))
+}
+
+/// Evaluates a failure cluster against the anti-spam proposal gate using verified cards.
+pub fn evaluate_proposal_gate(
+    source: &dyn SearchableCardSource,
+    cluster: &FailureCluster,
+    filter: &ImproveFilter,
+    config: &ProposalGateConfig,
+) -> Result<ProposalDisposition, ImproveError> {
+    config.validate()?;
+    let (tag, cards) = load_verified_evidence(source, cluster, filter)?;
+    let case_ids: Vec<CaseId> = cards.iter().map(|card| card.case_id.clone()).collect();
+
+    if cards.len() < config.min_cases {
+        let (reason, detail) = if cards.len() == 1 {
+            (
+                NoChangeReason::SingleCaseNoise,
+                format!(
+                    "only 1 case supports tag `{tag}` (minimum required: {})",
+                    config.min_cases
+                ),
+            )
+        } else {
+            (
+                NoChangeReason::InsufficientCaseCount,
+                format!(
+                    "only {} cases support tag `{tag}` (minimum required: {})",
+                    cards.len(),
+                    config.min_cases
+                ),
+            )
+        };
+        return Ok(ProposalDisposition::NoChangeJustified(ProposalRejection {
+            error_tag: tag.into(),
+            case_ids,
+            reason,
+            detail,
+        }));
+    }
+
+    if config.strict {
+        let has_dead_ends = cards
+            .iter()
+            .any(|card| card.dead_ends.iter().any(|entry| !entry.trim().is_empty()));
+        let has_verification = cards.iter().any(|card| {
+            card.verification_commands
+                .iter()
+                .any(|entry| !entry.trim().is_empty())
+        });
+        let has_failure_outcome = cards.iter().any(|card| is_failure_outcome(&card.outcome));
+        if !has_dead_ends && !has_verification && !has_failure_outcome {
+            return Ok(ProposalDisposition::NoChangeJustified(ProposalRejection {
+                error_tag: tag.into(),
+                case_ids,
+                reason: NoChangeReason::NoActionableSignal,
+                detail: format!(
+                    "cluster `{tag}` has no recorded dead ends, verification commands, or failure outcomes"
+                ),
+            }));
+        }
+    }
+
+    Ok(ProposalDisposition::Draft(build_draft(tag, &cards)))
+}
+
+/// Evaluates a slice of failure clusters through the anti-spam proposal gate.
+pub fn draft_proposals_checked(
+    source: &dyn SearchableCardSource,
+    clusters: &[FailureCluster],
+    filter: &ImproveFilter,
+    config: &ProposalGateConfig,
+) -> Result<ProposalGateReport, ImproveError> {
+    config.validate()?;
+    filter.validate()?;
+    let mut report = ProposalGateReport::default();
+    for cluster in clusters {
+        match evaluate_proposal_gate(source, cluster, filter, config)? {
+            ProposalDisposition::Draft(draft) => report.proposals.push(draft),
+            ProposalDisposition::NoChangeJustified(rejection) => report.skipped.push(rejection),
+        }
+    }
+    Ok(report)
 }

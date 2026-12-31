@@ -127,15 +127,14 @@ pub(crate) fn toml_diagnostic(label: &str, raw: &str, error: &toml::de::Error) -
     let location = error
         .span()
         .and_then(|span| raw.get(..span.start))
-        .map(|prefix| {
+        .map_or_default(|prefix| {
             let line = prefix.lines().count().max(1) + usize::from(prefix.ends_with('\n'));
             let column = prefix
                 .rsplit('\n')
                 .next()
                 .map_or(1, |s| s.chars().count() + 1);
             format!(" at line {line}, column {column}")
-        })
-        .unwrap_or_default();
+        });
     // TOML's Display includes the source line and serde can quote input values in message().
     let message = error.message();
     let reason = if message.starts_with("invalid type") {
@@ -497,6 +496,22 @@ pub fn default_gemini_dir() -> PathBuf {
     default_home_dir().join(".gemini").join("tmp")
 }
 
+/// Default universal ACP session log directory (`~/.local/share/acp/sessions`).
+#[must_use]
+pub fn default_acp_dir() -> PathBuf {
+    default_home_dir()
+        .join(".local")
+        .join("share")
+        .join("acp")
+        .join("sessions")
+}
+
+/// Default Grok Build session directory (`~/.grok/sessions`).
+#[must_use]
+pub fn default_grok_dir() -> PathBuf {
+    default_home_dir().join(".grok").join("sessions")
+}
+
 /// Default Zed agent thread database for the current platform.
 #[must_use]
 pub fn default_zed_db() -> PathBuf {
@@ -531,4 +546,137 @@ pub fn default_zed_db() -> PathBuf {
             .join("threads")
             .join("threads.db")
     }
+}
+
+/// Default Pi coding agent sessions directory.
+#[must_use]
+pub fn default_pi_dir() -> PathBuf {
+    let non_empty_path = |var: &str| {
+        env::var_os(var)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| is_allowed_local_disk_path(dir))
+    };
+    if let Some(session_dir) = non_empty_path("PI_CODING_AGENT_SESSION_DIR") {
+        return session_dir;
+    }
+    if let Some(agent_dir) = non_empty_path("PI_CODING_AGENT_DIR") {
+        return agent_dir.join("sessions");
+    }
+    default_home_dir()
+        .join(".pi")
+        .join("agent")
+        .join("sessions")
+}
+
+/// Default Hermes agent SQLite state database.
+#[must_use]
+pub fn default_hermes_db() -> PathBuf {
+    if let Some(home) = env::var_os("HERMES_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| is_allowed_local_disk_path(dir))
+    {
+        return home.join("state.db");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| is_allowed_local_disk_path(dir))
+            .unwrap_or_else(|| default_home_dir().join("AppData").join("Local"))
+            .join("hermes")
+            .join("state.db")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        default_home_dir().join(".hermes").join("state.db")
+    }
+}
+
+fn explicit_env_dir(var: &str) -> Option<Result<PathBuf, String>> {
+    let raw = env::var_os(var).filter(|dir| !dir.is_empty())?;
+    let path = PathBuf::from(raw);
+    if !is_allowed_local_disk_path(&path) || docket_spec::has_parent_dir_segment(&path) {
+        return Some(Err(format!(
+            "{var} must be an absolute local-disk directory path without '..'"
+        )));
+    }
+    Some(Ok(path))
+}
+
+/// Explicit GitHub Copilot CLI session state directory from `DOCKET_COPILOT_DIR`, if set.
+pub(crate) fn env_copilot_dir() -> Option<Result<PathBuf, String>> {
+    explicit_env_dir("DOCKET_COPILOT_DIR")
+}
+
+/// Explicit Antigravity root directory from `DOCKET_AGY_DIR`, if set.
+pub(crate) fn env_agy_dir() -> Option<Result<PathBuf, String>> {
+    explicit_env_dir("DOCKET_AGY_DIR")
+}
+
+/// Explicit universal ACP session directory from `DOCKET_ACP_DIR`, if set.
+pub(crate) fn env_acp_dir() -> Option<Result<PathBuf, String>> {
+    explicit_env_dir("DOCKET_ACP_DIR")
+}
+
+/// Explicit Grok Build session directory from `DOCKET_GROK_DIR`, if set.
+pub(crate) fn env_grok_dir() -> Option<Result<PathBuf, String>> {
+    explicit_env_dir("DOCKET_GROK_DIR")
+}
+
+/// Default GitHub Copilot CLI session state directory (`~/.copilot/session-state`).
+#[must_use]
+pub fn default_copilot_dir() -> PathBuf {
+    default_home_dir().join(".copilot").join("session-state")
+}
+
+fn is_agy_root_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let has_brain = fs::symlink_metadata(dir.join("brain"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    let has_db = fs::symlink_metadata(dir.join("conversation_summaries.db"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+    has_brain || has_db
+}
+
+/// Default Antigravity session roots (standalone `~/.gemini/antigravity`
+/// plus T3-managed `~/.t3/userdata/providers/antigravity/*/antigravity-acp`).
+#[must_use]
+pub fn default_agy_dirs() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let home = default_home_dir();
+    let standalone = home.join(".gemini").join("antigravity");
+    if is_agy_root_dir(&standalone) {
+        roots.push(standalone);
+    }
+    let t3_providers = home
+        .join(".t3")
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
+    if fs::symlink_metadata(&t3_providers).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && let Ok(entries) = fs::read_dir(&t3_providers)
+    {
+        let mut t3_roots = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                let acp = path.join("antigravity-acp");
+                if is_agy_root_dir(&acp) {
+                    t3_roots.push(acp);
+                }
+            }
+        }
+        t3_roots.sort();
+        roots.extend(t3_roots);
+    }
+    roots
 }

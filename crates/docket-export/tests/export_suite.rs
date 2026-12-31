@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 mod atif_v2;
+mod audit_pack;
 mod provenance;
 mod rlvr;
 mod split;
@@ -725,7 +726,10 @@ fn check_json(path: &Path, format: ExportFormat) -> Result {
             assert_eq!(row["patch_hints"], json!(["use case-open"]));
             assert_eq!(row["error_tags"], json!(["timeout"]));
         }
-        ExportFormat::Parquet | ExportFormat::AtifV2Jsonl | ExportFormat::AtifV2TarZst => {
+        ExportFormat::Parquet
+        | ExportFormat::AtifV2Jsonl
+        | ExportFormat::AtifV2TarZst
+        | ExportFormat::AuditPack => {
             return Err(format!("unexpected format {format:?}").into());
         }
     }

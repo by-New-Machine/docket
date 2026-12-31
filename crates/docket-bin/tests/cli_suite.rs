@@ -1,4 +1,5 @@
 mod analysis;
+mod audit_pack;
 mod documentation;
 mod evidence;
 mod explorer;
@@ -50,6 +51,13 @@ impl CliFixture {
             .env("USERPROFILE", self.0.path())
             .env("LOCALAPPDATA", self.0.path().join("AppData").join("Local"))
             .env_remove("XDG_DATA_HOME")
+            .env_remove("PI_CODING_AGENT_SESSION_DIR")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("HERMES_HOME")
+            .env_remove("DOCKET_COPILOT_DIR")
+            .env_remove("DOCKET_AGY_DIR")
+            .env_remove("DOCKET_ACP_DIR")
+            .env_remove("DOCKET_GROK_DIR")
             .env("PATH", self.0.path())
             .args(["--vault-home", "home"]);
         command
@@ -171,11 +179,38 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
     documented(&docket_bin::Cli::command());
     for subcommand in ["discover", "sync", "collect", "doctor"] {
         let help = cli.run(&[subcommand, "--help"], 0)?;
-        assert!(help.contains("--gemini-dir") && help.contains("--zed-db"));
+        assert!(
+            help.contains("--gemini-dir")
+                && help.contains("--zed-db")
+                && help.contains("--pi-dir")
+                && help.contains("--hermes-db")
+                && help.contains("--copilot-dir")
+                && help.contains("--agy-dir")
+                && help.contains("--acp-dir")
+                && help.contains("--grok-dir")
+        );
         if matches!(subcommand, "discover" | "sync") {
-            assert!(help.contains("- gemini-cli:") && help.contains("- zed:"));
+            assert!(
+                help.contains("- gemini-cli:")
+                    && help.contains("- zed:")
+                    && help.contains("- pi:")
+                    && help.contains("- hermes:")
+                    && help.contains("- copilot:")
+                    && help.contains("- agy:")
+                    && help.contains("- acp:")
+                    && help.contains("- grok:")
+            );
         } else if subcommand == "collect" {
-            assert!(help.contains("--gemini-session") && help.contains("--zed-thread"));
+            assert!(
+                help.contains("--gemini-session")
+                    && help.contains("--zed-thread")
+                    && help.contains("--pi-session")
+                    && help.contains("--hermes-session")
+                    && help.contains("--copilot-session")
+                    && help.contains("--agy-session")
+                    && help.contains("--acp-session")
+                    && help.contains("--grok-session")
+            );
         }
     }
     for name in ["bash", "fish", "zsh", "elvish", "powershell"] {
@@ -186,8 +221,20 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                 "upload-and-verify",
                 "gemini-dir",
                 "zed-db",
+                "pi-dir",
+                "hermes-db",
                 "gemini-session",
                 "zed-thread",
+                "pi-session",
+                "hermes-session",
+                "copilot-dir",
+                "agy-dir",
+                "copilot-session",
+                "agy-session",
+                "acp-dir",
+                "grok-dir",
+                "acp-session",
+                "grok-session",
             ]
             .iter()
             .all(|flag| output.contains(flag)),

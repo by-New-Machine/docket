@@ -1,4 +1,7 @@
+mod acp_grok;
+mod copilot_agy;
 mod gemini_zed;
+mod pi_hermes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod plugin_boundary;
 

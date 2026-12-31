@@ -4,9 +4,10 @@ use chrono::{SecondsFormat, Utc};
 use clap::Args;
 use docket_adapters::hash::sha256_digest;
 use docket_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, OpenCodeAdapter,
-    PolicySessionTarget, SourceAdapter, StageOptions, T3Adapter, ZedAdapter,
-    find_heuristic_codex_match, link_sessions, stage_case,
+    AcpAdapter, AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter,
+    GeminiCliAdapter, GrokAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, PolicySessionTarget,
+    SourceAdapter, StageOptions, T3Adapter, ZedAdapter, find_heuristic_codex_match, link_sessions,
+    stage_case,
 };
 use docket_index::{
     DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexedEventInput,
@@ -28,7 +29,7 @@ mod tests;
 /// One native session and any optional classification overrides.
 #[derive(Debug, Args)]
 pub struct CollectArgs {
-    /// Collect a T3 thread and any linked Codex sessions.
+    /// Collect a T3 thread and any linked Codex, Antigravity, `OpenCode`, Grok Build or Claude Code sessions (override default stores with --codex-dir, --agy-dir, --opencode-db, --grok-dir, --claude-dir).
     #[arg(long)]
     pub t3_thread: Option<String>,
     /// Collect a Codex thread by native ID.
@@ -46,6 +47,24 @@ pub struct CollectArgs {
     /// Collect a Zed agent thread by native ID.
     #[arg(long)]
     pub zed_thread: Option<String>,
+    /// Collect a Pi coding agent session by native ID.
+    #[arg(long)]
+    pub pi_session: Option<String>,
+    /// Collect a Hermes agent session by native ID.
+    #[arg(long)]
+    pub hermes_session: Option<String>,
+    /// Collect a GitHub Copilot CLI session by native ID.
+    #[arg(long)]
+    pub copilot_session: Option<String>,
+    /// Collect an Antigravity session by native ID.
+    #[arg(long)]
+    pub agy_session: Option<String>,
+    /// Collect a universal ACP session by native ID.
+    #[arg(long)]
+    pub acp_session: Option<String>,
+    /// Collect a Grok Build session by native ID.
+    #[arg(long)]
+    pub grok_session: Option<String>,
     #[command(flatten)]
     pub plugin: super::discover_cmd::PluginArgs,
     /// Load this native session through the selected plugin.
@@ -71,12 +90,20 @@ enum SelectedSource<'a> {
     OpenCode(&'a str),
     GeminiCli(&'a str),
     Zed(&'a str),
+    Pi(&'a str),
+    Hermes(&'a str),
+    Copilot(&'a str),
+    Agy(&'a str),
+    Acp(&'a str),
+    Grok(&'a str),
     Plugin(&'a str),
 }
 
 fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)> {
     const SOURCE_FLAGS: &str = "--t3-thread, --codex-thread, --claude-session, --opencode-session, \
-                                --gemini-session, --zed-thread, or --plugin-*";
+                                --gemini-session, --zed-thread, --pi-session, --hermes-session, \
+                                --copilot-session, --agy-session, --acp-session, --grok-session, \
+                                or --plugin-*";
     let mut selected = None;
     for candidate in [
         args.t3_thread.as_deref().map(SelectedSource::T3),
@@ -89,6 +116,12 @@ fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)>
             .as_deref()
             .map(SelectedSource::GeminiCli),
         args.zed_thread.as_deref().map(SelectedSource::Zed),
+        args.pi_session.as_deref().map(SelectedSource::Pi),
+        args.hermes_session.as_deref().map(SelectedSource::Hermes),
+        args.copilot_session.as_deref().map(SelectedSource::Copilot),
+        args.agy_session.as_deref().map(SelectedSource::Agy),
+        args.acp_session.as_deref().map(SelectedSource::Acp),
+        args.grok_session.as_deref().map(SelectedSource::Grok),
     ]
     .into_iter()
     .flatten()
@@ -132,6 +165,25 @@ fn resolve_linked_case(
         SelectedSource::OpenCode(id) => (Box::new(OpenCodeAdapter::new(inputs.opencode_db())), id),
         SelectedSource::GeminiCli(id) => (Box::new(GeminiCliAdapter::new(inputs.gemini_dir())), id),
         SelectedSource::Zed(id) => (Box::new(ZedAdapter::new(inputs.zed_db())), id),
+        SelectedSource::Pi(id) => (Box::new(PiAdapter::new(inputs.pi_dir())), id),
+        SelectedSource::Hermes(id) => (Box::new(HermesAdapter::new(inputs.hermes_db())), id),
+        SelectedSource::Copilot(id) => {
+            let (dir, _) = inputs.resolve_copilot_dir().map_err(invalid_argument)?;
+            (Box::new(CopilotAdapter::new(dir)), id)
+        }
+        SelectedSource::Agy(id) => {
+            let (adapter, _) = inputs.resolve_agy_adapter().map_err(invalid_argument)?;
+            let adapter = adapter.unwrap_or_else(|| AgyAdapter::from_roots(Vec::new()));
+            (Box::new(adapter), id)
+        }
+        SelectedSource::Acp(id) => {
+            let (dir, _) = inputs.resolve_acp_dir().map_err(invalid_argument)?;
+            (Box::new(AcpAdapter::new(dir)), id)
+        }
+        SelectedSource::Grok(id) => {
+            let (dir, _) = inputs.resolve_grok_dir().map_err(invalid_argument)?;
+            (Box::new(GrokAdapter::new(dir)), id)
+        }
         SelectedSource::Plugin(session) => {
             (Box::new(args.plugin.adapter(paths, Vec::new())?), session)
         }
@@ -192,6 +244,44 @@ impl CollectError {
     }
 }
 
+fn linked_adapter_for_provider(
+    provider: &str,
+    inputs: &SourcePaths,
+) -> Result<Option<Box<dyn SourceAdapter>>, String> {
+    match provider {
+        "codex" => {
+            let dir = inputs.codex_dir();
+            Ok(
+                (inputs.codex_dir.is_some() || super::discover_cmd::codex_state(&dir))
+                    .then(|| Box::new(CodexAdapter::new(dir)) as Box<dyn SourceAdapter>),
+            )
+        }
+        "antigravity" | "agy" => inputs
+            .resolve_agy_adapter()
+            .map(|(adapter, _)| adapter.map(|a| Box::new(a) as Box<dyn SourceAdapter>)),
+        "opencode" => {
+            let db = inputs.opencode_db();
+            Ok(
+                (inputs.opencode_db.is_some() || super::discover_cmd::is_regular_file(&db))
+                    .then(|| Box::new(OpenCodeAdapter::new(db)) as Box<dyn SourceAdapter>),
+            )
+        }
+        "claude" | "claudeAgent" | "claude-code" => {
+            let dir = inputs.claude_dir();
+            Ok(
+                (inputs.claude_dir.is_some() || super::discover_cmd::is_regular_dir(&dir))
+                    .then(|| Box::new(ClaudeAdapter::new(dir)) as Box<dyn SourceAdapter>),
+            )
+        }
+        "grok" | "grok-build" => {
+            let (dir, explicit) = inputs.resolve_grok_dir()?;
+            Ok((explicit || super::discover_cmd::is_regular_dir(&dir))
+                .then(|| Box::new(GrokAdapter::new(dir)) as Box<dyn SourceAdapter>))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn load_linked_case(
     source: &dyn SourceAdapter,
     id: &str,
@@ -212,33 +302,45 @@ pub(super) fn load_linked_case(
         return link_sessions(session, Vec::new(), LinkConfidence::Exact)
             .map_err(|e| LoadCaseError::Fatal(e.to_string()));
     }
-    let codex = CodexAdapter::new(inputs.codex_dir());
     let mut linked_sessions = Vec::new();
+    let mut seen_linked = BTreeSet::new();
     let mut confidence = LinkConfidence::Exact;
     for (src, cid) in &session.linked_native_ids {
-        if src == "codex" {
-            match codex.load_session(cid) {
-                Ok(cs) => linked_sessions.push(cs),
-                Err(AdapterError::NotFound(_)) => {}
-                Err(AdapterError::MalformedRecord(_) | AdapterError::OversizedRecord(_))
-                    if skip_malformed_linked => {}
-                Err(e) => {
-                    return Err(LoadCaseError::Fatal(format!(
-                        "failed to load linked codex session: {}",
-                        super::discover_cmd::adapter_error(e)
-                    )));
+        let adapter = match linked_adapter_for_provider(src, inputs) {
+            Ok(Some(adapter)) => adapter,
+            Ok(None) => continue,
+            Err(msg) => {
+                return Err(LoadCaseError::Fatal(format!(
+                    "failed to load linked {src} session: {msg}"
+                )));
+            }
+        };
+        match adapter.load_session(cid) {
+            Ok(linked) => {
+                if seen_linked.insert((linked.source.clone(), linked.native_id.clone())) {
+                    linked_sessions.push(linked);
                 }
+            }
+            Err(AdapterError::NotFound(_)) => {}
+            Err(AdapterError::MalformedRecord(_) | AdapterError::OversizedRecord(_))
+                if skip_malformed_linked => {}
+            Err(e) => {
+                return Err(LoadCaseError::Fatal(format!(
+                    "failed to load linked {src} session: {}",
+                    super::discover_cmd::adapter_error(e)
+                )));
             }
         }
     }
-    if linked_sessions.is_empty()
-        && heuristic_link
-        && let Ok(summaries) = codex.list_summaries()
-        && let Some(matched_id) = find_heuristic_codex_match(&session, &summaries)
-        && let Ok(cs) = codex.load_session(&matched_id)
-    {
-        linked_sessions.push(cs);
-        confidence = LinkConfidence::Heuristic;
+    if linked_sessions.is_empty() && heuristic_link {
+        let codex = CodexAdapter::new(inputs.codex_dir());
+        if let Ok(summaries) = codex.list_summaries()
+            && let Some(matched_id) = find_heuristic_codex_match(&session, &summaries)
+            && let Ok(cs) = codex.load_session(&matched_id)
+        {
+            linked_sessions.push(cs);
+            confidence = LinkConfidence::Heuristic;
+        }
     }
     link_sessions(session, linked_sessions, confidence)
         .map_err(|e| LoadCaseError::Fatal(e.to_string()))

@@ -10,15 +10,21 @@ Start with the [synthetic walkthrough](../README.md#try-a-synthetic-session). Th
 
 | Source | Single session | Input override | What is captured |
 | --- | --- | --- | --- |
-| `t3` | `--t3-thread ID` | `--t3-db FILE`, `--codex-dir DIR` | T3 thread export and linked Codex rollouts when available |
+| `t3` | `--t3-thread ID` | `--t3-db FILE`, `--codex-dir DIR`, `--agy-dir DIR`, `--opencode-db FILE`, `--grok-dir DIR`, `--claude-dir DIR` | T3 thread export and linked Codex, Antigravity, OpenCode, Grok Build and Claude Code sessions when available |
 | `codex` | `--codex-thread ID` | `--codex-dir DIR` | Rollout from the Codex state directory, including compressed JSONL |
 | `claude` | `--claude-session ID` | `--claude-dir DIR` | Claude Code JSONL session |
 | `opencode` | `--opencode-session ID` | `--opencode-db FILE` | Session, messages and parts exported from SQLite |
 | `gemini-cli` | `--gemini-session ID` | `--gemini-dir DIR` | Gemini CLI JSONL or legacy JSON recording |
 | `zed` | `--zed-thread ID` | `--zed-db FILE` | Agent thread exported from the Zed database |
+| `pi` | `--pi-session ID` | `--pi-dir DIR` | Pi JSONL session tree (active branch) |
+| `hermes` | `--hermes-session ID` | `--hermes-db FILE` | Session and messages exported from Hermes SQLite |
+| `copilot` | `--copilot-session ID` | `--copilot-dir DIR` (`DOCKET_COPILOT_DIR`) | GitHub Copilot CLI session JSONL and workspace metadata |
+| `agy` | `--agy-session ID` | `--agy-dir DIR` (`DOCKET_AGY_DIR`) | Antigravity transcript JSONL and optional conversation summary index |
+| `acp` | `--acp-session ID` | `--acp-dir DIR` (`DOCKET_ACP_DIR`) | Universal ACP JSON-RPC 2.0 `session/update` JSONL stream |
+| `grok` | `--grok-session ID` | `--grok-dir DIR` (`DOCKET_GROK_DIR`) | Grok Build `updates.jsonl` stream with `summary.json` and `signals.json` metadata |
 | `plugin` | `--plugin-session ID` | `--plugin-bin PATH --plugin-name NAME`, repeatable `--plugin-input FILE` | The selected adapter's `load` response |
 
-The [default paths](../crates/docket-bin/src/paths.rs) come from the client layout. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked rollouts from your default Codex directory unless you set `--codex-dir DIR`. A recorded working directory can also lead to local Git configuration and a project policy.
+The [default paths](../crates/docket-bin/src/paths.rs) come from the client layout. Primary native adapters cover `t3` (with multi-provider linking), `agy`, `codex`, `opencode`, `grok`, `pi`, `copilot`, and `hermes`; migration and compatibility adapters cover `claude`, `gemini-cli`, and `zed`; `acp` and `plugin` cover the universal tail without adding format-specific maintenance overhead to core. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked sessions from your default Codex, Antigravity, OpenCode, Grok Build and Claude Code stores unless you set `--codex-dir DIR`, `--agy-dir DIR` (or `DOCKET_AGY_DIR`), `--opencode-db FILE`, `--grok-dir DIR` (or `DOCKET_GROK_DIR`) and `--claude-dir DIR`. Set `--copilot-dir DIR` (or `DOCKET_COPILOT_DIR`) and `--acp-dir DIR` (or `DOCKET_ACP_DIR`) to isolate Copilot and ACP discovery. A recorded working directory can also lead to local Git configuration and a project policy.
 
 Omitting `--source` can run plugins found on `PATH` alongside detected built-ins. An explicit built-in source avoids this. Plugins get no session files by default. Only an explicitly selected plugin can receive copies of your [chosen inputs](plugin-protocol.md#discovery-and-selection). Windows users should select a built-in source. A discovered plugin can cause an unfiltered command to fail there.
 
@@ -27,7 +33,7 @@ Omitting `--source` can run plugins found on `PATH` alongside detected built-ins
 Check the [vault home and backend](architecture.md#workstation-layout) first. Use a private, trusted directory and review [policies](privacy-and-data-rights.md#policy-files) before ingesting anything. Leave excluded or unauthorized work out of the input set. `client_nda` and `secret` keep a case out of ordinary search and export, but allow it to be archived. Restricted metadata can remain on disk.
 
 1. Run `docket init` for a new archive. Store recovery copies of **both** keys separately. `docket doctor` reports on local setup, policies and adapters.
-2. Run `docket collect --codex-thread THREAD_ID` for the session you chose. With no explicit rights classification the default is `own_private`. Normal private cases are searchable. Each explicit collection creates a revision even if the input is unchanged. For T3, native references can bring linked Codex sessions into the same case. `--heuristic-link` opts into a weaker match when no exact link loads.
+2. Run `docket collect --codex-thread THREAD_ID` for the session you chose. With no explicit rights classification the default is `own_private`. Normal private cases are searchable. Each explicit collection creates a revision even if the input is unchanged. For T3, native references can bring linked Codex, Antigravity, OpenCode, Grok Build and Claude Code sessions into the same case. `--heuristic-link` opts into a weaker match when no exact link loads.
 3. Copy the case ID and revision from the result. Run `docket upload-and-verify CASE_ID --revision 1` for revision 1. This writes to the configured primary vault, locally by default. The command checks the captured bytes and the encrypted manifest. Keep the staging copy until verification succeeds.
 4. Check `docket status` for verified versus total revisions. `docket list` includes restricted entries with masked titles by default. `docket search` browses only searchable cases.
 
@@ -77,6 +83,7 @@ Start with a single eligible case. Inspect its sanitized events and the resultin
 | `dpo` | JSON Lines | Goal, what worked and dead ends as candidate preference pairs. Either side blank skips the case |
 | `rlvr` | JSON Lines | Steps and a reward from a matching [independent assessment](task-evidence.md#supply-a-real-assessment) |
 | `swe-bench` | JSON Lines | Problem statement, repository, command and patch hints. A runnable benchmark still needs a patch, environment and tests |
+| `audit-pack` | JSON Lines | Privacy-safe per-case summary, metrics and bounded tool/error trace (`docket-audit-pack-v1`) verified against the encrypted manifest |
 
 Check your downstream reader against a sample. A source may label a session successful even when an event records an error. A DPO pair is derived from the card and has no implied human preference. The writers use cards and sanitized events, including any previews. Parquet includes `blob_ref`. SFT retains the preview without a separate reference field. No format expands offloaded blobs.
 
@@ -85,7 +92,7 @@ Check your downstream reader against a sample. A source may label a session succ
 - Choose a fresh file in a private directory. The [authorization rules](privacy-and-data-rights.md#export-authorization) require `--allow-rights` and an export grant. With no home policy file, `--allow-export` grants permission for that invocation. An existing home policy must explicitly allow export. A stored veto still wins.
 - Repeat `--case-id` to select cases, or filter by `--repo` and `--outcome`. `--limit` caps exported cases. Export selects each case's `latest_verified_revision` and checks its eligibility. It does not search older revisions for a match. There is no export flag to choose an older revision. Record the revision in the result when available and keep the selection criteria with the dataset.
 - Add `--json` to inspect `exported_cases`, `exported_events` and `skipped_cases`. Events processed and output rows can differ. Filters can omit cases from the report. An ineligible explicit ID can stop the export. For RLVR, `skipped_unassessed` counts cases lacking an independent verdict and can account for the entire selection. The [worked example](task-evidence.md#try-a-synthetic-case) shows an empty export and a verified negative example.
-- Add `--with-provenance` on `sft`, `dpo`, `rlvr`, `atif-v2-jsonl`, `atif-v2-tar-zst` or `parquet` to attach `content_origin` (`user`, `assistant`, `tool`, `system`, `mixed` or `unknown`), sorted deduplicated `sources` and `models`, `sensitivity`, and `training_eligibility` (`unknown` unless backed by a review file). `parquet` appends six columns (`content_origin`, `case_content_origin`, `training_eligibility`, `provider`, `terms_reference`, `models_json`), while `atif-v2-*` places `provenance` and per-step `content_origin` under `extensions["dev.docket"]`. `atif` and `swe-bench` reject provenance flags with exit status 2, and omitting both flags leaves output byte-for-byte unchanged.
+- Add `--with-provenance` on `sft`, `dpo`, `rlvr`, `atif-v2-jsonl`, `atif-v2-tar-zst`, `parquet` or `audit-pack` to attach `content_origin` (`user`, `assistant`, `tool`, `system`, `mixed` or `unknown`), sorted deduplicated `sources` and `models`, `sensitivity`, and `training_eligibility` (`unknown` unless backed by a review file). `parquet` appends six columns (`content_origin`, `case_content_origin`, `training_eligibility`, `provider`, `terms_reference`, `models_json`), while `atif-v2-*` places `provenance` and per-step `content_origin` under `extensions["dev.docket"]`. `atif` and `swe-bench` reject provenance flags with exit status 2, and omitting both flags leaves output byte-for-byte unchanged.
 - Add `--training-reviews FILE` (implies `--with-provenance`) to require an explicit `approved` record matching `(case_id, revision, manifest_sha256)` from a private `0600` JSONL file matching the [training review schema](../spec/schemas/training-review.schema.json). Missing, stale, `unknown` or `denied` revisions are skipped and counted in `skipped_unapproved` without consuming `--limit`. Docket never infers `provider` from client or model names. See [training-rights reviews](privacy-and-data-rights.md#export-authorization).
 
 ### Split training and evaluation data
@@ -101,7 +108,11 @@ With `--split`, the defaults are `--eval-ratio 0.1` and `--split-seed 0`. Use a 
 
 ## Analyze past work
 
-`docket improve cluster` groups searchable cases by recurring tags. The default minimum is two cases. Use `--repo` and `--allow-rights` to narrow the analysis. `improve propose` drafts possible fixes for a person to review. It does not edit your projects. `improve eval` measures how often training-set tags cover held-out cases. Coverage alone cannot show whether a proposed change saves time or prevents mistakes.
+`docket improve cluster` groups searchable cases by recurring tags. The default minimum is two cases. Use `--repo` and `--allow-rights` to narrow the analysis. `docket improve waste` scans authorized sanitized event streams in a single bounded pass to count rework loops, redundant file reads, and post-user-turn file re-edits without bypassing `policy.toml` or verified revisions. `docket improve skill-coverage` compares success and waste rates across detected `SKILL.md` / skill invocations against the archive baseline.
+
+`docket improve propose` drafts possible fixes for a person to review and enforces replace-over-append anti-spam gates (emitting `## Replace or Retire First`, `## Signal Summary`, and skipping low-signal clusters as `no_change_justified`; pass `--gate-report` with `--json` for structured skip reasons). It does not edit your projects. `docket improve eval` measures how often training-set tags cover held-out cases. Coverage alone cannot show whether a proposed change saves time or prevents mistakes.
+
+For manual or agent-assisted skill audits, run `docket skills get --audit` to print the bundled 4-rubric [skill audit guide](../skills/docket-audit/SKILL.md) (or `docket skills list` to list bundled guides).
 
 `docket --json improve costs` uses an offline [model snapshot](../crates/docket-improve/src/catalog/models_snapshot.json). Check `priced_cases` and `unpriced_cases` before interpreting the estimate. A missing price or token count can leave real usage unpriced. For example, the synthetic walkthrough reports one unpriced session. Use provider billing records for actual charges.
 

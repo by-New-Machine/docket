@@ -1,0 +1,46 @@
+name: Adapter request
+description: Propose a new read-only coding-agent adapter or plugin
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste real session transcripts, client databases, vault keys, bearer tokens, API keys, or private local paths. Public issues are never scraped into Docket training corpora; use synthetic examples only.
+
+        New adapters go through `ready-to-spec` (design and threat-model alignment) before receiving `ready-to-implement`. See `CONTRIBUTING.md` for details.
+  - type: input
+    id: agent_name
+    attributes:
+      label: Agent name and upstream repository/docs
+      description: Official name, link to the upstream repo, and storage/format documentation if available.
+      placeholder: "Example agent (https://github.com/org/agent)"
+    validations:
+      required: true
+  - type: textarea
+    id: storage_layout
+    attributes:
+      label: On-disk storage format and paths per OS
+      description: File formats (SQLite, JSONL, JSON, protobuf, etc.), schema highlights, and default locations on macOS, Linux, and Windows. Use placeholders like `$HOME` or `%LOCALAPPDATA%`.
+    validations:
+      required: true
+  - type: textarea
+    id: readonly_snapshot
+    attributes:
+      label: Read-only and snapshot requirements
+      description: Does the client hold live locks, use SQLite WAL, rewrite files in place, or require an immutable snapshot before reading? Note any concurrent-write hazards.
+    validations:
+      required: true
+  - type: textarea
+    id: privacy_redaction
+    attributes:
+      label: Redaction and privacy considerations
+      description: Where can secrets, credentials, client paths, repo remotes, or third-party data appear? Note any unusual encoding, escaping, or binary blobs.
+    validations:
+      required: true
+  - type: textarea
+    id: synthetic_fixture
+    attributes:
+      label: Synthetic fixture availability
+      description: Can a minimal, reproducible, non-identifying synthetic fixture be committed under `fixtures/` (no real user data, synthetic secret patterns assembled via `concat!`)?
+    validations:
+      required: true

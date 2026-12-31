@@ -246,12 +246,11 @@ fn push_opencode_tool_events(
                 .flatten()
                 .find(|value| !value.is_null() && value.as_str() != Some(""))
         })
-        .map(|value| {
+        .map_or_default(|value| {
             value
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_owned)
-        })
-        .unwrap_or_default();
+        });
     let failed = matches!(status, "error" | "failed");
     let terminal = (failed || status == "completed")
         && obj
@@ -458,12 +457,26 @@ fn push_opencode_part(part: &OcPartRow, actor: Actor, events: &mut Vec<RawAdapte
     }
 }
 
+impl OpenCodeAdapter {
+    fn ensure_regular_db_path(&self) -> Result<(), AdapterError> {
+        let meta = std::fs::symlink_metadata(&self.db_path)
+            .map_err(|e| AdapterError::SourceIo(format!("OpenCode database unreadable: {e}")))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(AdapterError::SourceIo(
+                "refusing symlink or non-regular OpenCode database".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl SourceAdapter for OpenCodeAdapter {
     fn source_name(&self) -> &'static str {
         "opencode"
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
+        self.ensure_regular_db_path()?;
         with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
             let columns = session_columns(conn)?;
             let fields = columns.projection(&["title", "directory", "time_updated"]);
@@ -490,6 +503,7 @@ impl SourceAdapter for OpenCodeAdapter {
     }
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
+        self.ensure_regular_db_path()?;
         let loaded = with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
             query_opencode_session(conn, native_id)
         })?;
@@ -560,6 +574,7 @@ impl SourceAdapter for OpenCodeAdapter {
                 raw_data: crate::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
+            extra_raw_artifacts: Vec::new(),
             events,
         })
     }

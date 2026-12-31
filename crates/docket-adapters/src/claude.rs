@@ -30,8 +30,21 @@ impl ClaudeAdapter {
 
     fn collect_jsonl_files(&self) -> Result<Vec<PathBuf>, AdapterError> {
         let mut files = Vec::new();
-        if !self.projects_dir.exists() {
-            return Ok(files);
+        match fs::symlink_metadata(&self.projects_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(AdapterError::SourceIo(
+                        "Claude projects directory must be a regular non-symlink directory"
+                            .to_owned(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(files),
+            Err(e) => {
+                return Err(AdapterError::SourceIo(format!(
+                    "stat claude dir failed: {e}"
+                )));
+            }
         }
         visit_jsonl(&self.projects_dir, &mut files)?;
         files.sort();
@@ -335,12 +348,11 @@ fn push_record(
         let content = rec
             .get("message")
             .map(|m| m.get("content").unwrap_or(m))
-            .map(|value| {
+            .map_or_default(|value| {
                 value
                     .as_str()
                     .map_or_else(|| value.to_string(), str::to_owned)
-            })
-            .unwrap_or_default();
+            });
         events.push(base_claude_event(
             format!("claude:{uuid}"),
             ts,
@@ -485,6 +497,7 @@ impl SourceAdapter for ClaudeAdapter {
                 raw_data: crate::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
+            extra_raw_artifacts: Vec::new(),
             events,
         })
     }

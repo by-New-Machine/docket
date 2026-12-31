@@ -9,9 +9,31 @@ Before making changes, read the [architecture guide](docs/architecture.md) and r
 
 ---
 
+## Issue and PR workflow
+
+Small bug fixes, documentation typos, and mechanical cleanup can go straight to a pull request. Non-trivial changes — new features, coding-agent adapters, schema or export changes, and anything touching key custody, redaction, or policy enforcement — follow a two-stage workflow:
+
+1. **`ready-to-spec`:** Open an issue using the matching form under [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/). Maintainers align on scope, threat model, storage/privacy implications, and compatibility constraints before implementation starts.
+2. **`ready-to-implement`:** Once the design and acceptance criteria are agreed, maintainers mark the issue `ready-to-implement`. Open pull requests against accepted specs rather than jumping straight to large unreviewed diffs.
+
+### AI-assisted contributions
+
+You may use LLMs or coding agents as local development tools, subject to these rules:
+
+- **Human accountability:** Only humans may appear as commit authors, co-authors, reviewers, or PR submitters. Do not add AI `Co-Authored-By:` trailers or bot accounts.
+- **Explainable diffs:** You must understand and be able to explain every changed line, invariant, and trade-off during review.
+- **Synthetic fixtures only:** Tests, logs, screenshots, and PR descriptions must contain only synthetic, non-identifying inputs (assemble synthetic secret patterns with `concat!`).
+- **No unverified drive-by LLM PRs:** Reproduce the problem, run the checks in [Verify the workspace](#verify-the-workspace), and review your own diff before submitting. Unverified, bulk-generated pull requests will be closed without review.
+
+## Community data and no-training guarantee
+
+Public issues, pull requests, and discussions in this repository are **never** scraped into Docket training corpora or evaluation datasets. Even so, contributors must never paste real session transcripts, client databases, vault keys, bearer tokens, API keys, private exports, or identifying local paths into public issues, pull requests, or discussions.
+
+---
+
 ## Prerequisites
 
-- **Rust 1.95 or newer** (Edition 2024; CI tests MSRV `1.95.0` and the pinned toolchain), Cargo, `rustfmt`, Clippy, and a native C toolchain / linker.
+- **Rust 1.101 or newer** (Edition 2024; CI tests MSRV `1.101.0` and the pinned toolchain), Cargo, `rustfmt`, Clippy, and a native C toolchain / linker.
 - For feature and binary isolation checks on Unix: Bash, `awk`, `nm`, and `strings`.
 - Optional local assurance tools used on security-sensitive changes: [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/), [`kani-verifier`](https://model-checking.github.io/kani/), [`cargo-mutants`](https://mutants.rs/), and [`cargo-insta`](https://insta.rs/).
 - The [workspace manifest](Cargo.toml) commits [`Cargo.lock`](Cargo.lock) — pass `--locked` on checks and builds.

@@ -258,7 +258,7 @@ impl CheckObserver {
     pub fn observe_legacy(&mut self, event: &EventSpan) {
         let basis = match event.source.as_str() {
             "codex" | "claude" | "opencode" | "gemini" | "gemini-cli" | "gemini_cli" | "zed"
-            | "t3" => CheckBasis::Unknown,
+            | "t3" | "pi" | "hermes" | "copilot" | "agy" | "acp" | "grok" => CheckBasis::Unknown,
             _ => CheckBasis::PluginExitCode,
         };
         self.observe(event, 0, basis);
