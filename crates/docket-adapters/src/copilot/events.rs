@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use docket_spec::{Actor, CheckBasis, EventType, HexDigest64};
@@ -6,6 +6,8 @@ use serde_json::{Map, Value, json};
 
 use crate::jsonl_stream::{event_memory_bytes, load_jsonl_stream, scan_jsonl_stream};
 use crate::{AdapterError, RawAdapterEvent, RawArtifactData, RolloutLimits, numeric_exit_code};
+
+const AUX_ENTRY_OVERHEAD: usize = 32;
 
 #[derive(Debug, Default)]
 pub(super) struct SessionMetaFromEvents {
@@ -35,6 +37,14 @@ pub(super) struct ParsedCopilotEvents {
 struct ToolCallSlot {
     event_index: usize,
     started: bool,
+    ambiguous: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitCodeResolution {
+    None,
+    Exact(i32),
+    Conflict,
 }
 
 fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -42,14 +52,6 @@ fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> 
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-fn push_unique_model(models: &mut Vec<String>, model: Option<&str>) {
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty())
-        && !models.iter().any(|existing| existing == m)
-    {
-        models.push(m.to_owned());
-    }
 }
 
 fn extract_text(val: Option<&Value>) -> String {
@@ -85,6 +87,25 @@ fn stringify_val(val: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(other) => serde_json::to_string(other).unwrap_or_default(),
     }
+}
+
+fn tool_args_agree(existing: &str, incoming_val: Option<&Value>, incoming_str: &str) -> bool {
+    if existing == incoming_str {
+        return true;
+    }
+    if let Ok(existing_json) = serde_json::from_str::<Value>(existing) {
+        if let Some(val) = incoming_val
+            && &existing_json == val
+        {
+            return true;
+        }
+        if let Ok(incoming_json) = serde_json::from_str::<Value>(incoming_str)
+            && existing_json == incoming_json
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn event_timestamp(record: &Map<String, Value>, data: &Map<String, Value>) -> String {
@@ -242,39 +263,57 @@ fn tool_complete_content(data: &Map<String, Value>) -> String {
     stringify_val(data.get("error").or_else(|| data.get("content")))
 }
 
-fn explicit_tool_exit_code(data: &Map<String, Value>) -> Option<i32> {
-    data.get("exitCode")
-        .or_else(|| data.get("exit_code"))
-        .and_then(numeric_exit_code)
-        .or_else(|| {
-            let res = data.get("result")?.as_object()?;
-            res.get("exitCode")
-                .or_else(|| res.get("exit_code"))
-                .and_then(numeric_exit_code)
-        })
+fn resolve_tool_exit_code(data: &Map<String, Value>) -> ExitCodeResolution {
+    let mut resolved: Option<i32> = None;
+    let res = data.get("result").and_then(Value::as_object);
+    let sources = [
+        data.get("exitCode"),
+        data.get("exit_code"),
+        res.and_then(|r| r.get("exitCode")),
+        res.and_then(|r| r.get("exit_code")),
+    ];
+    for val in sources.into_iter().flatten() {
+        if val.is_null() {
+            continue;
+        }
+        let Some(code) = numeric_exit_code(val) else {
+            return ExitCodeResolution::Conflict;
+        };
+        if let Some(prev) = resolved
+            && prev != code
+        {
+            return ExitCodeResolution::Conflict;
+        }
+        resolved = Some(code);
+    }
+    match resolved {
+        Some(code) => ExitCodeResolution::Exact(code),
+        None => ExitCodeResolution::None,
+    }
 }
 
-fn push_checked(
-    events: &mut Vec<RawAdapterEvent>,
-    event: RawAdapterEvent,
-    extracted_bytes: &mut u64,
-    limit: u64,
-) -> Result<(), AdapterError> {
-    *extracted_bytes = extracted_bytes.saturating_add(event_memory_bytes(&event));
-    if *extracted_bytes > limit {
-        return Err(AdapterError::OversizedRecord(format!(
-            "Copilot extracted events exceed {limit} byte limit"
-        )));
-    }
-    events.push(event);
-    Ok(())
+fn has_tool_error(data: &Map<String, Value>) -> bool {
+    let is_present = |v: &Value| {
+        !v.is_null()
+            && v.as_bool() != Some(false)
+            && v.as_str().map(str::trim) != Some("")
+            && !v.as_object().is_some_and(Map::is_empty)
+    };
+    data.get("error").is_some_and(is_present)
+        || data
+            .get("result")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("error"))
+            .is_some_and(is_present)
 }
 
 struct ParserState {
     events: Vec<RawAdapterEvent>,
     meta: SessionMetaFromEvents,
+    models: BTreeSet<String>,
     tool_calls: BTreeMap<String, ToolCallSlot>,
     extracted_bytes: u64,
+    aux_bytes: u64,
     max_extracted_bytes: u64,
 }
 
@@ -283,10 +322,72 @@ impl ParserState {
         Self {
             events: Vec::new(),
             meta: SessionMetaFromEvents::default(),
+            models: BTreeSet::new(),
             tool_calls: BTreeMap::new(),
             extracted_bytes: 0,
+            aux_bytes: 0,
             max_extracted_bytes,
         }
+    }
+
+    fn total_retained_bytes(&self) -> u64 {
+        self.extracted_bytes.saturating_add(self.aux_bytes)
+    }
+
+    fn check_memory_cap(&self) -> Result<(), AdapterError> {
+        if self.total_retained_bytes() > self.max_extracted_bytes {
+            return Err(AdapterError::OversizedRecord(format!(
+                "Copilot extracted events exceed {} byte limit",
+                self.max_extracted_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_aux(&mut self, bytes: u64) -> Result<(), AdapterError> {
+        self.aux_bytes = self.aux_bytes.saturating_add(bytes);
+        self.check_memory_cap()
+    }
+
+    fn push(&mut self, event: RawAdapterEvent) -> Result<(), AdapterError> {
+        self.extracted_bytes = self
+            .extracted_bytes
+            .saturating_add(event_memory_bytes(&event));
+        self.check_memory_cap()?;
+        self.events.push(event);
+        Ok(())
+    }
+
+    fn record_model(&mut self, model: Option<&str>) -> Result<(), AdapterError> {
+        let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if !self.models.contains(m) {
+            let delta = m
+                .len()
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(AUX_ENTRY_OVERHEAD) as u64;
+            self.charge_aux(delta)?;
+            self.models.insert(m.to_owned());
+        }
+        Ok(())
+    }
+
+    fn insert_tool_call_slot(
+        &mut self,
+        tc_id: String,
+        slot: ToolCallSlot,
+    ) -> Result<(), AdapterError> {
+        if !self.tool_calls.contains_key(&tc_id) {
+            let delta = tc_id
+                .len()
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(std::mem::size_of::<ToolCallSlot>())
+                .saturating_add(AUX_ENTRY_OVERHEAD) as u64;
+            self.charge_aux(delta)?;
+        }
+        self.tool_calls.insert(tc_id, slot);
+        Ok(())
     }
 
     fn process_line(&mut self, line_number: usize, line: &[u8]) -> Result<(), AdapterError> {
@@ -314,27 +415,20 @@ impl ParserState {
         match kind {
             "session.start" => record_session_start(data, &ts, &mut self.meta),
             "session.model_change" => {
-                push_unique_model(
-                    &mut self.meta.models,
+                self.record_model(
                     non_empty_str(data, "newModel").or_else(|| non_empty_str(data, "model")),
-                );
+                )?;
             }
             "system.message" => {
                 let text = extract_text(data.get("content"));
                 if !text.is_empty() {
-                    let ev = base_event(
+                    self.push(base_event(
                         format!("copilot:{event_id}"),
                         ts,
                         Actor::System,
                         EventType::Message,
                         text,
-                    );
-                    push_checked(
-                        &mut self.events,
-                        ev,
-                        &mut self.extracted_bytes,
-                        self.max_extracted_bytes,
-                    )?;
+                    ))?;
                 }
             }
             "user.message" => {
@@ -348,21 +442,16 @@ impl ParserState {
                 };
                 if !text.is_empty() {
                     if self.meta.first_user_text.is_none() {
+                        self.charge_aux(text.len() as u64)?;
                         self.meta.first_user_text = Some(text.clone());
                     }
-                    let ev = base_event(
+                    self.push(base_event(
                         format!("copilot:{event_id}"),
                         ts,
                         Actor::User,
                         EventType::Message,
                         text,
-                    );
-                    push_checked(
-                        &mut self.events,
-                        ev,
-                        &mut self.extracted_bytes,
-                        self.max_extracted_bytes,
-                    )?;
+                    ))?;
                 }
             }
             "assistant.message" => {
@@ -378,7 +467,7 @@ impl ParserState {
                 self.handle_skill_invoked(data, &event_id, &ts)?;
             }
             "session.shutdown" => {
-                self.handle_session_shutdown(data);
+                self.handle_session_shutdown(data)?;
             }
             _ => {}
         }
@@ -392,7 +481,7 @@ impl ParserState {
         ts: &str,
         duplicate: bool,
     ) -> Result<(), AdapterError> {
-        push_unique_model(&mut self.meta.models, non_empty_str(data, "model"));
+        self.record_model(non_empty_str(data, "model"))?;
         let content = extract_text(data.get("content"));
         let reasoning = non_empty_str(data, "reasoningText").map(str::to_owned);
         let output_tokens = data.get("outputTokens").and_then(Value::as_u64);
@@ -417,12 +506,7 @@ impl ParserState {
             ev.reasoning = reasoning;
             ev.tokens = output_tokens;
             tokens_attached = output_tokens.is_some();
-            push_checked(
-                &mut self.events,
-                ev,
-                &mut self.extracted_bytes,
-                self.max_extracted_bytes,
-            )?;
+            self.push(ev)?;
         }
 
         for (idx, req) in requests.iter().enumerate() {
@@ -437,6 +521,14 @@ impl ParserState {
                 .unwrap_or("tool")
                 .to_owned();
             let args = stringify_val(obj.get("arguments").or_else(|| obj.get("input")));
+            let mut call_ambiguous = duplicate;
+            if let Some(slot) = self.tool_calls.get_mut(&tc_id) {
+                slot.ambiguous = true;
+                call_ambiguous = true;
+                if let Some(existing) = self.events.get_mut(slot.event_index) {
+                    existing.check_basis = CheckBasis::Ambiguous;
+                }
+            }
             let mut ev = base_event(
                 format!("copilot:tool:{tc_id}"),
                 ts.to_owned(),
@@ -445,7 +537,7 @@ impl ParserState {
                 args,
             );
             ev.tool_name = Some(tool_name);
-            if duplicate {
+            if call_ambiguous {
                 ev.check_basis = CheckBasis::Ambiguous;
             }
             if !tokens_attached && output_tokens.is_some() {
@@ -453,16 +545,17 @@ impl ParserState {
                 tokens_attached = true;
             }
             let event_index = self.events.len();
-            push_checked(
-                &mut self.events,
-                ev,
-                &mut self.extracted_bytes,
-                self.max_extracted_bytes,
-            )?;
-            self.tool_calls.entry(tc_id).or_insert(ToolCallSlot {
-                event_index,
-                started: false,
-            });
+            self.push(ev)?;
+            if !self.tool_calls.contains_key(&tc_id) {
+                self.insert_tool_call_slot(
+                    tc_id,
+                    ToolCallSlot {
+                        event_index,
+                        started: false,
+                        ambiguous: call_ambiguous,
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -481,42 +574,46 @@ impl ParserState {
             .or_else(|| non_empty_str(data, "name"))
             .unwrap_or("tool")
             .to_owned();
-        let args = stringify_val(
-            data.get("arguments")
-                .or_else(|| data.get("input"))
-                .or_else(|| data.get("args")),
-        );
+        let raw_args_val = data
+            .get("arguments")
+            .or_else(|| data.get("input"))
+            .or_else(|| data.get("args"));
+        let args = stringify_val(raw_args_val);
 
-        if let Some(slot) = self.tool_calls.get_mut(&tc_id)
-            && !slot.started
-        {
+        if let Some(slot) = self.tool_calls.get_mut(&tc_id) {
+            let repeated_start = slot.started;
             slot.started = true;
             if let Some(existing) = self.events.get_mut(slot.event_index) {
-                let before = event_memory_bytes(existing);
-                if existing.raw_content.is_empty() && !args.is_empty() {
-                    existing.raw_content = args;
-                }
-                if existing.tool_name.as_deref().is_none_or(|n| n == "tool")
-                    && !tool_name.is_empty()
-                {
-                    existing.tool_name = Some(tool_name);
-                }
-                if existing.ts.is_empty() && !ts.is_empty() {
-                    ts.clone_into(&mut existing.ts);
-                }
-                if duplicate {
+                let name_disagrees = existing
+                    .tool_name
+                    .as_deref()
+                    .is_some_and(|n| n != "tool" && tool_name != "tool" && n != tool_name);
+                let args_disagree = !existing.raw_content.is_empty()
+                    && !args.is_empty()
+                    && !tool_args_agree(&existing.raw_content, raw_args_val, &args);
+                if repeated_start || name_disagrees || args_disagree || duplicate {
+                    slot.ambiguous = true;
                     existing.check_basis = CheckBasis::Ambiguous;
+                }
+                let before = event_memory_bytes(existing);
+                if !repeated_start {
+                    if existing.raw_content.is_empty() && !args.is_empty() {
+                        existing.raw_content = args;
+                    }
+                    if existing.tool_name.as_deref().is_none_or(|n| n == "tool")
+                        && !tool_name.is_empty()
+                    {
+                        existing.tool_name = Some(tool_name);
+                    }
+                    if existing.ts.is_empty() && !ts.is_empty() {
+                        ts.clone_into(&mut existing.ts);
+                    }
                 }
                 let after = event_memory_bytes(existing);
                 self.extracted_bytes = self
                     .extracted_bytes
                     .saturating_add(after.saturating_sub(before));
-                if self.extracted_bytes > self.max_extracted_bytes {
-                    return Err(AdapterError::OversizedRecord(format!(
-                        "Copilot extracted events exceed {} byte limit",
-                        self.max_extracted_bytes
-                    )));
-                }
+                self.check_memory_cap()?;
             }
             return Ok(());
         }
@@ -533,20 +630,15 @@ impl ParserState {
             ev.check_basis = CheckBasis::Ambiguous;
         }
         let event_index = self.events.len();
-        push_checked(
-            &mut self.events,
-            ev,
-            &mut self.extracted_bytes,
-            self.max_extracted_bytes,
-        )?;
-        self.tool_calls.insert(
+        self.push(ev)?;
+        self.insert_tool_call_slot(
             tc_id,
             ToolCallSlot {
                 event_index,
                 started: true,
+                ambiguous: duplicate,
             },
-        );
-        Ok(())
+        )
     }
 
     fn handle_tool_complete(
@@ -558,24 +650,32 @@ impl ParserState {
     ) -> Result<(), AdapterError> {
         let tc_id = non_empty_str(data, "toolCallId").or_else(|| non_empty_str(data, "id"));
         let success = data.get("success").and_then(Value::as_bool);
-        let explicit = explicit_tool_exit_code(data);
-        let (check_basis, exit_code) = if duplicate {
-            (CheckBasis::Ambiguous, None)
-        } else if let Some(code) = explicit {
-            let contradiction =
-                (success == Some(false) && code == 0) || (success == Some(true) && code != 0);
-            if contradiction {
+        let exit_res = resolve_tool_exit_code(data);
+        let has_error = has_tool_error(data);
+        let call_ambiguous =
+            tc_id.is_some_and(|id| self.tool_calls.get(id).is_some_and(|slot| slot.ambiguous));
+        let (check_basis, exit_code) =
+            if duplicate || call_ambiguous || matches!(exit_res, ExitCodeResolution::Conflict) {
                 (CheckBasis::Ambiguous, None)
+            } else if let ExitCodeResolution::Exact(code) = exit_res {
+                let contradiction = if code == 0 {
+                    success == Some(false) || has_error
+                } else {
+                    success == Some(true)
+                };
+                if contradiction {
+                    (CheckBasis::Ambiguous, None)
+                } else {
+                    (CheckBasis::ExitCode, Some(code))
+                }
+            } else if success.is_some() || has_error {
+                (CheckBasis::ToolStatus, None)
             } else {
-                (CheckBasis::ExitCode, Some(code))
-            }
-        } else if success.is_some() {
-            (CheckBasis::ToolStatus, None)
-        } else {
-            (CheckBasis::Unknown, None)
-        };
+                (CheckBasis::Unknown, None)
+            };
 
-        let event_type = if success == Some(false) || exit_code.is_some_and(|c| c != 0) {
+        let event_type = if success == Some(false) || has_error || exit_code.is_some_and(|c| c != 0)
+        {
             EventType::Error
         } else {
             EventType::ToolResult
@@ -601,12 +701,7 @@ impl ParserState {
             .get("durationMs")
             .or_else(|| data.get("duration_ms"))
             .and_then(Value::as_u64);
-        push_checked(
-            &mut self.events,
-            ev,
-            &mut self.extracted_bytes,
-            self.max_extracted_bytes,
-        )
+        self.push(ev)
     }
 
     fn handle_skill_invoked(
@@ -632,22 +727,16 @@ impl ParserState {
             content,
         );
         ev.tool_name = Some("skill".to_owned());
-        push_checked(
-            &mut self.events,
-            ev,
-            &mut self.extracted_bytes,
-            self.max_extracted_bytes,
-        )
+        self.push(ev)
     }
 
-    fn handle_session_shutdown(&mut self, data: &Map<String, Value>) {
-        push_unique_model(
-            &mut self.meta.models,
+    fn handle_session_shutdown(&mut self, data: &Map<String, Value>) -> Result<(), AdapterError> {
+        self.record_model(
             non_empty_str(data, "currentModel").or_else(|| non_empty_str(data, "model")),
-        );
+        )?;
         if let Some(metrics) = data.get("modelMetrics").and_then(Value::as_object) {
             for model in metrics.keys() {
-                push_unique_model(&mut self.meta.models, Some(model.as_str()));
+                self.record_model(Some(model.as_str()))?;
             }
         }
         if let Some(tokens) = sum_token_details(data) {
@@ -656,9 +745,11 @@ impl ParserState {
         if let Some(dur) = data.get("totalApiDurationMs").and_then(Value::as_u64) {
             self.meta.shutdown_duration_ms = Some(dur);
         }
+        Ok(())
     }
 
     fn finalize(mut self) -> (Vec<RawAdapterEvent>, SessionMetaFromEvents) {
+        self.meta.models = self.models.into_iter().collect();
         if self.events.iter().all(|e| e.tokens.is_none())
             && let Some(tokens) = self.meta.shutdown_tokens
             && let Some(event) = self

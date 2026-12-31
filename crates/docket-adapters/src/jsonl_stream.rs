@@ -12,11 +12,26 @@ use crate::{
     AdapterError, RawAdapterEvent, RawArtifactData, RolloutLimits, open_regular_source_file,
 };
 
+fn is_windows_reserved_name(id: &str) -> bool {
+    let stem = id.split('.').next().unwrap_or(id);
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+}
+
 pub(crate) fn valid_native_id(id: &str) -> bool {
-    !id.trim().is_empty()
-        && !id.contains(['/', '\\', '\0'])
+    !id.is_empty()
+        && id.len() <= 255
+        && id.trim() == id
+        && !id.chars().any(char::is_control)
+        && !id.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         && id != "."
         && id != ".."
+        && !id.ends_with(['.', ' '])
+        && !is_windows_reserved_name(id)
         && SafeFilename::parse(id).is_ok()
 }
 

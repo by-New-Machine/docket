@@ -8,8 +8,26 @@ use super::{ExcludedPaths, MAX_PATH_DEPTH};
 #[derive(Clone, Copy)]
 enum Field {
     Path,
+    Directory,
     Command,
     Other,
+}
+
+fn classify_field(key: &str) -> Field {
+    match key.to_ascii_lowercase().as_str() {
+        "path" | "paths" | "file_path" | "filepath" | "file" | "files" | "target"
+        | "target_file" | "targetfile" | "target_path" | "targetpath" | "filename"
+        | "file_name" | "old_path" | "oldpath" | "new_path" | "newpath" | "absolute_path"
+        | "absolutepath" | "source_path" | "sourcepath" | "dest_path" | "destpath"
+        | "destination_path" | "destinationpath" | "script_path" | "scriptpath" | "uri"
+        | "uris" | "file_uri" | "fileuri" => Field::Path,
+        "directory_path" | "directorypath" | "directory" | "dir" | "search_path" | "searchpath"
+        | "search_directory" | "searchdirectory" | "cwd" | "workdir" | "working_directory"
+        | "workingdirectory" => Field::Directory,
+        "cmd" | "command" | "command_line" | "commandline" | "argv" | "args" | "arguments"
+        | "input" | "script" => Field::Command,
+        _ => Field::Other,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -69,12 +87,7 @@ impl<'de> Visitor<'de> for Probe<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
         let mut found = false;
         while let Some(key) = map.next_key::<String>()? {
-            let field = match key.as_str() {
-                "path" | "paths" | "file_path" | "filePath" | "file" | "files" | "target"
-                | "filename" | "fileName" | "old_path" | "new_path" => Field::Path,
-                "cmd" | "command" | "argv" | "args" | "arguments" | "input" => Field::Command,
-                _ => Field::Other,
-            };
+            let field = classify_field(&key);
             found |= map.next_value_seed(Self { field, ..self })?;
         }
         Ok(found)
@@ -91,6 +104,7 @@ impl<'de> Visitor<'de> for Probe<'_> {
     fn visit_str<E>(self, text: &str) -> Result<bool, E> {
         let matched = match self.field {
             Field::Path => self.rules.path_matches(text, self.cwd),
+            Field::Directory => self.rules.dir_matches(text, self.cwd),
             Field::Command => self.rules.command_matches(text, self.cwd),
             Field::Other => false,
         };

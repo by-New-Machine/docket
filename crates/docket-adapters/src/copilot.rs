@@ -49,7 +49,6 @@ impl CopilotAdapter {
 struct SessionFiles {
     events_path: PathBuf,
     workspace_path: Option<PathBuf>,
-    modern: bool,
 }
 
 fn check_root_dir(root: &Path) -> Result<bool, AdapterError> {
@@ -67,6 +66,58 @@ fn check_root_dir(root: &Path) -> Result<bool, AdapterError> {
             "stat Copilot session directory failed: {e}"
         ))),
     }
+}
+
+fn validate_local_disk_cwd(raw: &str) -> Result<PathBuf, AdapterError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AdapterError::MalformedRecord(
+            "invalid Copilot working directory path".to_owned(),
+        ));
+    }
+    if cfg!(windows) && docket_spec::has_ntfs_ads(trimmed) {
+        return Err(AdapterError::MalformedRecord(
+            "invalid Copilot working directory path".to_owned(),
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !docket_spec::is_allowed_local_disk_path(&path) || docket_spec::has_parent_dir_segment(&path)
+    {
+        return Err(AdapterError::MalformedRecord(
+            "invalid Copilot working directory path".to_owned(),
+        ));
+    }
+    Ok(path)
+}
+
+fn resolve_cwd_candidates(
+    ws: Option<&WorkspaceMeta>,
+    ev: &SessionMetaFromEvents,
+    strict: bool,
+) -> Result<Option<PathBuf>, AdapterError> {
+    let candidates = [
+        ws.and_then(|w| w.cwd.as_deref()),
+        ws.and_then(|w| w.git_root.as_deref()),
+        ev.cwd.as_deref(),
+        ev.git_root.as_deref(),
+    ];
+    let mut selected = None;
+    for raw in candidates.into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match validate_local_disk_cwd(trimmed) {
+            Ok(path) => {
+                if selected.is_none() {
+                    selected = Some(path);
+                }
+            }
+            Err(err) if strict => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok(selected)
 }
 
 fn normalize_copilot_repo(repository: Option<&str>, host_type: Option<&str>) -> Option<String> {
@@ -102,24 +153,22 @@ fn normalize_copilot_repo(repository: Option<&str>, host_type: Option<&str>) -> 
     })
 }
 
+struct ResolvedCopilotMeta {
+    title: String,
+    cwd: Option<PathBuf>,
+    repo_id: Option<String>,
+    branch: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
 fn resolve_metadata(
     native_id: &str,
     ws: Option<&WorkspaceMeta>,
     ev: &SessionMetaFromEvents,
-) -> (
-    String,
-    Option<PathBuf>,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
-) {
-    let cwd = ws
-        .and_then(|w| w.cwd.as_deref().or(w.git_root.as_deref()))
-        .or(ev.cwd.as_deref())
-        .or(ev.git_root.as_deref())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    strict_cwd: bool,
+) -> Result<ResolvedCopilotMeta, AdapterError> {
+    let cwd = resolve_cwd_candidates(ws, ev, strict_cwd)?;
     let branch = ws
         .and_then(|w| w.branch.as_deref())
         .or(ev.branch.as_deref())
@@ -153,7 +202,31 @@ fn resolve_metadata(
                 .map(|s| truncate_chars(s, 160))
         })
         .unwrap_or_else(|| native_id.to_owned());
-    (title, cwd, repo_id, branch, created_at, updated_at)
+    Ok(ResolvedCopilotMeta {
+        title,
+        cwd,
+        repo_id,
+        branch,
+        created_at,
+        updated_at,
+    })
+}
+
+fn check_optional_workspace_path(ws_path: &Path) -> Result<(), AdapterError> {
+    match fs::symlink_metadata(ws_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(AdapterError::SourceIo(
+                    "refusing symlink or non-regular Copilot workspace.yaml".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(AdapterError::SourceIo(format!(
+            "stat Copilot workspace.yaml failed: {e}"
+        ))),
+    }
 }
 
 fn collect_session_files(root: &Path) -> Result<BTreeMap<String, SessionFiles>, AdapterError> {
@@ -186,12 +259,14 @@ fn collect_session_files(root: &Path) -> Result<BTreeMap<String, SessionFiles>, 
                 continue;
             }
             let ws_path = path.join("workspace.yaml");
+            if check_optional_workspace_path(&ws_path).is_err() {
+                continue;
+            }
             found.insert(
                 id,
                 SessionFiles {
                     events_path,
                     workspace_path: Some(ws_path),
-                    modern: true,
                 },
             );
         } else if meta.is_file()
@@ -204,7 +279,6 @@ fn collect_session_files(root: &Path) -> Result<BTreeMap<String, SessionFiles>, 
                 .or_insert_with(|| SessionFiles {
                     events_path: path,
                     workspace_path: None,
-                    modern: false,
                 });
         }
     }
@@ -223,22 +297,40 @@ fn locate_session_files(root: &Path, native_id: &str) -> Result<SessionFiles, Ad
         )));
     }
 
+    let mut modern_rejected: Option<AdapterError> = None;
     let modern_dir = root.join(native_id);
     match fs::symlink_metadata(&modern_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(AdapterError::SourceIo(
+                modern_rejected = Some(AdapterError::SourceIo(
                     "refusing symlink Copilot session directory".to_owned(),
                 ));
-            }
-            if meta.is_dir() {
+            } else if meta.is_dir() {
                 let events_path = modern_dir.join("events.jsonl");
-                if fs::symlink_metadata(&events_path).is_ok() {
-                    return Ok(SessionFiles {
-                        events_path,
-                        workspace_path: Some(modern_dir.join("workspace.yaml")),
-                        modern: true,
-                    });
+                match fs::symlink_metadata(&events_path) {
+                    Ok(ev_meta) => {
+                        if ev_meta.file_type().is_symlink() || !ev_meta.is_file() {
+                            modern_rejected = Some(AdapterError::SourceIo(
+                                "refusing symlink or non-regular Copilot events.jsonl".to_owned(),
+                            ));
+                        } else {
+                            let ws_path = modern_dir.join("workspace.yaml");
+                            if let Err(err) = check_optional_workspace_path(&ws_path) {
+                                modern_rejected = Some(err);
+                            } else {
+                                return Ok(SessionFiles {
+                                    events_path,
+                                    workspace_path: Some(ws_path),
+                                });
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        modern_rejected = Some(AdapterError::SourceIo(format!(
+                            "stat Copilot events.jsonl failed: {e}"
+                        )));
+                    }
                 }
             }
         }
@@ -261,12 +353,16 @@ fn locate_session_files(root: &Path, native_id: &str) -> Result<SessionFiles, Ad
             Ok(SessionFiles {
                 events_path: legacy_path,
                 workspace_path: None,
-                modern: false,
             })
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(AdapterError::NotFound(format!(
-            "Copilot session not found: {native_id}"
-        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(err) = modern_rejected {
+                return Err(err);
+            }
+            Err(AdapterError::NotFound(format!(
+                "Copilot session not found: {native_id}"
+            )))
+        }
         Err(e) => Err(AdapterError::SourceIo(format!(
             "stat Copilot session failed: {e}"
         ))),
@@ -288,7 +384,9 @@ impl SourceAdapter for CopilotAdapter {
             let ws = match files.workspace_path.as_deref() {
                 Some(path) => match workspace::load_optional(path) {
                     Ok(ws) => ws,
-                    Err(_) if files.modern => None,
+                    Err(AdapterError::OversizedRecord(_) | AdapterError::MalformedRecord(_)) => {
+                        None
+                    }
                     Err(e) => return Err(e),
                 },
                 None => None,
@@ -298,15 +396,14 @@ impl SourceAdapter for CopilotAdapter {
                 Err(AdapterError::OversizedRecord(_)) => SessionMetaFromEvents::default(),
                 Err(e) => return Err(e),
             };
-            let (title, cwd, repo_id, _, _, updated_at) =
-                resolve_metadata(&native_id, ws.as_ref(), &ev_meta);
+            let meta = resolve_metadata(&native_id, ws.as_ref(), &ev_meta, false)?;
             sessions.push(DiscoveredSession {
                 source: SOURCE.to_owned(),
                 native_id,
-                title,
-                cwd,
-                repo_id,
-                updated_at,
+                title: meta.title,
+                cwd: meta.cwd,
+                repo_id: meta.repo_id,
+                updated_at: meta.updated_at,
             });
         }
         sessions.sort_by(|a, b| {
@@ -323,8 +420,7 @@ impl SourceAdapter for CopilotAdapter {
             None => None,
         };
         let parsed = load_events_file(&files.events_path, self.limits)?;
-        let (title, cwd, repo_id, branch, created_at, updated_at) =
-            resolve_metadata(native_id, ws.as_ref(), &parsed.meta);
+        let meta = resolve_metadata(native_id, ws.as_ref(), &parsed.meta, true)?;
         let first_user_text = parsed.meta.first_user_text.unwrap_or_default();
         let raw_filename =
             SafeFilename::parse(format!("copilot_{}.jsonl", safe_id_part(native_id)))?;
@@ -333,14 +429,14 @@ impl SourceAdapter for CopilotAdapter {
         Ok(SourceSession {
             source: SOURCE.to_owned(),
             native_id: native_id.to_owned(),
-            title,
-            cwd,
-            repo_id,
-            branch,
+            title: meta.title,
+            cwd: meta.cwd,
+            repo_id: meta.repo_id,
+            branch: meta.branch,
             base_commit: parsed.meta.base_commit,
             final_commit: parsed.meta.head_commit,
-            created_at,
-            updated_at,
+            created_at: meta.created_at,
+            updated_at: meta.updated_at,
             models: parsed.meta.models,
             linked_native_ids: Vec::new(),
             parent_session_id: None,

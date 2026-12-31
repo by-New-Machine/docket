@@ -29,14 +29,14 @@ fn write_modern_session(
     Ok(())
 }
 
-fn modern_fixture_lines() -> Vec<String> {
+fn modern_fixture_lines(fallback_dir: &Path) -> Vec<String> {
     let mut lines = vec![
         json!({
             "type": "session.start", "id": "ev-start", "timestamp": "2026-03-10T10:00:00Z",
             "data": {
                 "sessionId": "sess-modern-1", "startTime": "2026-03-10T10:00:00Z",
                 "context": {
-                    "cwd": "/workspace/fallback", "gitRoot": "/workspace/fallback",
+                    "cwd": fallback_dir, "gitRoot": fallback_dir,
                     "branch": "main", "baseCommit": "1111111", "headCommit": "2222222",
                     "repository": "acme/fallback"
                 }
@@ -134,14 +134,24 @@ fn modern_fixture_tool_and_shutdown_lines() -> Vec<String> {
 fn copilot_modern_layout_parses_workspace_yaml_events_skills_and_watermark_parity() -> TestResult {
     let tmp = TempDir::new()?;
     let root = tmp.path().join("session-state");
+    let demo_dir = tmp.path().join("demo app");
+    let fallback_dir = tmp.path().join("fallback");
     fs::create_dir_all(&root)?;
+    fs::create_dir_all(&demo_dir)?;
+    fs::create_dir_all(&fallback_dir)?;
+    let demo_double = demo_dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace(' ', "\\x20");
+    let demo_single = demo_dir.to_string_lossy().replace('\'', "''");
 
-    let workspace = "\
+    let workspace = format!(
+        "\
 ---
 # leading comment
 id: 'sess-modern-1'
-cwd: \"/workspace/demo\\x20app\" # inline comment
-git_root: '/workspace/demo app'
+cwd: \"{demo_double}\" # inline comment
+git_root: '{demo_single}'
 repository: acme/demo-repo # trailing comment
 host_type: github
 branch: 'feat/it''s-ready'
@@ -157,10 +167,11 @@ null_key: ~
 block_scalar: |
   indented block text
 ...
-";
+"
+    );
 
-    let lines = modern_fixture_lines();
-    write_modern_session(&root, "sess-modern-1", Some(workspace), &lines)?;
+    let lines = modern_fixture_lines(&fallback_dir);
+    write_modern_session(&root, "sess-modern-1", Some(&workspace), &lines)?;
 
     let adapter = CopilotAdapter::new(root);
     assert_eq!(adapter.source_name(), "copilot");
@@ -171,7 +182,7 @@ block_scalar: |
     assert_eq!(item.source, "copilot");
     assert_eq!(item.native_id, "sess-modern-1");
     assert_eq!(item.title, "Fix \"quoted\" build\nstep");
-    assert_eq!(item.cwd.as_deref(), Some(Path::new("/workspace/demo app")));
+    assert_eq!(item.cwd.as_deref(), Some(demo_dir.as_path()));
     assert_eq!(item.repo_id.as_deref(), Some("github.com/acme/demo-repo"));
     assert_eq!(item.updated_at, "2026-03-10T10:06:00Z");
 
@@ -417,14 +428,286 @@ fn copilot_enforces_chunking_size_limits_and_path_traversal_rejection() -> TestR
         .ok_or("expected oversized workspace.yaml error")?;
     assert!(matches!(ws_err, AdapterError::OversizedRecord(_)));
 
-    // Path traversal IDs rejected
+    // Path traversal, control-char, drive-prefix, ADS and reserved DOS IDs rejected
     let adapter = CopilotAdapter::new(root);
-    for bad_id in ["../outside", "a/b", "..", ".", "foo\\bar", ""] {
+    for bad_id in [
+        "../outside",
+        "a/b",
+        "..",
+        ".",
+        "foo\\bar",
+        "",
+        " ",
+        "D:outside",
+        "sess:stream",
+        "sess\nfake",
+        "sess\x1b[31m",
+        "CON",
+        "NUL.jsonl",
+        "trailing.",
+    ] {
         let err = adapter
             .load_session(bad_id)
             .err()
             .ok_or("expected traversal rejection")?;
-        assert!(matches!(err, AdapterError::NotFound(_)));
+        assert!(
+            matches!(err, AdapterError::NotFound(_)),
+            "expected NotFound for bad_id={bad_id:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn copilot_rejects_unsafe_cwd_and_git_root_and_yaml_trailing_garbage() -> TestResult {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("session-state");
+    let valid_repo = tmp.path().join("nda-repo");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&valid_repo)?;
+
+    let valid_events = vec![
+        json!({
+            "type": "session.start",
+            "timestamp": "2026-03-15T10:00:00Z",
+            "data": { "context": { "cwd": valid_repo } }
+        })
+        .to_string(),
+        json!({
+            "type": "user.message",
+            "timestamp": "2026-03-15T10:00:01Z",
+            "data": { "content": "Check policy" }
+        })
+        .to_string(),
+    ];
+
+    let valid_repo_yaml = valid_repo.to_string_lossy().replace('\\', "\\\\");
+    let dotdot_abs = format!("{valid_repo_yaml}/sub/../..");
+    let ctrl_char = format!("{valid_repo_yaml}\\nfake");
+    let bad_paths = [
+        ("rel-dot", "."),
+        ("rel-parent", "../nda-repo"),
+        ("unc-path", "//remote/share"),
+        ("dotdot-abs", dotdot_abs.as_str()),
+        ("ctrl-char", ctrl_char.as_str()),
+    ];
+    for (id, bad_cwd) in bad_paths {
+        let ws = format!("id: {id}\ncwd: \"{bad_cwd}\"\n");
+        write_modern_session(&root, id, Some(&ws), &valid_events)?;
+    }
+
+    // Invalid cwd in session.start (no workspace.yaml) must also fail closed
+    write_modern_session(
+        &root,
+        "bad-start-cwd",
+        None,
+        &[json!({
+            "type": "session.start",
+            "timestamp": "2026-03-15T10:00:00Z",
+            "data": { "context": { "cwd": "../escape", "gitRoot": valid_repo } }
+        })
+        .to_string()],
+    )?;
+
+    // Low #2: trailing garbage after closing quote rejected, valid inline comment accepted
+    let garbage_ws = format!(
+        "id: quoted-garbage\ncwd: \"{}\"\nbranch: \"main\" trailing_garbage\nname: 'ignored' extra\n",
+        valid_repo.to_string_lossy().replace('\\', "\\\\")
+    );
+    write_modern_session(&root, "quoted-garbage", Some(&garbage_ws), &valid_events)?;
+
+    let adapter = CopilotAdapter::new(root);
+    let discovered = adapter.discover()?;
+    // Invalid ws.cwd must NOT shadow valid ev.cwd during discovery
+    let rel_item = discovered
+        .iter()
+        .find(|s| s.native_id == "rel-dot")
+        .ok_or("missing rel-dot")?;
+    assert_eq!(rel_item.cwd.as_deref(), Some(valid_repo.as_path()));
+
+    // load_session fails closed with MalformedRecord on any invalid explicit cwd/git_root
+    for id in [
+        "rel-dot",
+        "rel-parent",
+        "unc-path",
+        "dotdot-abs",
+        "ctrl-char",
+        "bad-start-cwd",
+    ] {
+        let err = adapter
+            .load_session(id)
+            .err()
+            .ok_or("expected MalformedRecord")?;
+        assert!(
+            matches!(err, AdapterError::MalformedRecord(_)),
+            "expected MalformedRecord for {id}, got {err:?}"
+        );
+    }
+
+    let qg = adapter.load_session("quoted-garbage")?;
+    assert_eq!(qg.branch, None);
+    assert_eq!(qg.title, "Check policy");
+    Ok(())
+}
+
+#[test]
+fn copilot_rejects_discordant_and_repeated_tool_starts_and_conflicting_exits() -> TestResult {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("session-state");
+    fs::create_dir_all(&root)?;
+
+    let lines = vec![
+        // 1. Discordant arguments between assistant.message and tool.execution_start
+        json!({
+            "type": "assistant.message", "id": "a1", "timestamp": "2026-03-16T08:00:00Z",
+            "data": {
+                "toolRequests": [{ "toolCallId": "tc-args", "name": "bash", "arguments": { "command": "cargo test" } }]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "tool.execution_start", "timestamp": "2026-03-16T08:00:01Z",
+            "data": { "toolCallId": "tc-args", "toolName": "bash", "arguments": { "command": "true" } }
+        })
+        .to_string(),
+        json!({
+            "type": "tool.execution_complete", "timestamp": "2026-03-16T08:00:02Z",
+            "data": { "toolCallId": "tc-args", "success": true, "exitCode": 0 }
+        })
+        .to_string(),
+        // 1b. Discordant toolName between assistant.message and tool.execution_start
+        json!({
+            "type": "assistant.message", "id": "a2", "timestamp": "2026-03-16T08:00:02Z",
+            "data": {
+                "toolRequests": [{ "toolCallId": "tc-name", "name": "bash", "arguments": { "command": "cargo test" } }]
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "tool.execution_start", "timestamp": "2026-03-16T08:00:02Z",
+            "data": { "toolCallId": "tc-name", "toolName": "view", "arguments": { "command": "cargo test" } }
+        })
+        .to_string(),
+        json!({
+            "type": "tool.execution_complete", "timestamp": "2026-03-16T08:00:02Z",
+            "data": { "toolCallId": "tc-name", "success": true, "exitCode": 0 }
+        })
+        .to_string(),
+        // 2. Repeated tool.execution_start with same toolCallId must not emit duplicate spans
+        json!({
+            "type": "tool.execution_start", "timestamp": "2026-03-16T08:00:03Z",
+            "data": { "toolCallId": "tc-rep", "toolName": "bash", "arguments": { "command": "cargo test" } }
+        })
+        .to_string(),
+        json!({
+            "type": "tool.execution_start", "timestamp": "2026-03-16T08:00:04Z",
+            "data": { "toolCallId": "tc-rep", "toolName": "bash", "arguments": { "command": "cargo test" } }
+        })
+        .to_string(),
+        json!({
+            "type": "tool.execution_complete", "timestamp": "2026-03-16T08:00:05Z",
+            "data": { "toolCallId": "tc-rep", "success": true, "exitCode": 0 }
+        })
+        .to_string(),
+        // 3. Conflicting exitCode vs result.exitCode
+        json!({
+            "type": "tool.execution_start", "timestamp": "2026-03-16T08:00:06Z",
+            "data": { "toolCallId": "tc-conf", "toolName": "bash", "arguments": { "command": "cargo test" } }
+        })
+        .to_string(),
+        json!({
+            "type": "tool.execution_complete", "timestamp": "2026-03-16T08:00:07Z",
+            "data": { "toolCallId": "tc-conf", "exitCode": 0, "result": { "exitCode": 1, "content": "fail" } }
+        })
+        .to_string(),
+        // 4. Non-empty error with exitCode: 0
+        json!({
+            "type": "tool.execution_start", "timestamp": "2026-03-16T08:00:08Z",
+            "data": { "toolCallId": "tc-err", "toolName": "bash", "arguments": { "command": "cargo test" } }
+        })
+        .to_string(),
+        json!({
+            "type": "tool.execution_complete", "timestamp": "2026-03-16T08:00:09Z",
+            "data": { "toolCallId": "tc-err", "exitCode": 0, "error": "process killed" }
+        })
+        .to_string(),
+    ];
+    write_modern_session(&root, "discordant", None, &lines)?;
+
+    let sess = CopilotAdapter::new(root).load_session("discordant")?;
+    let rep_calls: Vec<_> = sess
+        .events
+        .iter()
+        .filter(|e| e.span_id == "copilot:tool:tc-rep")
+        .collect();
+    assert_eq!(rep_calls.len(), 1, "repeated start emitted duplicate span");
+    assert_eq!(rep_calls[0].check_basis, CheckBasis::Ambiguous);
+
+    for res in sess.events.iter().filter(|e| e.actor == Actor::Tool) {
+        assert_eq!(res.check_basis, CheckBasis::Ambiguous);
+        assert_eq!(res.exit_code, None);
+    }
+
+    let linked = link_sessions(sess, Vec::new(), LinkConfidence::Exact)?;
+    let staged = stage_case(
+        &linked,
+        &RedactionEngine::default_engine()?,
+        None,
+        &StageOptions::new(&tmp.path().join("stage"), RevisionNumber::new(1)?),
+    )?;
+    let evidence = staged.card.evidence.ok_or("missing evidence")?;
+    assert!(!evidence.checks.tests_passed);
+    assert_eq!(evidence.checks.passed, 0);
+    Ok(())
+}
+
+#[test]
+fn copilot_meters_models_and_tool_calls_against_extracted_events_limit() -> TestResult {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("session-state");
+    fs::create_dir_all(&root)?;
+
+    let model_lines: Vec<String> = (0..64)
+        .map(|i| {
+            json!({
+                "type": "session.model_change",
+                "timestamp": "2026-03-16T09:00:00Z",
+                "data": { "newModel": format!("model-{i:04}-{}", "m".repeat(48)) }
+            })
+            .to_string()
+        })
+        .collect();
+    write_modern_session(&root, "many-models", None, &model_lines)?;
+
+    let mut metrics = serde_json::Map::new();
+    for i in 0..64 {
+        metrics.insert(
+            format!("shutdown-model-{i:04}-{}", "s".repeat(48)),
+            json!({ "usage": { "inputTokens": 1 } }),
+        );
+    }
+    write_modern_session(
+        &root,
+        "shutdown-models",
+        None,
+        &[json!({
+            "type": "session.shutdown",
+            "timestamp": "2026-03-16T09:01:00Z",
+            "data": { "modelMetrics": metrics }
+        })
+        .to_string()],
+    )?;
+
+    let adapter = CopilotAdapter::new(root).with_limits(RolloutLimits {
+        max_extracted_events_bytes: 2048,
+        ..RolloutLimits::default()
+    });
+    for id in ["many-models", "shutdown-models"] {
+        let err = adapter
+            .load_session(id)
+            .err()
+            .ok_or("expected OversizedRecord")?;
+        assert!(matches!(err, AdapterError::OversizedRecord(_)));
     }
     Ok(())
 }
@@ -481,10 +764,26 @@ fn copilot_rejects_symlinks_and_fifos() -> TestResult {
     let outside_ws = tmp.path().join("outside.yaml");
     fs::write(&outside_ws, "name: leaked\n")?;
     symlink(&outside_ws, sym_ws_dir.join("workspace.yaml"))?;
+    // Symlink workspace.yaml is skipped by discover() so sync --skip-errors never aborts fatally
+    assert_eq!(adapter.discover()?.len(), 0);
     assert!(matches!(
         adapter.load_session("sym-ws"),
         Err(AdapterError::SourceIo(_))
     ));
+
+    // Symlink modern events.jsonl must not shadow a valid legacy <id>.jsonl
+    let shadow_dir = root.join("shadow-id");
+    fs::create_dir_all(&shadow_dir)?;
+    symlink(&outside, shadow_dir.join("events.jsonl"))?;
+    fs::write(
+        root.join("shadow-id.jsonl"),
+        "{\"type\":\"user.message\",\"timestamp\":\"2026-03-14T00:00:00Z\",\"data\":{\"content\":\"legacy ok\"}}\n",
+    )?;
+    let discovered = adapter.discover()?;
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].native_id, "shadow-id");
+    let loaded = adapter.load_session("shadow-id")?;
+    assert_eq!(loaded.first_user_text, "legacy ok");
 
     // FIFO events.jsonl rejected without blocking
     let fifo_dir = root.join("fifo-sess");

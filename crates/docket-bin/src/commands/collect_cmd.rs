@@ -29,7 +29,7 @@ mod tests;
 /// One native session and any optional classification overrides.
 #[derive(Debug, Args)]
 pub struct CollectArgs {
-    /// Collect a T3 thread and any linked Codex sessions.
+    /// Collect a T3 thread and any linked Codex, Antigravity, `OpenCode` or Claude Code sessions (override default stores with --codex-dir, --agy-dir, --opencode-db, --claude-dir).
     #[arg(long)]
     pub t3_thread: Option<String>,
     /// Collect a Codex thread by native ID.
@@ -157,12 +157,13 @@ fn resolve_linked_case(
         SelectedSource::Zed(id) => (Box::new(ZedAdapter::new(inputs.zed_db())), id),
         SelectedSource::Pi(id) => (Box::new(PiAdapter::new(inputs.pi_dir())), id),
         SelectedSource::Hermes(id) => (Box::new(HermesAdapter::new(inputs.hermes_db())), id),
-        SelectedSource::Copilot(id) => (Box::new(CopilotAdapter::new(inputs.copilot_dir())), id),
+        SelectedSource::Copilot(id) => {
+            let (dir, _) = inputs.resolve_copilot_dir().map_err(invalid_argument)?;
+            (Box::new(CopilotAdapter::new(dir)), id)
+        }
         SelectedSource::Agy(id) => {
-            let adapter = match &inputs.agy_dir {
-                Some(dir) => AgyAdapter::new(dir.clone()),
-                None => AgyAdapter::from_roots(inputs.agy_roots()),
-            };
+            let (adapter, _) = inputs.resolve_agy_adapter().map_err(invalid_argument)?;
+            let adapter = adapter.unwrap_or_else(|| AgyAdapter::from_roots(Vec::new()));
             (Box::new(adapter), id)
         }
         SelectedSource::Plugin(session) => {
@@ -228,27 +229,31 @@ impl CollectError {
 fn linked_adapter_for_provider(
     provider: &str,
     inputs: &SourcePaths,
-) -> Option<Box<dyn SourceAdapter>> {
+) -> Result<Option<Box<dyn SourceAdapter>>, String> {
     match provider {
         "codex" => {
             let dir = inputs.codex_dir();
-            (inputs.codex_dir.is_some() || super::discover_cmd::codex_state(&dir))
-                .then(|| Box::new(CodexAdapter::new(dir)) as Box<dyn SourceAdapter>)
+            Ok(
+                (inputs.codex_dir.is_some() || super::discover_cmd::codex_state(&dir))
+                    .then(|| Box::new(CodexAdapter::new(dir)) as Box<dyn SourceAdapter>),
+            )
         }
         "antigravity" | "agy" => inputs
-            .agy_adapter()
-            .map(|adapter| Box::new(adapter) as Box<dyn SourceAdapter>),
+            .resolve_agy_adapter()
+            .map(|(adapter, _)| adapter.map(|a| Box::new(a) as Box<dyn SourceAdapter>)),
         "opencode" => {
             let db = inputs.opencode_db();
-            (inputs.opencode_db.is_some() || db.is_file())
-                .then(|| Box::new(OpenCodeAdapter::new(db)) as Box<dyn SourceAdapter>)
+            Ok((inputs.opencode_db.is_some() || db.is_file())
+                .then(|| Box::new(OpenCodeAdapter::new(db)) as Box<dyn SourceAdapter>))
         }
         "claude" | "claudeAgent" | "claude-code" => {
             let dir = inputs.claude_dir();
-            (inputs.claude_dir.is_some() || dir.is_dir())
-                .then(|| Box::new(ClaudeAdapter::new(dir)) as Box<dyn SourceAdapter>)
+            Ok(
+                (inputs.claude_dir.is_some() || super::discover_cmd::is_regular_dir(&dir))
+                    .then(|| Box::new(ClaudeAdapter::new(dir)) as Box<dyn SourceAdapter>),
+            )
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -276,8 +281,14 @@ pub(super) fn load_linked_case(
     let mut seen_linked = BTreeSet::new();
     let mut confidence = LinkConfidence::Exact;
     for (src, cid) in &session.linked_native_ids {
-        let Some(adapter) = linked_adapter_for_provider(src, inputs) else {
-            continue;
+        let adapter = match linked_adapter_for_provider(src, inputs) {
+            Ok(Some(adapter)) => adapter,
+            Ok(None) => continue,
+            Err(msg) => {
+                return Err(LoadCaseError::Fatal(format!(
+                    "failed to load linked {src} session: {msg}"
+                )));
+            }
         };
         match adapter.load_session(cid) {
             Ok(linked) => {

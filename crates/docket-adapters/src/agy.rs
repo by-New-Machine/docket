@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use docket_spec::{OutcomeOrigin, SafeFilename};
 
-use self::summaries::{ConversationSummary, load_summaries};
+use self::summaries::{ConversationSummary, load_summaries, load_summary_for_id};
 use self::transcript::{TranscriptMeta, load_transcript, scan_transcript_meta};
 use crate::hash::{safe_id_part, truncate_chars};
 use crate::jsonl_stream::{compare_timestamps, newer_timestamp, valid_native_id};
@@ -256,6 +256,7 @@ impl AgyAdapter {
             )));
         }
         let mut selected = BTreeMap::new();
+        let mut rejected_err: Option<AdapterError> = None;
         for root in &self.roots {
             if !check_regular_dir(root, self.strict_roots, "Antigravity root")? {
                 continue;
@@ -268,23 +269,39 @@ impl AgyAdapter {
             match fs::symlink_metadata(&conv_dir) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(AdapterError::SourceIo(
+                        let err = AdapterError::SourceIo(
                             "refusing symlink or non-directory Antigravity session".to_owned(),
-                        ));
+                        );
+                        if self.strict_roots {
+                            return Err(err);
+                        }
+                        rejected_err.get_or_insert(err);
+                        continue;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    return Err(AdapterError::SourceIo(format!(
-                        "stat Antigravity session failed: {e}"
-                    )));
+                    let err =
+                        AdapterError::SourceIo(format!("stat Antigravity session failed: {e}"));
+                    if self.strict_roots {
+                        return Err(err);
+                    }
+                    rejected_err.get_or_insert(err);
+                    continue;
                 }
             }
-            let Some(transcript_path) = locate_transcript_in_conv(&conv_dir, true)? else {
-                continue;
+            let transcript_path = match locate_transcript_in_conv(&conv_dir, true) {
+                Ok(Some(path)) => path,
+                Ok(None) => continue,
+                Err(err) => {
+                    if self.strict_roots {
+                        return Err(err);
+                    }
+                    rejected_err.get_or_insert(err);
+                    continue;
+                }
             };
-            let db_map = load_summaries(root, self.backup_max_bytes)?;
-            let db_summary = db_map.get(native_id).cloned();
+            let db_summary = load_summary_for_id(root, native_id, self.backup_max_bytes)?;
             let tr_meta = match scan_transcript_meta(&transcript_path, self.limits) {
                 Ok(meta) => meta,
                 Err(AdapterError::OversizedRecord(_)) => TranscriptMeta::default(),
@@ -308,9 +325,15 @@ impl AgyAdapter {
                 },
             );
         }
-        selected.remove(native_id).ok_or_else(|| {
-            AdapterError::NotFound(format!("Antigravity session not found: {native_id}"))
-        })
+        if let Some(candidate) = selected.remove(native_id) {
+            return Ok(candidate);
+        }
+        if let Some(err) = rejected_err {
+            return Err(err);
+        }
+        Err(AdapterError::NotFound(format!(
+            "Antigravity session not found: {native_id}"
+        )))
     }
 }
 
@@ -360,7 +383,8 @@ impl SourceAdapter for AgyAdapter {
         let parent_raw = candidate
             .db_summary
             .as_ref()
-            .and_then(|s| s.parent_conversation_id.as_deref());
+            .and_then(|s| s.parent_conversation_id.as_deref())
+            .filter(|id| valid_native_id(id) && *id != native_id);
         let parent_session_id = parent_raw.map(|id| format!("{SOURCE}:{id}"));
         let linked_native_ids = parent_raw
             .map(|id| (SOURCE.to_owned(), id.to_owned()))

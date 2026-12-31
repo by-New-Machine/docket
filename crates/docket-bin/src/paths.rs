@@ -580,14 +580,31 @@ pub fn default_hermes_db() -> PathBuf {
     }
 }
 
-/// Default GitHub Copilot CLI session state directory (`DOCKET_COPILOT_DIR` or `~/.copilot/session-state`).
+fn explicit_env_dir(var: &str) -> Option<Result<PathBuf, String>> {
+    let raw = env::var_os(var).filter(|dir| !dir.is_empty())?;
+    let path = PathBuf::from(raw);
+    if !is_allowed_local_disk_path(&path) || docket_spec::has_parent_dir_segment(&path) {
+        return Some(Err(format!(
+            "{var} must be an absolute local-disk directory path without '..'"
+        )));
+    }
+    Some(Ok(path))
+}
+
+/// Explicit GitHub Copilot CLI session state directory from `DOCKET_COPILOT_DIR`, if set.
+pub(crate) fn env_copilot_dir() -> Option<Result<PathBuf, String>> {
+    explicit_env_dir("DOCKET_COPILOT_DIR")
+}
+
+/// Explicit Antigravity root directory from `DOCKET_AGY_DIR`, if set.
+pub(crate) fn env_agy_dir() -> Option<Result<PathBuf, String>> {
+    explicit_env_dir("DOCKET_AGY_DIR")
+}
+
+/// Default GitHub Copilot CLI session state directory (`~/.copilot/session-state`).
 #[must_use]
 pub fn default_copilot_dir() -> PathBuf {
-    env::var_os("DOCKET_COPILOT_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .filter(|dir| is_allowed_local_disk_path(dir))
-        .unwrap_or_else(|| default_home_dir().join(".copilot").join("session-state"))
+    default_home_dir().join(".copilot").join("session-state")
 }
 
 fn is_agy_root_dir(dir: &Path) -> bool {
@@ -604,17 +621,10 @@ fn is_agy_root_dir(dir: &Path) -> bool {
     has_brain || has_db
 }
 
-/// Default Antigravity session roots (`DOCKET_AGY_DIR`, or standalone `~/.gemini/antigravity`
+/// Default Antigravity session roots (standalone `~/.gemini/antigravity`
 /// plus T3-managed `~/.t3/userdata/providers/antigravity/*/antigravity-acp`).
 #[must_use]
 pub fn default_agy_dirs() -> Vec<PathBuf> {
-    if let Some(dir) = env::var_os("DOCKET_AGY_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .filter(|dir| is_allowed_local_disk_path(dir))
-    {
-        return vec![dir];
-    }
     let mut roots = Vec::new();
     let home = default_home_dir();
     let standalone = home.join(".gemini").join("antigravity");

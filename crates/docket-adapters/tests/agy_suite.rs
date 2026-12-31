@@ -6,7 +6,10 @@ use docket_adapters::{
     stage_case,
 };
 use docket_redact::RedactionEngine;
-use docket_spec::{Actor, CheckBasis, EventType, LinkConfidence, OutcomeOrigin, RevisionNumber};
+use docket_spec::{
+    Actor, ArchivePolicy, CheckBasis, EventType, LinkConfidence, OutcomeOrigin, RevisionNumber,
+    Sensitivity,
+};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::TempDir;
@@ -442,12 +445,395 @@ fn agy_enforces_chunking_limits_and_path_traversal_rejection() -> TestResult {
     assert!(matches!(line_err, AdapterError::OversizedRecord(_)));
 
     let adapter = AgyAdapter::new(root);
-    for bad_id in ["../escape", "a/b", "..", ".", "foo\\bar", ""] {
-        assert!(matches!(
-            adapter.load_session(bad_id),
-            Err(AdapterError::NotFound(_))
-        ));
+    for bad_id in [
+        "../escape",
+        "a/b",
+        "..",
+        ".",
+        "foo\\bar",
+        "",
+        " ",
+        "D:outside",
+        "sess:stream",
+        "sess\nfake",
+        "sess\x1b[31m",
+        "CON",
+        "NUL.txt",
+        "trailing.",
+    ] {
+        assert!(
+            matches!(adapter.load_session(bad_id), Err(AdapterError::NotFound(_))),
+            "expected NotFound for bad_id={bad_id:?}"
+        );
     }
+    Ok(())
+}
+
+#[test]
+fn agy_exclude_paths_redacts_and_escalates_pascal_case_tool_calls() -> TestResult {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("agy");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&work)?;
+
+    let lines = vec![
+        json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-04-08T10:00:00Z",
+            "tool_calls": [
+                { "id": "tc-read", "name": "read_file", "args": { "Path": ".env" } }
+            ]
+        })
+        .to_string(),
+        json!({
+            "step_index": 2,
+            "type": "GENERIC",
+            "created_at": "2026-04-08T10:00:01Z",
+            "tool_call_id": "tc-read",
+            "status": "DONE",
+            "content": "CUSTOMER_LIST=secret-alpha"
+        })
+        .to_string(),
+        json!({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-04-08T10:00:02Z",
+            "tool_calls": [
+                { "id": "tc-cmd", "name": "run_command", "args": { "CommandLine": "cat .env" } }
+            ]
+        })
+        .to_string(),
+        json!({
+            "step_index": 4,
+            "type": "GENERIC",
+            "created_at": "2026-04-08T10:00:03Z",
+            "tool_call_id": "tc-cmd",
+            "status": "DONE",
+            "content": "DB_SECRET=secret-beta"
+        })
+        .to_string(),
+        json!({
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-04-08T10:00:04Z",
+            "tool_calls": [
+                { "id": "tc-edit", "name": "edit_file", "args": { "TargetFile": ".env" } },
+                { "id": "tc-dir", "name": "find_by_name", "args": { "DirectoryPath": "secrets", "Cwd": work } }
+            ]
+        })
+        .to_string(),
+        json!({
+            "step_index": 6,
+            "type": "GENERIC",
+            "created_at": "2026-04-08T10:00:05Z",
+            "tool_call_id": "tc-edit",
+            "status": "DONE",
+            "content": "EDIT_SECRET=secret-gamma"
+        })
+        .to_string(),
+        json!({
+            "step_index": 7,
+            "type": "GENERIC",
+            "created_at": "2026-04-08T10:00:06Z",
+            "tool_call_id": "tc-dir",
+            "status": "DONE",
+            "content": "DIR_SECRET=secret-delta"
+        })
+        .to_string(),
+    ];
+    write_agy_transcript(&root, "excl-conv", "transcript.jsonl", &lines)?;
+
+    let policy = ArchivePolicy::parse_toml("exclude_paths = ['.env', 'secrets/**']")?;
+    let sess = AgyAdapter::new(root).load_session("excl-conv")?;
+    let linked = link_sessions(sess, Vec::new(), LinkConfidence::Exact)?;
+    let stage_dir = tmp.path().join("stage");
+    let mut opts = StageOptions::new(&stage_dir, RevisionNumber::new(1)?);
+    opts.user_policy = Some(&policy);
+    let staged = stage_case(&linked, &RedactionEngine::default_engine()?, None, &opts)?;
+
+    assert_eq!(
+        staged.manifest.classification().sensitivity(),
+        Sensitivity::Secret
+    );
+    assert!(staged.manifest.classification().is_vault_only());
+    assert_eq!(staged.events.len(), 8);
+    for ev in &staged.events {
+        assert_eq!(ev.content, "[REDACTED:EXCLUDED_PATH]");
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_summaries_tolerates_null_non_text_oversized_cells_and_validates_parent_and_uri() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("agy");
+    let valid_ws = tmp.path().join("clean-ws");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&valid_ws)?;
+    let valid_uri = url::Url::from_file_path(&valid_ws)
+        .map_err(|()| "file uri")?
+        .to_string();
+
+    let conn = create_full_summaries_db(&root)?;
+    // NULL and non-TEXT conversation_id rows must not break valid rows
+    conn.execute_batch(
+        "INSERT INTO conversation_summaries (conversation_id, title) VALUES (NULL, 'null id');
+         INSERT INTO conversation_summaries (conversation_id, title, workspace_uris) VALUES (12345, X'DEADBEEF', X'CAFE');",
+    )?;
+    // Valid row with non-TEXT (BLOB) columns and invalid parent traversal ID
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, X'DEADBEEF', 1, 1775000000, X'BEEF', X'CAFE', '../escape', 0, 0)",
+        params!["conv-mixed"],
+    )?;
+    // Valid row with self-parent and percent-encoded control chars before valid URI
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'Self & URI', 1, '2026-04-08T12:00:00Z', ?2, 'DONE', 'conv-self', 0, 0)",
+        params![
+            "conv-self",
+            json!([
+                "file:///workspace/bad%0Aline",
+                "file:///workspace/bad%1Besc",
+                valid_uri
+            ])
+            .to_string()
+        ],
+    )?;
+    // Valid row with oversized workspace_uris (>64 KiB) and oversized title (>4 KiB) + bad parent
+    let huge_uris = format!("[{}]", vec!["0"; 40_000].join(","));
+    let huge_title = "T".repeat(10_000);
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, 1, '2026-04-08T12:01:00Z', ?3, 'DONE', 'D:outside', 0, 0)",
+        params!["conv-huge", huge_title, huge_uris],
+    )?;
+    drop(conn);
+
+    for (id, prompt) in [
+        ("conv-mixed", "Mixed prompt"),
+        ("conv-self", "Self prompt"),
+        ("conv-huge", "Fallback prompt title"),
+    ] {
+        write_agy_transcript(
+            &root,
+            id,
+            "transcript.jsonl",
+            &[json!({
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "created_at": "2026-04-08T12:00:00Z",
+                "content": prompt
+            })
+            .to_string()],
+        )?;
+    }
+
+    let adapter = AgyAdapter::new(root);
+    let found = adapter.discover()?;
+    assert_eq!(found.len(), 3);
+
+    let mixed = adapter.load_session("conv-mixed")?;
+    assert_eq!(mixed.parent_session_id, None);
+    assert_eq!(mixed.linked_native_ids.len(), 0);
+    assert_eq!(mixed.title, "Mixed prompt");
+
+    let self_sess = adapter.load_session("conv-self")?;
+    assert_eq!(self_sess.parent_session_id, None);
+    assert_eq!(self_sess.linked_native_ids.len(), 0);
+    assert_eq!(self_sess.cwd.as_deref(), Some(valid_ws.as_path()));
+
+    let huge_sess = adapter.load_session("conv-huge")?;
+    assert_eq!(huge_sess.parent_session_id, None);
+    assert_eq!(huge_sess.linked_native_ids.len(), 0);
+    assert_eq!(huge_sess.cwd, None);
+    assert_eq!(huge_sess.title, "Fallback prompt title");
+    Ok(())
+}
+
+fn agy_edge_status_lines() -> Vec<String> {
+    vec![
+        json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-04-08T14:00:00Z",
+            "tool_calls": [
+                { "name": "run_command", "args": { "CommandLine": "cargo test" } },
+                { "name": "run_command", "args": { "CommandLine": "echo ok" } }
+            ]
+        })
+        .to_string(),
+        json!({
+            "step_index": 2, "type": "GENERIC", "created_at": "2026-04-08T14:00:01Z",
+            "status": "DONE", "exit_code": 0, "content": "ok"
+        })
+        .to_string(),
+        json!({
+            "step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-04-08T14:00:02Z",
+            "tool_calls": [{ "id": "k1", "name": "run_command", "args": { "CommandLine": "cargo test" } }]
+        })
+        .to_string(),
+        json!({
+            "step_index": 4, "type": "GENERIC", "created_at": "2026-04-08T14:00:03Z",
+            "tool_call_id": "k1", "status": "KILLED", "exit_code": 0, "content": "killed"
+        })
+        .to_string(),
+        json!({
+            "step_index": 5, "type": "PLANNER_RESPONSE", "created_at": "2026-04-08T14:00:04Z",
+            "tool_calls": [{ "id": "r1", "name": "run_command", "args": { "CommandLine": "cargo test" } }]
+        })
+        .to_string(),
+        json!({
+            "step_index": 6, "type": "GENERIC", "created_at": "2026-04-08T14:00:05Z",
+            "tool_call_id": "r1", "status": "RUNNING", "exit_code": 0, "content": "still running"
+        })
+        .to_string(),
+        json!({
+            "step_index": 7, "type": "PLANNER_RESPONSE", "created_at": "2026-04-08T14:00:06Z",
+            "tool_calls": [{ "id": "c1", "name": "run_command", "args": { "CommandLine": "cargo test" } }]
+        })
+        .to_string(),
+        json!({
+            "step_index": 8, "type": "GENERIC", "created_at": "2026-04-08T14:00:07Z",
+            "tool_call_id": "c1", "status": "DONE", "exit_code": 0, "exitCode": 1, "content": "conflict"
+        })
+        .to_string(),
+        json!({
+            "step_index": 9, "type": "PLANNER_RESPONSE", "created_at": "2026-04-08T14:00:08Z",
+            "tool_calls": [{ "id": "e1", "name": "run_command", "args": { "CommandLine": "cargo test" } }]
+        })
+        .to_string(),
+        json!({
+            "step_index": 10, "type": "GENERIC", "created_at": "2026-04-08T14:00:09Z",
+            "tool_call_id": "e1", "status": "DONE", "exit_code": 0, "error": "runner crashed"
+        })
+        .to_string(),
+    ]
+}
+
+#[test]
+fn agy_rejects_stale_cross_turn_fifo_killed_non_terminal_and_conflicting_exits() -> TestResult {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("agy");
+    fs::create_dir_all(&root)?;
+
+    let cross_turn = vec![
+        json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-04-08T13:00:00Z",
+            "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "cargo test" } }]
+        })
+        .to_string(),
+        json!({
+            "step_index": 2, "type": "USER_INPUT", "created_at": "2026-04-08T13:00:05Z",
+            "content": "Never mind, just echo"
+        })
+        .to_string(),
+        json!({
+            "step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-04-08T13:00:06Z",
+            "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "echo ok" } }]
+        })
+        .to_string(),
+        json!({
+            "step_index": 4, "type": "GENERIC", "created_at": "2026-04-08T13:00:07Z",
+            "status": "DONE", "exit_code": 0, "content": "ok"
+        })
+        .to_string(),
+    ];
+    write_agy_transcript(&root, "cross-turn", "transcript.jsonl", &cross_turn)?;
+    write_agy_transcript(
+        &root,
+        "edge-statuses",
+        "transcript.jsonl",
+        &agy_edge_status_lines(),
+    )?;
+
+    let adapter = AgyAdapter::new(root);
+    for (id, idx) in [("cross-turn", 1u32), ("edge-statuses", 2u32)] {
+        let sess = adapter.load_session(id)?;
+        if id == "cross-turn" {
+            let res = sess
+                .events
+                .iter()
+                .find(|e| e.actor == Actor::Tool)
+                .ok_or("missing tool result")?;
+            assert_eq!(res.parent_span_id.as_deref(), Some("agy:tool:3:0"));
+        } else {
+            for res in sess.events.iter().filter(|e| e.actor == Actor::Tool) {
+                assert_eq!(res.check_basis, CheckBasis::Ambiguous);
+                assert_eq!(res.exit_code, None);
+            }
+        }
+        let linked = link_sessions(sess, Vec::new(), LinkConfidence::Exact)?;
+        let staged = stage_case(
+            &linked,
+            &RedactionEngine::default_engine()?,
+            None,
+            &StageOptions::new(
+                &tmp.path().join(format!("stage-{idx}")),
+                RevisionNumber::new(1)?,
+            ),
+        )?;
+        let evidence = staged.card.evidence.ok_or("missing evidence")?;
+        assert!(!evidence.checks.tests_passed, "case {id} falsely passed");
+        assert_eq!(evidence.checks.passed, 0, "case {id} had passed checks");
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_meters_models_and_named_calls_against_extracted_events_limit() -> TestResult {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().join("agy");
+    fs::create_dir_all(&root)?;
+
+    // Zero-event PLANNER_RESPONSE lines carrying many distinct models must still hit memory cap
+    let model_lines: Vec<String> = (0..64)
+        .map(|i| {
+            json!({
+                "step_index": i + 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-08T15:00:00Z",
+                "model": format!("model-{i:04}-{}", "x".repeat(48))
+            })
+            .to_string()
+        })
+        .collect();
+    write_agy_transcript(&root, "many-models", "transcript.jsonl", &model_lines)?;
+
+    let err = AgyAdapter::new(root.clone())
+        .with_limits(RolloutLimits {
+            max_extracted_events_bytes: 2048,
+            ..RolloutLimits::default()
+        })
+        .load_session("many-models")
+        .err()
+        .ok_or("expected OversizedRecord for unbounded models")?;
+    assert!(matches!(err, AdapterError::OversizedRecord(_)));
+
+    // Long explicit tool_call IDs in named_calls/pending_calls must also be metered
+    let call_lines: Vec<String> = (0..16)
+        .map(|i| {
+            json!({
+                "step_index": i + 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-04-08T15:01:00Z",
+                "tool_calls": [{
+                    "id": format!("call-{i:04}-{}", "k".repeat(256)),
+                    "name": "read_file",
+                    "args": {}
+                }]
+            })
+            .to_string()
+        })
+        .collect();
+    write_agy_transcript(&root, "many-calls", "transcript.jsonl", &call_lines)?;
+    let call_err = AgyAdapter::new(root)
+        .with_limits(RolloutLimits {
+            max_extracted_events_bytes: 4096,
+            ..RolloutLimits::default()
+        })
+        .load_session("many-calls")
+        .err()
+        .ok_or("expected OversizedRecord for metered named_calls")?;
+    assert!(matches!(call_err, AdapterError::OversizedRecord(_)));
     Ok(())
 }
 
@@ -503,6 +889,41 @@ fn agy_rejects_symlinks_and_fifos() -> TestResult {
     Connection::open(&outside_db)?;
     symlink(&outside_db, root.join("conversation_summaries.db"))?;
     assert!(matches!(adapter.discover(), Err(AdapterError::SourceIo(_))));
+
+    // Multi-root symmetry: symlink in Root 1 must not block valid copy in Root 2
+    let root1 = tmp.path().join("mr-1");
+    let root2 = tmp.path().join("mr-2");
+    fs::create_dir_all(root1.join("brain"))?;
+    symlink(&outside, root1.join("brain/conv-shared"))?;
+    let r1_tr_logs = root1.join("brain/conv-tr/.system_generated/logs");
+    fs::create_dir_all(&r1_tr_logs)?;
+    symlink(&outside, r1_tr_logs.join("transcript.jsonl"))?;
+    symlink(&outside, root1.join("brain/only-sym"))?;
+
+    let valid_line = json!({
+        "step_index": 1,
+        "type": "USER_INPUT",
+        "created_at": "2026-04-08T16:00:00Z",
+        "content": "Valid Root 2 copy"
+    })
+    .to_string();
+    write_agy_transcript(
+        &root2,
+        "conv-shared",
+        "transcript.jsonl",
+        std::slice::from_ref(&valid_line),
+    )?;
+    write_agy_transcript(&root2, "conv-tr", "transcript.jsonl", &[valid_line])?;
+
+    let multi = AgyAdapter::from_roots(vec![root1, root2]);
+    let discovered = multi.discover()?;
+    assert_eq!(discovered.len(), 2);
+    assert_eq!(multi.load_session("conv-shared")?.native_id, "conv-shared");
+    assert_eq!(multi.load_session("conv-tr")?.native_id, "conv-tr");
+    assert!(matches!(
+        multi.load_session("only-sym"),
+        Err(AdapterError::SourceIo(_))
+    ));
     Ok(())
 }
 

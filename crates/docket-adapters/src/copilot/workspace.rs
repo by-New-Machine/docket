@@ -127,16 +127,24 @@ fn strip_inline_comment(value: &str) -> &str {
     value
 }
 
+fn valid_quoted_trailer(rest: &str) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    let after_ws = rest.trim_start_matches([' ', '\t']);
+    after_ws.is_empty() || (after_ws.len() < rest.len() && after_ws.starts_with('#'))
+}
+
 fn parse_single_quoted(input: &str) -> Option<String> {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+    let mut chars = input.chars();
     while let Some(ch) = chars.next() {
         if ch == '\'' {
-            if chars.peek() == Some(&'\'') {
+            if chars.clone().next() == Some('\'') {
                 chars.next();
                 out.push('\'');
             } else {
-                return Some(out);
+                return valid_quoted_trailer(chars.as_str()).then_some(out);
             }
         } else {
             out.push(ch);
@@ -150,7 +158,7 @@ fn parse_double_quoted(input: &str) -> Option<String> {
     let mut chars = input.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '"' => return Some(out),
+            '"' => return valid_quoted_trailer(chars.as_str()).then_some(out),
             '\\' => {
                 let esc = chars.next()?;
                 match esc {

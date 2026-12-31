@@ -336,3 +336,165 @@ fn t3_multi_provider_linking_loads_agy_opencode_claude_and_skips_unknown() -> Te
     assert!(sources.contains(&"claude"), "{sources:?}");
     Ok(())
 }
+
+#[test]
+fn copilot_and_agy_env_overrides_fail_closed_and_match_cli_parity() -> TestResult {
+    let cli = CliFixture::new()?;
+    cli.run(&["init"], 0)?;
+    let repo = cli.path("repo");
+    fs::create_dir_all(&repo)?;
+
+    // Populate default $HOME stores to prove invalid env vars NEVER fall back to $HOME
+    write_copilot_fixture(
+        &cli.path(".copilot/session-state"),
+        "home-cop",
+        &repo,
+        UPDATED,
+    )?;
+    write_agy_fixture(
+        &cli.path(".gemini/antigravity"),
+        "home-agy",
+        &repo,
+        UPDATED,
+        "Home Agy",
+    )?;
+    write_copilot_fixture(&cli.path("env-cop"), "env-cop-1", &repo, UPDATED)?;
+    write_agy_fixture(&cli.path("env-agy"), "env-agy-1", &repo, UPDATED, "Env Agy")?;
+
+    // Valid env overrides are treated as explicit in doctor (probing session counts)
+    let out = cli
+        .command()
+        .env("DOCKET_COPILOT_DIR", cli.path("env-cop"))
+        .env("DOCKET_AGY_DIR", cli.path("env-agy"))
+        .args(["doctor", "--json"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    let detail = report["checks"]
+        .as_array()
+        .ok_or("checks")?
+        .iter()
+        .find(|c| c["name"] == "local_sources_detected")
+        .and_then(|c| c["detail"].as_str())
+        .ok_or("detail")?;
+    assert_eq!(detail, "copilot (1 sessions), agy (1 sessions)");
+
+    // Relative and UNC env overrides must fail closed rather than falling back to $HOME
+    for (var, source, bad_val) in [
+        ("DOCKET_COPILOT_DIR", "copilot", "./env-cop"),
+        ("DOCKET_COPILOT_DIR", "copilot", "//unc/share"),
+        ("DOCKET_AGY_DIR", "agy", "./env-agy"),
+        ("DOCKET_AGY_DIR", "agy", "//unc/share"),
+    ] {
+        let disc = cli
+            .command()
+            .env(var, bad_val)
+            .args(["discover", "--source", source, "--json"])
+            .output()?;
+        assert_eq!(
+            disc.status.code(),
+            Some(2),
+            "{var}={bad_val} should fail closed on discover"
+        );
+        let doc = cli
+            .command()
+            .env(var, bad_val)
+            .args(["doctor", "--json"])
+            .output()?;
+        assert_eq!(
+            doc.status.code(),
+            Some(1),
+            "{var}={bad_val} should fail doctor"
+        );
+    }
+
+    // CLI --t3-thread help lists all multi-provider isolation flags
+    let help = cli.run(&["collect", "--help"], 0)?;
+    for flag in ["--codex-dir", "--agy-dir", "--opencode-db", "--claude-dir"] {
+        assert!(help.contains(flag), "collect --help missing {flag}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn copilot_agy_and_claude_symlink_parity_and_sync_skip_errors() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let cli = CliFixture::new()?;
+    cli.run(&["init"], 0)?;
+    let repo = cli.path("repo");
+    fs::create_dir_all(&repo)?;
+    write_copilot_fixture(&cli.path("env-cop"), "env-cop-1", &repo, UPDATED)?;
+    write_agy_fixture(&cli.path("env-agy"), "env-agy-1", &repo, UPDATED, "Env Agy")?;
+
+    let sym_cop = cli.path("sym-cop");
+    let sym_agy = cli.path("sym-agy");
+    let sym_claude = cli.path("sym-claude");
+    symlink(cli.path("env-cop"), &sym_cop)?;
+    symlink(cli.path("env-agy"), &sym_agy)?;
+    fs::create_dir_all(cli.path("real-claude"))?;
+    symlink(cli.path("real-claude"), &sym_claude)?;
+
+    for (var, source, sym_path) in [
+        ("DOCKET_COPILOT_DIR", "copilot", &sym_cop),
+        ("DOCKET_AGY_DIR", "agy", &sym_agy),
+    ] {
+        let disc = cli
+            .command()
+            .env(var, sym_path)
+            .args(["discover", "--source", source, "--json"])
+            .output()?;
+        assert_eq!(
+            disc.status.code(),
+            Some(1),
+            "symlink {var} should fail strict root discovery"
+        );
+        let doc = cli
+            .command()
+            .env(var, sym_path)
+            .args(["doctor", "--json"])
+            .output()?;
+        assert_eq!(
+            doc.status.code(),
+            Some(1),
+            "symlink {var} should fail doctor"
+        );
+    }
+
+    // Carbon Low #3: ClaudeAdapter refuses symlinked projects_dir
+    assert!(doctor(&cli, &["--claude-dir", "sym-claude"], 1)?.contains("claude discovery failed"));
+
+    // sync --skip-errors succeeds when a sibling Copilot session has symlinked workspace.yaml
+    let sync_cop = cli.path("sync-cop");
+    write_copilot_fixture(&sync_cop, "good-sess", &repo, UPDATED)?;
+    let bad_dir = sync_cop.join("bad-sym-ws");
+    fs::create_dir_all(&bad_dir)?;
+    fs::write(
+        bad_dir.join("events.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user.message",
+                "timestamp": UPDATED,
+                "data": { "content": "symlink ws" }
+            })
+        ),
+    )?;
+    let ext_ws = cli.path("ext.yaml");
+    fs::write(&ext_ws, "name: external\n")?;
+    symlink(&ext_ws, bad_dir.join("workspace.yaml"))?;
+
+    let report = cli.json(&[
+        "sync",
+        "--source",
+        "copilot",
+        "--copilot-dir",
+        "sync-cop",
+        "--skip-errors",
+    ])?;
+    assert_eq!(report["discovered"], 1);
+    assert_eq!(report["collected"], 1);
+    assert_eq!(report["errored"], 0);
+    Ok(())
+}

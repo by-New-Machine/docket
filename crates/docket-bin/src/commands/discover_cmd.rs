@@ -93,6 +93,10 @@ pub(super) fn reserved(name: &str) -> bool {
     )
 }
 
+pub(super) fn is_regular_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
 pub(super) fn codex_state(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
@@ -142,33 +146,38 @@ impl SourcePaths {
             .clone()
             .unwrap_or_else(paths::default_hermes_db)
     }
-    pub(super) fn copilot_dir(&self) -> PathBuf {
-        self.copilot_dir
-            .clone()
-            .unwrap_or_else(paths::default_copilot_dir)
+    pub(crate) fn copilot_explicit(&self) -> bool {
+        self.copilot_dir.is_some() || paths::env_copilot_dir().is_some()
     }
-    pub(super) fn agy_roots(&self) -> Vec<PathBuf> {
-        match &self.agy_dir {
-            Some(dir) => vec![dir.clone()],
-            None => paths::default_agy_dirs(),
+    pub(crate) fn agy_explicit(&self) -> bool {
+        self.agy_dir.is_some() || paths::env_agy_dir().is_some()
+    }
+    pub(crate) fn resolve_copilot_dir(&self) -> Result<(PathBuf, bool), String> {
+        if let Some(dir) = &self.copilot_dir {
+            return Ok((dir.clone(), true));
         }
+        if let Some(env_dir) = paths::env_copilot_dir() {
+            return env_dir.map(|dir| (dir, true));
+        }
+        Ok((paths::default_copilot_dir(), false))
     }
-    pub(super) fn agy_adapter(&self) -> Option<AgyAdapter> {
+    pub(crate) fn resolve_agy_adapter(&self) -> Result<(Option<AgyAdapter>, bool), String> {
         if let Some(dir) = &self.agy_dir {
-            return Some(AgyAdapter::new(dir.clone()));
+            return Ok((Some(AgyAdapter::new(dir.clone())), true));
+        }
+        if let Some(env_dir) = paths::env_agy_dir() {
+            return env_dir.map(|dir| (Some(AgyAdapter::new(dir)), true));
         }
         let roots = paths::default_agy_dirs();
-        roots
-            .iter()
-            .any(|dir| dir.is_dir())
-            .then(|| AgyAdapter::from_roots(roots))
+        let adapter = (!roots.is_empty()).then(|| AgyAdapter::from_roots(roots));
+        Ok((adapter, false))
     }
 
     pub(crate) fn adapters(
         &self,
         source: Option<Source>,
         plugin_sandbox: &PluginSandboxConfig,
-    ) -> Vec<Box<dyn SourceAdapter>> {
+    ) -> Result<Vec<Box<dyn SourceAdapter>>, String> {
         let mut adapters: Vec<Box<dyn SourceAdapter>> = Vec::new();
         let wanted = |kind| source.is_none_or(|selected| selected == kind);
         if wanted(Source::T3) && (self.t3_db.is_some() || self.t3_db().is_file()) {
@@ -177,7 +186,9 @@ impl SourcePaths {
         if wanted(Source::Codex) && (self.codex_dir.is_some() || codex_state(&self.codex_dir())) {
             adapters.push(Box::new(CodexAdapter::new(self.codex_dir())));
         }
-        if wanted(Source::Claude) && (self.claude_dir.is_some() || self.claude_dir().is_dir()) {
+        if wanted(Source::Claude)
+            && (self.claude_dir.is_some() || is_regular_dir(&self.claude_dir()))
+        {
             adapters.push(Box::new(ClaudeAdapter::new(self.claude_dir())));
         }
         if wanted(Source::OpenCode) && (self.opencode_db.is_some() || self.opencode_db().is_file())
@@ -196,11 +207,14 @@ impl SourcePaths {
         if wanted(Source::Hermes) && (self.hermes_db.is_some() || self.hermes_db().is_file()) {
             adapters.push(Box::new(HermesAdapter::new(self.hermes_db())));
         }
-        if wanted(Source::Copilot) && (self.copilot_dir.is_some() || self.copilot_dir().is_dir()) {
-            adapters.push(Box::new(CopilotAdapter::new(self.copilot_dir())));
+        if wanted(Source::Copilot) {
+            let (dir, explicit) = self.resolve_copilot_dir()?;
+            if explicit || is_regular_dir(&dir) {
+                adapters.push(Box::new(CopilotAdapter::new(dir)));
+            }
         }
         if wanted(Source::Agy)
-            && let Some(adapter) = self.agy_adapter()
+            && let (Some(adapter), _) = self.resolve_agy_adapter()?
         {
             adapters.push(Box::new(adapter));
         }
@@ -211,7 +225,7 @@ impl SourcePaths {
                 }
             }
         }
-        adapters
+        Ok(adapters)
     }
 }
 
@@ -296,7 +310,9 @@ impl DiscoverArgs {
             return Ok(vec![Box::new(self.plugin.adapter(paths, extra)?)]);
         }
         let sandbox = paths.plugin_sandbox().with_deny_read_paths(extra);
-        Ok(self.inputs.adapters(self.source, &sandbox))
+        self.inputs
+            .adapters(self.source, &sandbox)
+            .map_err(invalid_argument)
     }
 }
 
