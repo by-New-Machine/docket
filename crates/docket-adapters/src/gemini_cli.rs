@@ -146,6 +146,7 @@ impl Recording {
             outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
             outcome,
             raw_artifact,
+            extra_raw_artifacts: Vec::new(),
             events,
         })
     }

@@ -130,11 +130,15 @@ fn same_payload(index: &SqliteIndex, linked: &LinkedCase) -> CommandResult<bool>
     let items = index
         .list_artifacts(&linked.case_id, case.latest_revision)
         .map_err(failure)?;
-    Ok(items.len() == linked.sessions.len()
-        && linked.sessions.iter().all(|session| {
+    let expected: Vec<&docket_adapters::RawArtifactPayload> = linked
+        .sessions
+        .iter()
+        .flat_map(docket_adapters::SourceSession::all_raw_artifacts)
+        .collect();
+    Ok(items.len() == expected.len()
+        && expected.iter().all(|artifact| {
             items.iter().any(|item| {
-                item.artifact_id == session.raw_artifact.artifact_id
-                    && item.raw_sha256 == session.raw_artifact.raw_sha256
+                item.artifact_id == artifact.artifact_id && item.raw_sha256 == artifact.raw_sha256
             })
         }))
 }

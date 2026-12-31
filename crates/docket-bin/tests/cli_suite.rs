@@ -56,6 +56,8 @@ impl CliFixture {
             .env_remove("HERMES_HOME")
             .env_remove("DOCKET_COPILOT_DIR")
             .env_remove("DOCKET_AGY_DIR")
+            .env_remove("DOCKET_ACP_DIR")
+            .env_remove("DOCKET_GROK_DIR")
             .env("PATH", self.0.path())
             .args(["--vault-home", "home"]);
         command
@@ -184,6 +186,8 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                 && help.contains("--hermes-db")
                 && help.contains("--copilot-dir")
                 && help.contains("--agy-dir")
+                && help.contains("--acp-dir")
+                && help.contains("--grok-dir")
         );
         if matches!(subcommand, "discover" | "sync") {
             assert!(
@@ -193,6 +197,8 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                     && help.contains("- hermes:")
                     && help.contains("- copilot:")
                     && help.contains("- agy:")
+                    && help.contains("- acp:")
+                    && help.contains("- grok:")
             );
         } else if subcommand == "collect" {
             assert!(
@@ -202,6 +208,8 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                     && help.contains("--hermes-session")
                     && help.contains("--copilot-session")
                     && help.contains("--agy-session")
+                    && help.contains("--acp-session")
+                    && help.contains("--grok-session")
             );
         }
     }
@@ -223,6 +231,10 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                 "agy-dir",
                 "copilot-session",
                 "agy-session",
+                "acp-dir",
+                "grok-dir",
+                "acp-session",
+                "grok-session",
             ]
             .iter()
             .all(|flag| output.contains(flag)),

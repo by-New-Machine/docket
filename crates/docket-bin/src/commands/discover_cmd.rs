@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 use docket_adapters::{
-    AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CompiledPolicyRules, CopilotAdapter,
-    DiscoveredSession, GeminiCliAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, PluginAdapter,
-    PluginSandboxConfig, PolicySessionTarget, SourceAdapter, T3Adapter, ZedAdapter,
-    discover_plugin_adapters,
+    AcpAdapter, AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CompiledPolicyRules,
+    CopilotAdapter, DiscoveredSession, GeminiCliAdapter, GrokAdapter, HermesAdapter,
+    OpenCodeAdapter, PiAdapter, PluginAdapter, PluginSandboxConfig, PolicySessionTarget,
+    SourceAdapter, T3Adapter, ZedAdapter, discover_plugin_adapters,
 };
 use docket_redact::{RedactionEngine, Redactor};
 use docket_spec::{ArchivePolicy, Classification};
@@ -40,6 +40,10 @@ pub enum Source {
     Copilot,
     /// Antigravity standalone and T3-managed sessions.
     Agy,
+    /// Universal ACP JSON-RPC 2.0 session logs.
+    Acp,
+    /// Grok Build sessions.
+    Grok,
     /// Executable docket-adapter-* plugins on PATH.
     Plugin,
 }
@@ -83,13 +87,19 @@ pub struct SourcePaths {
         help = "Read Antigravity sessions from this directory [env: DOCKET_AGY_DIR]"
     )]
     pub agy_dir: Option<PathBuf>,
+    /// Read ACP JSON-RPC session logs from this directory (default: ~/.local/share/acp/sessions).
+    #[arg(long, value_name = "PATH")]
+    pub acp_dir: Option<PathBuf>,
+    /// Read Grok Build sessions from this directory (default: ~/.grok/sessions).
+    #[arg(long, value_name = "PATH")]
+    pub grok_dir: Option<PathBuf>,
 }
 
 pub(super) fn reserved(name: &str) -> bool {
     matches!(
         name,
         "t3" | "codex" | "claude" | "opencode" | "gemini-cli" | "zed" | "pi" | "hermes" | "copilot"
-        | "agy"
+        | "agy" | "acp" | "grok"
     )
 }
 
@@ -172,6 +182,14 @@ impl SourcePaths {
         let adapter = (!roots.is_empty()).then(|| AgyAdapter::from_roots(roots));
         Ok((adapter, false))
     }
+    pub(super) fn acp_dir(&self) -> PathBuf {
+        self.acp_dir.clone().unwrap_or_else(paths::default_acp_dir)
+    }
+    pub(super) fn grok_dir(&self) -> PathBuf {
+        self.grok_dir
+            .clone()
+            .unwrap_or_else(paths::default_grok_dir)
+    }
 
     pub(crate) fn adapters(
         &self,
@@ -217,6 +235,12 @@ impl SourcePaths {
             && let (Some(adapter), _) = self.resolve_agy_adapter()?
         {
             adapters.push(Box::new(adapter));
+        }
+        if wanted(Source::Acp) && (self.acp_dir.is_some() || self.acp_dir().is_dir()) {
+            adapters.push(Box::new(AcpAdapter::new(self.acp_dir())));
+        }
+        if wanted(Source::Grok) && (self.grok_dir.is_some() || self.grok_dir().is_dir()) {
+            adapters.push(Box::new(GrokAdapter::new(self.grok_dir())));
         }
         if wanted(Source::Plugin) {
             for plugin in discover_plugin_adapters() {

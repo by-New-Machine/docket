@@ -1,3 +1,4 @@
+mod acp_grok;
 mod copilot_agy;
 mod gemini_zed;
 mod pi_hermes;

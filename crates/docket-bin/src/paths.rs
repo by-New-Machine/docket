@@ -497,6 +497,36 @@ pub fn default_gemini_dir() -> PathBuf {
     default_home_dir().join(".gemini").join("tmp")
 }
 
+/// Default universal ACP session log directory (`DOCKET_ACP_DIR` or `~/.local/share/acp/sessions`).
+#[must_use]
+pub fn default_acp_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("DOCKET_ACP_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_allowed_local_disk_path(p))
+    {
+        return dir;
+    }
+    default_home_dir()
+        .join(".local")
+        .join("share")
+        .join("acp")
+        .join("sessions")
+}
+
+/// Default Grok Build session directory (`DOCKET_GROK_DIR` or `~/.grok/sessions`).
+#[must_use]
+pub fn default_grok_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("DOCKET_GROK_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_allowed_local_disk_path(p))
+    {
+        return dir;
+    }
+    default_home_dir().join(".grok").join("sessions")
+}
+
 /// Default Zed agent thread database for the current platform.
 #[must_use]
 pub fn default_zed_db() -> PathBuf {

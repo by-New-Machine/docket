@@ -332,6 +332,7 @@ impl SourceAdapter for ZedAdapter {
             outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
             outcome: outcome_from_events(&events),
             raw_artifact: self.export(&row, thread)?,
+            extra_raw_artifacts: Vec::new(),
             events,
         })
     }

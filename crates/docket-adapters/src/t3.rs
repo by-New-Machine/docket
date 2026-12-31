@@ -495,6 +495,7 @@ impl SourceAdapter for T3Adapter {
                 raw_data: crate::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
+            extra_raw_artifacts: Vec::new(),
             events,
         })
     }

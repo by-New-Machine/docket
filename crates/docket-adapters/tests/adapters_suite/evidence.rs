@@ -636,6 +636,8 @@ fn legacy_native_exit_values_have_no_reliable_origin() -> TestResult {
         "hermes",
         "copilot",
         "agy",
+        "acp",
+        "grok",
         "example-plugin",
     ] {
         let mut observer = CheckObserver::default();

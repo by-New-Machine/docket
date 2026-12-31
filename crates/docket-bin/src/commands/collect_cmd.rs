@@ -4,9 +4,9 @@ use chrono::{SecondsFormat, Utc};
 use clap::Args;
 use docket_adapters::hash::sha256_digest;
 use docket_adapters::{
-    AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter, GeminiCliAdapter,
-    HermesAdapter, OpenCodeAdapter, PiAdapter, PolicySessionTarget, SourceAdapter, StageOptions,
-    T3Adapter, ZedAdapter,
+    AcpAdapter, AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter,
+    GeminiCliAdapter, GrokAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, PolicySessionTarget,
+    SourceAdapter, StageOptions, T3Adapter, ZedAdapter,
     find_heuristic_codex_match, link_sessions, stage_case,
 };
 use docket_index::{
@@ -59,6 +59,12 @@ pub struct CollectArgs {
     /// Collect an Antigravity session by native ID.
     #[arg(long)]
     pub agy_session: Option<String>,
+    /// Collect a universal ACP session by native ID.
+    #[arg(long)]
+    pub acp_session: Option<String>,
+    /// Collect a Grok Build session by native ID.
+    #[arg(long)]
+    pub grok_session: Option<String>,
     #[command(flatten)]
     pub plugin: super::discover_cmd::PluginArgs,
     /// Load this native session through the selected plugin.
@@ -88,13 +94,15 @@ enum SelectedSource<'a> {
     Hermes(&'a str),
     Copilot(&'a str),
     Agy(&'a str),
+    Acp(&'a str),
+    Grok(&'a str),
     Plugin(&'a str),
 }
 
 fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)> {
     const SOURCE_FLAGS: &str = "--t3-thread, --codex-thread, --claude-session, --opencode-session, \
                                 --gemini-session, --zed-thread, --pi-session, --hermes-session, \
-                                --copilot-session, --agy-session, \
+                                --copilot-session, --agy-session, --acp-session, --grok-session, \
                                 or --plugin-*";
     let mut selected = None;
     for candidate in [
@@ -112,6 +120,8 @@ fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)>
         args.hermes_session.as_deref().map(SelectedSource::Hermes),
         args.copilot_session.as_deref().map(SelectedSource::Copilot),
         args.agy_session.as_deref().map(SelectedSource::Agy),
+        args.acp_session.as_deref().map(SelectedSource::Acp),
+        args.grok_session.as_deref().map(SelectedSource::Grok),
     ]
     .into_iter()
     .flatten()
@@ -166,6 +176,8 @@ fn resolve_linked_case(
             let adapter = adapter.unwrap_or_else(|| AgyAdapter::from_roots(Vec::new()));
             (Box::new(adapter), id)
         }
+        SelectedSource::Acp(id) => (Box::new(AcpAdapter::new(inputs.acp_dir())), id),
+        SelectedSource::Grok(id) => (Box::new(GrokAdapter::new(inputs.grok_dir())), id),
         SelectedSource::Plugin(session) => {
             (Box::new(args.plugin.adapter(paths, Vec::new())?), session)
         }

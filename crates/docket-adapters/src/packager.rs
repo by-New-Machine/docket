@@ -352,34 +352,39 @@ fn assemble_staged_files(
 ) -> Result<(BTreeMap<SafeRelPath, Bytes>, Vec<ManifestArtifactEntry>), AdapterError> {
     let mut files_content: BTreeMap<SafeRelPath, Bytes> = BTreeMap::new();
     let mut seen_raw_stems = std::collections::BTreeSet::new();
-    let mut artifacts = Vec::with_capacity(sessions.len());
+    let total_artifacts = sessions
+        .iter()
+        .map(|s| 1 + s.extra_raw_artifacts.len())
+        .sum();
+    let mut artifacts = Vec::with_capacity(total_artifacts);
 
     for session in sessions {
-        let raw = &session.raw_artifact;
-        let stem_key = raw.raw_filename.as_str().to_ascii_lowercase();
-        if !seen_raw_stems.insert(stem_key) {
-            return Err(AdapterError::MalformedRecord(format!(
-                "duplicate raw artifact filename: raw/{}",
-                raw.raw_filename.as_str()
-            )));
-        }
-        for (rel, bytes) in raw.staged_entries()? {
-            if files_content.contains_key(&rel) {
+        for raw in session.all_raw_artifacts() {
+            let stem_key = raw.raw_filename.as_str().to_ascii_lowercase();
+            if !seen_raw_stems.insert(stem_key) {
                 return Err(AdapterError::MalformedRecord(format!(
-                    "duplicate raw artifact filename: {}",
-                    rel.as_str()
+                    "duplicate raw artifact filename: raw/{}",
+                    raw.raw_filename.as_str()
                 )));
             }
-            files_content.insert(rel, bytes);
+            for (rel, bytes) in raw.staged_entries()? {
+                if files_content.contains_key(&rel) {
+                    return Err(AdapterError::MalformedRecord(format!(
+                        "duplicate raw artifact filename: {}",
+                        rel.as_str()
+                    )));
+                }
+                files_content.insert(rel, bytes);
+            }
+            artifacts.push(ManifestArtifactEntry {
+                artifact_id: raw.artifact_id.clone(),
+                source: raw.source.clone(),
+                storage_kind: raw.storage_kind.clone(),
+                source_path: raw.source_path.to_string_lossy().into_owned(),
+                raw_sha256: raw.raw_sha256.clone(),
+                size_bytes: raw.total_bytes(),
+            });
         }
-        artifacts.push(ManifestArtifactEntry {
-            artifact_id: raw.artifact_id.clone(),
-            source: raw.source.clone(),
-            storage_kind: raw.storage_kind.clone(),
-            source_path: raw.source_path.to_string_lossy().into_owned(),
-            raw_sha256: raw.raw_sha256.clone(),
-            size_bytes: raw.total_bytes(),
-        });
     }
 
     files_content.insert(SafeRelPath::parse("sanitized/events.jsonl")?, jsonl);
@@ -412,7 +417,9 @@ pub fn stage_case(
     let exclusions = ExcludedPaths::compile(opts)?;
     exclusions.check_cwds(&linked.sessions)?;
     for session in &linked.sessions {
-        let _ = session.raw_artifact.staged_entries()?;
+        for raw in session.all_raw_artifacts() {
+            let _ = raw.staged_entries()?;
+        }
     }
 
     let mut redactions = Redactions {

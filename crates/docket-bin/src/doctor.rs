@@ -133,6 +133,8 @@ fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
         crate::commands::Source::Hermes,
         crate::commands::Source::Copilot,
         crate::commands::Source::Agy,
+        crate::commands::Source::Acp,
+        crate::commands::Source::Grok,
         crate::commands::Source::Plugin,
     ];
     for kind in ordered_sources {
@@ -162,6 +164,8 @@ fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
                 "hermes" => inputs.hermes_db.is_some(),
                 "copilot" => inputs.copilot_explicit(),
                 "agy" => inputs.agy_explicit(),
+                "acp" => inputs.acp_dir.is_some(),
+                "grok" => inputs.grok_dir.is_some(),
                 _ => {
                     // Health checks list installed plugins without executing third-party code.
                     sources.push(format!("plugin:{name}"));

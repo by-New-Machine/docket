@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod agy;
 pub mod blobs;
 pub mod claude;
@@ -7,6 +8,7 @@ pub mod distiller;
 mod evidence;
 pub mod gemini_cli;
 pub mod git_origin;
+pub mod grok;
 pub mod hash;
 pub mod hermes;
 mod jsonl_stream;
@@ -29,6 +31,7 @@ use bytes::Bytes;
 use docket_spec::{Actor, EventType, HexDigest64, SafeFilename, SafeRelPath, SpecError};
 use thiserror::Error;
 
+pub use acp::AcpAdapter;
 pub use agy::AgyAdapter;
 pub use blobs::{BLOB_THRESHOLD_BYTES, OffloadOutcome, PREVIEW_EDGE_CHARS, offload_event_content};
 pub use claude::ClaudeAdapter;
@@ -43,6 +46,7 @@ pub use git_origin::{
     CwdOriginScan, canonicalize_deepest_ancestor, collect_repo_ids_for_cwd, infer_repo_id_from_cwd,
     inspect_cwd_origins,
 };
+pub use grok::GrokAdapter;
 pub use hermes::HermesAdapter;
 pub use linker::{LinkedCase, find_heuristic_codex_match, link_sessions, make_case_id};
 pub use opencode::OpenCodeAdapter;
@@ -363,7 +367,15 @@ pub struct SourceSession {
     pub outcome: String,
     pub outcome_origin: docket_spec::OutcomeOrigin,
     pub raw_artifact: RawArtifactPayload,
+    pub extra_raw_artifacts: Vec<RawArtifactPayload>,
     pub events: Vec<RawAdapterEvent>,
+}
+
+impl SourceSession {
+    /// Iterates over the primary raw artifact followed by any companion raw artifacts.
+    pub fn all_raw_artifacts(&self) -> impl Iterator<Item = &RawArtifactPayload> {
+        std::iter::once(&self.raw_artifact).chain(self.extra_raw_artifacts.iter())
+    }
 }
 
 pub trait SourceAdapter: Send + Sync {
