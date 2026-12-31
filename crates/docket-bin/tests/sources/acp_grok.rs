@@ -240,7 +240,7 @@ fn discover_collect_sync_and_doctor_work_for_acp_and_grok() -> TestResult {
         assert_eq!(second["skipped"], 1);
     }
 
-    // Doctor counts explicit sources and detects default/env sources without reading contents.
+    // Doctor counts explicit CLI and env-override sources and detects defaults without probing.
     assert_eq!(
         doctor(&cli, &PATHS, 0)?,
         "acp (1 sessions), grok (1 sessions)"
@@ -260,7 +260,7 @@ fn discover_collect_sync_and_doctor_work_for_acp_and_grok() -> TestResult {
         .find(|c| c["name"] == "local_sources_detected")
         .and_then(|c| c["detail"].as_str())
         .ok_or("detail")?;
-    assert_eq!(detail, "acp, grok");
+    assert_eq!(detail, "acp (1 sessions), grok (1 sessions)");
     Ok(())
 }
 
@@ -428,6 +428,189 @@ fn t3_multi_provider_linking_loads_grok_session() -> TestResult {
     assert!(
         help.contains("--grok-dir"),
         "collect --help missing --grok-dir"
+    );
+    assert!(
+        help.contains("DOCKET_ACP_DIR") && help.contains("DOCKET_GROK_DIR"),
+        "collect --help missing DOCKET_ACP_DIR / DOCKET_GROK_DIR"
+    );
+    Ok(())
+}
+
+#[test]
+fn acp_and_grok_env_overrides_fail_closed_without_home_fallback() -> TestResult {
+    let cli = fixture()?;
+    cli.run(&["init"], 0)?;
+
+    // Populate default $HOME stores to prove invalid env vars NEVER fall back to $HOME.
+    fs::create_dir_all(cli.path(".local/share/acp"))?;
+    fs::rename(
+        cli.path("acp-sessions"),
+        cli.path(".local/share/acp/sessions"),
+    )?;
+    fs::create_dir_all(cli.path(".grok"))?;
+    fs::rename(cli.path("grok-sessions"), cli.path(".grok/sessions"))?;
+
+    let parent_traversal = cli.path("grok/../.grok/sessions");
+    let parent_str = parent_traversal.to_string_lossy().into_owned();
+    for (var, source, bad_val) in [
+        ("DOCKET_ACP_DIR", "acp", "./acp-sessions"),
+        ("DOCKET_ACP_DIR", "acp", "//unc/share"),
+        ("DOCKET_ACP_DIR", "acp", parent_str.as_str()),
+        ("DOCKET_GROK_DIR", "grok", "./grok-sessions"),
+        ("DOCKET_GROK_DIR", "grok", "//unc/share"),
+        ("DOCKET_GROK_DIR", "grok", parent_str.as_str()),
+    ] {
+        let disc = cli
+            .command()
+            .env(var, bad_val)
+            .args(["discover", "--source", source, "--json"])
+            .output()?;
+        assert_eq!(
+            disc.status.code(),
+            Some(2),
+            "{var}={bad_val} should fail closed on discover"
+        );
+        let doc = cli
+            .command()
+            .env(var, bad_val)
+            .args(["doctor", "--json"])
+            .output()?;
+        assert_eq!(
+            doc.status.code(),
+            Some(1),
+            "{var}={bad_val} should fail doctor"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_t3_symlink_db(path: &std::path::Path, repo: &std::path::Path) -> TestResult {
+    let t3 = rusqlite::Connection::open(path)?;
+    t3.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+         CREATE TABLE orchestration_v2_projection_threads (
+             thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT,
+             runtime_mode TEXT, interaction_mode TEXT, active_provider_thread_id TEXT,
+             created_at TEXT, updated_at TEXT, deleted_at TEXT, branch TEXT, settings_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+             thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, ordinal INTEGER, payload_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_messages (
+             thread_id TEXT, message_id TEXT, run_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_turn_items (
+             thread_id TEXT, turn_item_id TEXT, run_id TEXT, parent_item_id TEXT,
+             ordinal INTEGER, type TEXT, payload_json TEXT
+         );",
+    )?;
+    t3.execute(
+        "INSERT INTO projection_projects VALUES ('p1', 'demo', ?1)",
+        [repo.to_string_lossy().as_ref()],
+    )?;
+    t3.execute_batch(&format!(
+        "INSERT INTO orchestration_v2_projection_threads VALUES
+             ('t3-grok-sym', 'p1', 'Grok sym', 'grok', 'auto', 'default', 'pt-g', '{UPDATED}', '{UPDATED}', NULL, NULL, '{{}}'),
+             ('t3-oc-sym', 'p1', 'OC sym', 'opencode', 'auto', 'default', 'pt-o', '{UPDATED}', '{UPDATED}', NULL, NULL, '{{}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+             ('t3-grok-sym', 'pt-g', 'grok', 'active', 1, '{{\"nativeThreadRef\":{{\"strength\":\"strong\",\"nativeId\":\"{GROK_ID}\"}}}}'),
+             ('t3-oc-sym', 'pt-o', 'opencode', 'active', 1, '{{\"nativeThreadRef\":{{\"strength\":\"strong\",\"nativeId\":\"oc-sym-1\"}}}}');
+         INSERT INTO orchestration_v2_projection_turn_items VALUES
+             ('t3-grok-sym', 'ti-1', 'r1', NULL, 1, 'user_message', '{{\"text\":\"Grok\",\"startedAt\":\"{UPDATED}\"}}'),
+             ('t3-oc-sym', 'ti-2', 'r2', NULL, 1, 'user_message', '{{\"text\":\"OC\",\"startedAt\":\"{UPDATED}\"}}');"
+    ))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_grok_env_and_opencode_db_fail_closed_in_discover_doctor_and_t3_linking() -> TestResult
+{
+    use std::os::unix::fs::symlink;
+
+    let cli = fixture()?;
+    cli.run(&["init"], 0)?;
+    let repo = cli.path("repo");
+    fs::create_dir_all(&repo)?;
+
+    let grok_link = cli.path("grok-link");
+    symlink(cli.path("grok-sessions"), &grok_link)?;
+
+    let disc_grok = cli
+        .command()
+        .env("DOCKET_GROK_DIR", &grok_link)
+        .args(["discover", "--source", "grok", "--json"])
+        .output()?;
+    assert_eq!(disc_grok.status.code(), Some(1));
+    let doc_grok = cli
+        .command()
+        .env("DOCKET_GROK_DIR", &grok_link)
+        .args(["doctor", "--json"])
+        .output()?;
+    assert_eq!(doc_grok.status.code(), Some(1));
+
+    let oc_real = cli.path("opencode-real.db");
+    let oc = rusqlite::Connection::open(&oc_real)?;
+    oc.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+         INSERT INTO session VALUES ('oc-sym-1', 'p1', '/repo', 'Symlink OC', 1775815200, 1775815205);
+         INSERT INTO message VALUES ('m1', 'oc-sym-1', 1775815200, '{\"role\":\"user\"}');
+         INSERT INTO part VALUES ('pt1', 'm1', 'oc-sym-1', 1775815201, '{\"type\":\"text\",\"text\":\"Hello\"}');",
+    )?;
+    drop(oc);
+    let oc_link = cli.path("opencode-link.db");
+    symlink(&oc_real, &oc_link)?;
+
+    let disc_oc = cli.run(
+        &[
+            "discover",
+            "--source",
+            "opencode",
+            "--opencode-db",
+            "opencode-link.db",
+        ],
+        1,
+    )?;
+    assert!(
+        disc_oc.contains("symlink") || disc_oc.contains("opencode discovery failed"),
+        "{disc_oc}"
+    );
+
+    write_t3_symlink_db(&cli.path("t3.sqlite"), &repo)?;
+
+    // Symlinked DOCKET_GROK_DIR fails closed during T3 linking instead of skipping.
+    let col_grok = cli
+        .command()
+        .env("DOCKET_GROK_DIR", &grok_link)
+        .args([
+            "collect",
+            "--t3-thread",
+            "t3-grok-sym",
+            "--t3-db",
+            "t3.sqlite",
+        ])
+        .output()?;
+    assert_eq!(col_grok.status.code(), Some(2));
+
+    // Symlinked --opencode-db fails closed during T3 linking instead of following the link.
+    let col_oc = cli.run(
+        &[
+            "collect",
+            "--t3-thread",
+            "t3-oc-sym",
+            "--t3-db",
+            "t3.sqlite",
+            "--opencode-db",
+            "opencode-link.db",
+        ],
+        2,
+    )?;
+    assert!(
+        col_oc.contains("failed to load linked opencode"),
+        "{col_oc}"
     );
     Ok(())
 }

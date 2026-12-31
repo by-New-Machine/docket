@@ -87,11 +87,17 @@ pub struct SourcePaths {
         help = "Read Antigravity sessions from this directory [env: DOCKET_AGY_DIR]"
     )]
     pub agy_dir: Option<PathBuf>,
-    /// Read ACP JSON-RPC session logs from this directory (default: ~/.local/share/acp/sessions).
-    #[arg(long, value_name = "PATH")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read ACP JSON-RPC session logs from this directory [env: DOCKET_ACP_DIR]"
+    )]
     pub acp_dir: Option<PathBuf>,
-    /// Read Grok Build sessions from this directory (default: ~/.grok/sessions).
-    #[arg(long, value_name = "PATH")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read Grok Build sessions from this directory [env: DOCKET_GROK_DIR]"
+    )]
     pub grok_dir: Option<PathBuf>,
 }
 
@@ -114,6 +120,10 @@ pub(super) fn reserved(name: &str) -> bool {
 
 pub(super) fn is_regular_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+pub(super) fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
 }
 
 pub(super) fn codex_state(dir: &Path) -> bool {
@@ -191,13 +201,29 @@ impl SourcePaths {
         let adapter = (!roots.is_empty()).then(|| AgyAdapter::from_roots(roots));
         Ok((adapter, false))
     }
-    pub(super) fn acp_dir(&self) -> PathBuf {
-        self.acp_dir.clone().unwrap_or_else(paths::default_acp_dir)
+    pub(crate) fn acp_explicit(&self) -> bool {
+        self.acp_dir.is_some() || paths::env_acp_dir().is_some()
     }
-    pub(super) fn grok_dir(&self) -> PathBuf {
-        self.grok_dir
-            .clone()
-            .unwrap_or_else(paths::default_grok_dir)
+    pub(crate) fn grok_explicit(&self) -> bool {
+        self.grok_dir.is_some() || paths::env_grok_dir().is_some()
+    }
+    pub(crate) fn resolve_acp_dir(&self) -> Result<(PathBuf, bool), String> {
+        if let Some(dir) = &self.acp_dir {
+            return Ok((dir.clone(), true));
+        }
+        if let Some(env_dir) = paths::env_acp_dir() {
+            return env_dir.map(|dir| (dir, true));
+        }
+        Ok((paths::default_acp_dir(), false))
+    }
+    pub(crate) fn resolve_grok_dir(&self) -> Result<(PathBuf, bool), String> {
+        if let Some(dir) = &self.grok_dir {
+            return Ok((dir.clone(), true));
+        }
+        if let Some(env_dir) = paths::env_grok_dir() {
+            return env_dir.map(|dir| (dir, true));
+        }
+        Ok((paths::default_grok_dir(), false))
     }
 
     pub(crate) fn adapters(
@@ -218,7 +244,8 @@ impl SourcePaths {
         {
             adapters.push(Box::new(ClaudeAdapter::new(self.claude_dir())));
         }
-        if wanted(Source::OpenCode) && (self.opencode_db.is_some() || self.opencode_db().is_file())
+        if wanted(Source::OpenCode)
+            && (self.opencode_db.is_some() || is_regular_file(&self.opencode_db()))
         {
             adapters.push(Box::new(OpenCodeAdapter::new(self.opencode_db())));
         }
@@ -245,11 +272,17 @@ impl SourcePaths {
         {
             adapters.push(Box::new(adapter));
         }
-        if wanted(Source::Acp) && (self.acp_dir.is_some() || self.acp_dir().is_dir()) {
-            adapters.push(Box::new(AcpAdapter::new(self.acp_dir())));
+        if wanted(Source::Acp) {
+            let (dir, explicit) = self.resolve_acp_dir()?;
+            if explicit || is_regular_dir(&dir) {
+                adapters.push(Box::new(AcpAdapter::new(dir)));
+            }
         }
-        if wanted(Source::Grok) && (self.grok_dir.is_some() || self.grok_dir().is_dir()) {
-            adapters.push(Box::new(GrokAdapter::new(self.grok_dir())));
+        if wanted(Source::Grok) {
+            let (dir, explicit) = self.resolve_grok_dir()?;
+            if explicit || is_regular_dir(&dir) {
+                adapters.push(Box::new(GrokAdapter::new(dir)));
+            }
         }
         if wanted(Source::Plugin) {
             for plugin in discover_plugin_adapters() {

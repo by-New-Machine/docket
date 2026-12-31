@@ -496,16 +496,9 @@ pub fn default_gemini_dir() -> PathBuf {
     default_home_dir().join(".gemini").join("tmp")
 }
 
-/// Default universal ACP session log directory (`DOCKET_ACP_DIR` or `~/.local/share/acp/sessions`).
+/// Default universal ACP session log directory (`~/.local/share/acp/sessions`).
 #[must_use]
 pub fn default_acp_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("DOCKET_ACP_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| is_allowed_local_disk_path(p))
-    {
-        return dir;
-    }
     default_home_dir()
         .join(".local")
         .join("share")
@@ -513,16 +506,9 @@ pub fn default_acp_dir() -> PathBuf {
         .join("sessions")
 }
 
-/// Default Grok Build session directory (`DOCKET_GROK_DIR` or `~/.grok/sessions`).
+/// Default Grok Build session directory (`~/.grok/sessions`).
 #[must_use]
 pub fn default_grok_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("DOCKET_GROK_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| is_allowed_local_disk_path(p))
-    {
-        return dir;
-    }
     default_home_dir().join(".grok").join("sessions")
 }
 
@@ -628,6 +614,16 @@ pub(crate) fn env_copilot_dir() -> Option<Result<PathBuf, String>> {
 /// Explicit Antigravity root directory from `DOCKET_AGY_DIR`, if set.
 pub(crate) fn env_agy_dir() -> Option<Result<PathBuf, String>> {
     explicit_env_dir("DOCKET_AGY_DIR")
+}
+
+/// Explicit universal ACP session directory from `DOCKET_ACP_DIR`, if set.
+pub(crate) fn env_acp_dir() -> Option<Result<PathBuf, String>> {
+    explicit_env_dir("DOCKET_ACP_DIR")
+}
+
+/// Explicit Grok Build session directory from `DOCKET_GROK_DIR`, if set.
+pub(crate) fn env_grok_dir() -> Option<Result<PathBuf, String>> {
+    explicit_env_dir("DOCKET_GROK_DIR")
 }
 
 /// Default GitHub Copilot CLI session state directory (`~/.copilot/session-state`).

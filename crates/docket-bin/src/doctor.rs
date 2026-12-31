@@ -145,6 +145,8 @@ fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
                 let label = match kind {
                     crate::commands::Source::Copilot => "copilot",
                     crate::commands::Source::Agy => "agy",
+                    crate::commands::Source::Acp => "acp",
+                    crate::commands::Source::Grok => "grok",
                     _ => "source",
                 };
                 sources.push(format!("{label} discovery failed: {error}"));
@@ -164,8 +166,8 @@ fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
                 "hermes" => inputs.hermes_db.is_some(),
                 "copilot" => inputs.copilot_explicit(),
                 "agy" => inputs.agy_explicit(),
-                "acp" => inputs.acp_dir.is_some(),
-                "grok" => inputs.grok_dir.is_some(),
+                "acp" => inputs.acp_explicit(),
+                "grok" => inputs.grok_explicit(),
                 _ => {
                     // Health checks list installed plugins without executing third-party code.
                     sources.push(format!("plugin:{name}"));

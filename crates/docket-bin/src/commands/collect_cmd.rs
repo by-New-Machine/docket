@@ -176,8 +176,14 @@ fn resolve_linked_case(
             let adapter = adapter.unwrap_or_else(|| AgyAdapter::from_roots(Vec::new()));
             (Box::new(adapter), id)
         }
-        SelectedSource::Acp(id) => (Box::new(AcpAdapter::new(inputs.acp_dir())), id),
-        SelectedSource::Grok(id) => (Box::new(GrokAdapter::new(inputs.grok_dir())), id),
+        SelectedSource::Acp(id) => {
+            let (dir, _) = inputs.resolve_acp_dir().map_err(invalid_argument)?;
+            (Box::new(AcpAdapter::new(dir)), id)
+        }
+        SelectedSource::Grok(id) => {
+            let (dir, _) = inputs.resolve_grok_dir().map_err(invalid_argument)?;
+            (Box::new(GrokAdapter::new(dir)), id)
+        }
         SelectedSource::Plugin(session) => {
             (Box::new(args.plugin.adapter(paths, Vec::new())?), session)
         }
@@ -255,8 +261,10 @@ fn linked_adapter_for_provider(
             .map(|(adapter, _)| adapter.map(|a| Box::new(a) as Box<dyn SourceAdapter>)),
         "opencode" => {
             let db = inputs.opencode_db();
-            Ok((inputs.opencode_db.is_some() || db.is_file())
-                .then(|| Box::new(OpenCodeAdapter::new(db)) as Box<dyn SourceAdapter>))
+            Ok(
+                (inputs.opencode_db.is_some() || super::discover_cmd::is_regular_file(&db))
+                    .then(|| Box::new(OpenCodeAdapter::new(db)) as Box<dyn SourceAdapter>),
+            )
         }
         "claude" | "claudeAgent" | "claude-code" => {
             let dir = inputs.claude_dir();
@@ -266,11 +274,9 @@ fn linked_adapter_for_provider(
             )
         }
         "grok" | "grok-build" => {
-            let dir = inputs.grok_dir();
-            Ok(
-                (inputs.grok_dir.is_some() || super::discover_cmd::is_regular_dir(&dir))
-                    .then(|| Box::new(GrokAdapter::new(dir)) as Box<dyn SourceAdapter>),
-            )
+            let (dir, explicit) = inputs.resolve_grok_dir()?;
+            Ok((explicit || super::discover_cmd::is_regular_dir(&dir))
+                .then(|| Box::new(GrokAdapter::new(dir)) as Box<dyn SourceAdapter>))
         }
         _ => Ok(None),
     }
