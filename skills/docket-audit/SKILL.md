@@ -1,16 +1,16 @@
 ---
 name: docket-audit
-description: Audit coding-agent skills and project rules against real Docket session evidence using a 4-rubric scoring protocol (0-3). Use when reviewing whether a skill or rule causes missed/false triggers, stale instructions, rework loops, or context waste across T3, Codex, Claude Code, OpenCode, Gemini CLI, Zed, or plugin sessions.
+description: Audit coding-agent skills and project rules against real Docket session evidence using a 4-rubric scoring protocol (0-3). Use when reviewing whether a skill or rule causes missed/false triggers, stale instructions, rework loops, or context waste across T3, Antigravity, Codex, OpenCode, Grok Build, Pi, Copilot, Hermes, Claude Code, Gemini CLI, Zed, ACP, or plugin sessions.
 license: Apache-2.0
 compatibility: Requires the docket CLI or a configured Docket read-only MCP server (stdio or HTTP).
 metadata:
   author: loutab4k
-  version: "0.3.0"
+  version: "0.4.0"
 ---
 
 # Docket Skill Audit Guide
 
-Audit existing agent skills (`SKILL.md`), repository instructions (`AGENTS.md`, `CLAUDE.md`), and workflow rules using sanitized session evidence from Docket. This protocol is harness-agnostic and applies equally to sessions collected from `t3`, `codex`, `claude`, `opencode`, `gemini-cli`, `zed`, and `plugin` adapters. Print this version-matched guide anytime with `docket skills get --audit` (or list bundled guides with `docket skills list`).
+Audit existing agent skills (`SKILL.md`), repository instructions (`AGENTS.md`, `CLAUDE.md`), and workflow rules using sanitized session evidence from Docket. This protocol is harness-agnostic and applies equally to sessions collected from `t3`, `agy`, `codex`, `opencode`, `grok`, `pi`, `copilot`, `hermes`, `claude`, `gemini-cli`, `zed`, `acp`, and `plugin` adapters. Print this version-matched guide anytime with `docket skills get --audit` (or list bundled guides with `docket skills list`).
 
 ## Security boundaries
 

@@ -82,7 +82,7 @@ Choose either a verified GitHub release binary or a source build.
 
 **Build from source (Linux):**
 
-Use Rust 1.95 or newer, a native C toolchain, `pkg-config` and `binutils`. Run the [dependency checks](../CONTRIBUTING.md#verify-release-isolation) and [separate builds and binary checks](../SECURITY.md#release-isolation) on the trusted build machine. Keep the unstripped CLI as a positive control there. Copy only the checked daemon to the server and install it from your protected transfer directory.
+Use Rust 1.101 or newer, a native C toolchain, `pkg-config` and `binutils`. Run the [dependency checks](../CONTRIBUTING.md#verify-release-isolation) and [separate builds and binary checks](../SECURITY.md#release-isolation) on the trusted build machine. Keep the unstripped CLI as a positive control there. Copy only the checked daemon to the server and install it from your protected transfer directory.
 
 ```bash
 sudo install -o root -g root -m 0755 docketd /usr/local/bin/docketd

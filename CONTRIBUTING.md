@@ -33,7 +33,7 @@ Public issues, pull requests, and discussions in this repository are **never** s
 
 ## Prerequisites
 
-- **Rust 1.95 or newer** (Edition 2024; CI tests MSRV `1.95.0` and the pinned toolchain), Cargo, `rustfmt`, Clippy, and a native C toolchain / linker.
+- **Rust 1.101 or newer** (Edition 2024; CI tests MSRV `1.101.0` and the pinned toolchain), Cargo, `rustfmt`, Clippy, and a native C toolchain / linker.
 - For feature and binary isolation checks on Unix: Bash, `awk`, `nm`, and `strings`.
 - Optional local assurance tools used on security-sensitive changes: [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/), [`kani-verifier`](https://model-checking.github.io/kani/), [`cargo-mutants`](https://mutants.rs/), and [`cargo-insta`](https://insta.rs/).
 - The [workspace manifest](Cargo.toml) commits [`Cargo.lock`](Cargo.lock) — pass `--locked` on checks and builds.

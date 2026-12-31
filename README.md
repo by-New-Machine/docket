@@ -2,13 +2,13 @@
 
 Docket (formerly TraceVault) collects work from coding agents into a local archive. Find a past error across tools, open the exact event that produced it, or select sessions for analysis, training and evaluation. You can start on one machine without a server or a model API.
 
-**This guide matches Docket `0.3.0`.** Earlier [v0.2.x releases](https://github.com/by-New-Machine/docket/releases) predate the rename from `tracevault`, event search, ATIF v2, per-case pseudonymization, content provenance, repo-grouped splits, and independent RLVR assessments. Check `docket --version` before using an installed binary.
+**This guide matches Docket `0.4.0`.** Earlier [v0.2.x releases](https://github.com/by-New-Machine/docket/releases) predate the rename from `tracevault`, event search, ATIF v2, per-case pseudonymization, content provenance, repo-grouped splits, independent RLVR assessments, silent-waste/skill-coverage analytics, `audit-pack`, and the expanded `v0.4.0` native/ACP adapters. Check `docket --version` before using an installed binary.
 
 ## Try a synthetic session
 
 A session ended with the label `success`. Did anything go wrong along the way? This example follows a TLS error from a T3 thread and its linked Codex session to a row in a dataset.
 
-From the repository root, build the CLI with Rust 1.95 or newer, Cargo and a native C toolchain. Cargo may need network access for dependencies. The example uses Cargo's default target directory.
+From the repository root, build the CLI with Rust 1.101 or newer, Cargo and a native C toolchain. Cargo may need network access for dependencies. The example uses Cargo's default target directory.
 
 ```sh
 cargo build --locked -p docket-bin --bin docket
@@ -55,7 +55,7 @@ WHERE event_type = 'error';
 
 ## Before collecting real work
 
-1. **Decide what may enter the archive.** Review [classification and exclusions](docs/privacy-and-data-rights.md) first. Even restricted sessions can be stored. For `discover` and `sync`, choose a [built-in source](docs/working-with-data.md#choose-a-source) to skip plugins. A T3 import can still load linked Codex sessions from the default directory or `--codex-dir DIR`. To run one plugin, specify `--plugin-bin PATH --plugin-name NAME`. Using `--source plugin` alone selects all eligible plugins on `PATH`.
+1. **Decide what may enter the archive.** Review [classification and exclusions](docs/privacy-and-data-rights.md) first. Even restricted sessions can be stored. For `discover` and `sync`, choose a [built-in source](docs/working-with-data.md#choose-a-source) to skip plugins. A T3 import can still load linked Codex, Antigravity, OpenCode, Grok Build or Claude Code sessions from their default directories unless overridden. To run one plugin, specify `--plugin-bin PATH --plugin-name NAME`. Using `--source plugin` alone selects all eligible plugins on `PATH`.
 2. **Protect the local files.** Collection writes plaintext staging and a searchable SQLite index. The vault encrypts raw artifacts and sanitized views under separate keys. The index, cache and exports remain readable on disk. Redaction can miss names, secrets and identifying context. Review each dataset before sharing or training.
 3. **Plan recovery and storage.** Verification covers the artifacts captured by each adapter. A replica alone lacks the workstation keys and index. Docket can [clear verified staging copies](docs/working-with-data.md#manage-disk-space-and-recovery). It leaves the original client sessions in place.
 
@@ -66,8 +66,8 @@ WHERE event_type = 'error';
 | Collect one session, sync a source, search or use the terminal explorer | [Working with data](docs/working-with-data.md) and [demo recording script](docs/demo.tape) |
 | Choose a dataset format or understand skipped cases | [Export formats](docs/working-with-data.md#choose-an-export-format) and [export authorization](docs/privacy-and-data-rights.md#export-authorization) |
 | Separate a reported result, a recorded check, a verifier's decision and a person's acceptance | [Task evidence](docs/task-evidence.md) |
-| Investigate recurring errors and estimate model costs | [Analyze past work](docs/working-with-data.md#analyze-past-work) |
-| Let an agent search through MCP | [Read-only agent guide](skills/docket/SKILL.md) or `docket skills get` |
+| Investigate recurring errors, silent waste, skill coverage and model costs | [Analyze past work](docs/working-with-data.md#analyze-past-work) |
+| Let an agent search through MCP or audit skills | [Read-only agent guide](skills/docket/SKILL.md) (`docket skills get`) and [skill audit guide](skills/docket-audit/SKILL.md) (`docket skills get --audit`) |
 | Connect a new source | [Plugin protocol](docs/plugin-protocol.md) and [sample adapter](examples/plugins/docket-adapter-sample) |
 | Check a release, protect keys or report a security issue | [Security](SECURITY.md) |
 | Run a storage receiver, replicate or enable remote MCP | [Self-hosting](docs/self-hosting.md) |

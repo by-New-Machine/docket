@@ -31,6 +31,6 @@ body:
     attributes:
       label: Environment
       description: Docket version/commit, OS, architecture, Rust version.
-      placeholder: "docket 0.3.0, macOS 15 arm64, rustc 1.95+"
+      placeholder: "docket 0.4.0, macOS 15 arm64, rustc 1.101+"
     validations:
       required: true
