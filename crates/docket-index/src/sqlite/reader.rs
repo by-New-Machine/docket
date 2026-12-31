@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use docket_spec::{
     ArtifactState, CaseId, DataRights, HexDigest64, LinkConfidence, RevisionNumber, SnapshotId,
 };
@@ -46,6 +48,48 @@ pub struct IndexStats {
     pub vault_only_cases: u64,
     pub total_revisions: u64,
     pub verified_revisions: u64,
+}
+
+/// Privacy-safe aggregate classification and `repo_id` coverage summary for diagnostics.
+///
+/// Never exposes private titles, repository identifiers, case identifiers, or file paths;
+/// source breakdowns only emit known built-in adapter labels (all other labels collapse to
+/// `"other"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveClassificationStats {
+    pub total_cases: u64,
+    pub searchable_cases: u64,
+    pub vault_only_cases: u64,
+    pub client_nda_cases: u64,
+    pub secret_only_cases: u64,
+    pub missing_repo_id_cases: u64,
+    pub vault_only_missing_repo_id: u64,
+    pub missing_repo_by_source: BTreeMap<String, u64>,
+}
+
+fn known_source_bucket(case_id: &str) -> &'static str {
+    let Some((_, rest)) = case_id.split_once('_') else {
+        return "other";
+    };
+    let Some((source, _)) = rest.rsplit_once('_') else {
+        return "other";
+    };
+    match source {
+        "t3" => "t3",
+        "codex" => "codex",
+        "claude" | "claude-code" => "claude",
+        "opencode" => "opencode",
+        "gemini-cli" => "gemini-cli",
+        "zed" => "zed",
+        "pi" => "pi",
+        "hermes" => "hermes",
+        "copilot" => "copilot",
+        "agy" | "antigravity" => "agy",
+        "acp" => "acp",
+        "grok" => "grok",
+        "plugin" => "plugin",
+        _ => "other",
+    }
 }
 
 fn case_summaries(selection: &str) -> String {
@@ -157,6 +201,49 @@ impl ReadOnlySqliteIndex {
                 verified_revisions: unsigned(row, 3)?,
             })
         })?)
+    }
+
+    pub fn classification_stats(&self) -> Result<ArchiveClassificationStats, IndexError> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT c.case_id, {EFFECTIVE_POLICY},
+                    (c.repo_id IS NULL OR trim(c.repo_id) = '') AS missing_repo
+             FROM cases c LEFT JOIN revisions h USING (case_id)
+             GROUP BY c.case_id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut stats = ArchiveClassificationStats::default();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let case_id: String = row.get(0)?;
+            let effective_rights: String = row.get(1)?;
+            let effective_sensitivity: String = row.get(2)?;
+            let missing_repo: bool = row.get(4)?;
+
+            stats.total_cases += 1;
+            let is_client_nda = effective_rights == "client_nda";
+            let is_secret_only = !is_client_nda && effective_sensitivity == "secret";
+            let is_vault_only = is_client_nda || is_secret_only;
+            if is_client_nda {
+                stats.client_nda_cases += 1;
+            } else if is_secret_only {
+                stats.secret_only_cases += 1;
+            }
+            if is_vault_only {
+                stats.vault_only_cases += 1;
+            } else {
+                stats.searchable_cases += 1;
+            }
+            if missing_repo {
+                stats.missing_repo_id_cases += 1;
+                if is_vault_only {
+                    stats.vault_only_missing_repo_id += 1;
+                }
+                let bucket = known_source_bucket(&case_id).to_owned();
+                *stats.missing_repo_by_source.entry(bucket).or_insert(0) += 1;
+            }
+        }
+        Ok(stats)
     }
 
     pub fn list_cases(&self, limit: u32) -> Result<Vec<IndexedCaseSummary>, IndexError> {

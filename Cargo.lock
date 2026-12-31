@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "docket-adapters"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "docket-bin"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "docket-daemon"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "blake3",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "docket-export"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "docket-gateway"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "docket-index",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "docket-improve"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "docket-index",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "docket-index"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "docket-redact"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aho-corasick",
  "docket-spec",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "docket-spec"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "proptest",
  "schemars",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "docket-vault"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "age",
  "blake3",

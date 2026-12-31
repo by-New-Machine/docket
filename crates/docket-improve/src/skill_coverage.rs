@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use crate::cards::authorized_cards;
 use crate::trajectory::bps;
-use crate::waste::{SanitizedEventSource, WasteConfig, analyze_case_waste, normalize_tool_name};
+use crate::waste::{
+    SanitizedEventSource, WasteConfig, analyze_case_waste, extract_read_paths, normalize_tool_name,
+};
 use crate::{ImproveError, ImproveFilter};
 
 const MAX_SKILL_NAME_CHARS: usize = 128;
@@ -210,30 +212,60 @@ pub fn analyze_skill_coverage(
     Ok(acc.finish())
 }
 
-/// Deterministically extract all referenced skill names from a case card and optional events.
+/// Deterministically extract invoked or loaded skill names from sanitized tool events.
+///
+/// Only counts explicit skill tool invocations (`skill`, `load_skill`, etc.) and file/shell
+/// read calls targeting a `.../SKILL.md` file (including inline T3 shell command records).
+/// Passive mentions in `ToolResult`, `Message`, `Error`, or card prose are ignored.
 #[must_use]
-pub fn detect_case_skills(card: &CaseCard, events: Option<&[EventSpan]>) -> BTreeSet<String> {
+pub fn detect_case_skills(_card: &CaseCard, events: Option<&[EventSpan]>) -> BTreeSet<String> {
     let mut skills = BTreeSet::new();
-    for text in [&card.title, &card.goal]
-        .into_iter()
-        .chain(&card.what_worked)
-        .chain(&card.dead_ends)
-        .chain(&card.verification_commands)
-    {
-        extract_skill_md_references(text, &mut skills);
-    }
-    if let Some(spans) = events {
-        for event in spans {
-            extract_skill_md_references(&event.content, &mut skills);
-            if event.event_type == EventType::ToolCall
-                && let Some(raw_tool) = event.tool_name.as_deref()
-                && is_skill_tool(&normalize_tool_name(raw_tool))
-            {
-                extract_skill_tool_argument(&event.content, &mut skills);
-            }
+    let Some(spans) = events else {
+        return skills;
+    };
+    for event in spans {
+        let is_call = event.event_type == EventType::ToolCall;
+        let is_inline_cmd = event.is_inline_t3_command();
+        if !is_call && !is_inline_cmd {
+            continue;
+        }
+        let Some(raw_tool) = event.tool_name.as_deref() else {
+            continue;
+        };
+        let tool = normalize_tool_name(raw_tool);
+        if is_call && is_skill_tool(&tool) {
+            extract_skill_tool_argument(&event.content, &mut skills);
+            continue;
+        }
+        for path in extract_read_paths(&tool, &event.content) {
+            extract_skill_md_from_path(&path, &mut skills);
         }
     }
     skills
+}
+
+fn extract_skill_md_from_path(path: &str, out: &mut BTreeSet<String>) {
+    let normalized = path.trim().replace('\\', "/");
+    let Some(parent_path) = normalized.strip_suffix("/SKILL.md").or_else(|| {
+        let len = normalized.len();
+        let suffix_len = "/skill.md".len();
+        if len > suffix_len
+            && normalized
+                .get(len - suffix_len..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case("/skill.md"))
+        {
+            normalized.get(..len - suffix_len)
+        } else {
+            None
+        }
+    }) else {
+        return;
+    };
+    let trimmed = parent_path.trim_end_matches('/');
+    let segment = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if let Some(skill) = normalize_skill_name(segment) {
+        out.insert(skill);
+    }
 }
 
 pub(crate) fn is_success_outcome(outcome: &str) -> bool {
@@ -273,53 +305,6 @@ fn normalize_skill_name(raw: &str) -> Option<String> {
     Some(lower)
 }
 
-fn is_path_boundary(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '='
-        )
-}
-
-fn extract_skill_md_references(text: &str, out: &mut BTreeSet<String>) {
-    let bytes = text.as_bytes();
-    let needle = b"skill.md";
-    if bytes.len() < needle.len() + 2 {
-        return;
-    }
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        let sep = bytes[i];
-        if (sep == b'/' || sep == b'\\')
-            && i + 1 + needle.len() <= bytes.len()
-            && bytes[i + 1..i + 1 + needle.len()].eq_ignore_ascii_case(needle)
-        {
-            let after_idx = i + 1 + needle.len();
-            let valid_after = text.get(after_idx..).is_none_or(|rest| {
-                rest.chars()
-                    .next()
-                    .is_none_or(|ch| is_path_boundary(ch) || matches!(ch, ':' | '#' | '?'))
-            });
-            if valid_after && let Some(prefix) = text.get(..i) {
-                let trimmed = prefix.trim_end_matches(['/', '\\']);
-                let start = trimmed
-                    .char_indices()
-                    .rev()
-                    .find(|&(_, ch)| ch == '/' || ch == '\\' || is_path_boundary(ch) || ch == ':')
-                    .map_or(0, |(pos, ch)| pos + ch.len_utf8());
-                if let Some(segment) = trimmed.get(start..)
-                    && let Some(skill) = normalize_skill_name(segment)
-                {
-                    out.insert(skill);
-                }
-            }
-            i = after_idx;
-            continue;
-        }
-        i += 1;
-    }
-}
-
 fn extract_skill_tool_argument(content: &str, out: &mut BTreeSet<String>) {
     if let Ok(value) = serde_json::from_str::<Value>(content) {
         if let Some(obj) = value.as_object() {
@@ -334,7 +319,7 @@ fn extract_skill_tool_argument(content: &str, out: &mut BTreeSet<String>) {
             for key in ["path", "file_path"] {
                 if let Some(text) = obj.get(key).and_then(Value::as_str) {
                     let before = out.len();
-                    extract_skill_md_references(text, out);
+                    extract_skill_md_from_path(text, out);
                     if out.len() > before {
                         return;
                     }

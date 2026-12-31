@@ -593,3 +593,79 @@ fn v2_to_v3_fast_migration_creates_private_backup_enables_secure_delete_and_supp
     assert_eq!(secure_delete, 1);
     Ok(())
 }
+
+#[test]
+fn classification_stats_handles_frozen_legacy_schema_and_ratcheted_v3_privacy_safely() -> TestResult
+{
+    // 1. Frozen pre-v0.4.1 legacy v0 SQLite schema read via read-only connection without migrating.
+    let legacy_dir = TempDir::new()?;
+    let legacy_path = legacy_dir.path().join("index.sqlite");
+    {
+        let db = Connection::open(&legacy_path)?;
+        legacy_index(&db)?;
+    }
+    let ro_legacy = SqliteIndex::open_readonly(&legacy_path)?;
+    let legacy_stats = ro_legacy.classification_stats()?;
+    assert_eq!(legacy_stats.total_cases, 3);
+    assert_eq!(legacy_stats.searchable_cases, 2);
+    assert_eq!(legacy_stats.vault_only_cases, 1);
+    assert_eq!(legacy_stats.client_nda_cases, 0);
+    assert_eq!(legacy_stats.secret_only_cases, 1);
+    assert_eq!(legacy_stats.missing_repo_id_cases, 1);
+    assert_eq!(legacy_stats.vault_only_missing_repo_id, 1);
+    assert_eq!(legacy_stats.missing_repo_by_source.get("other"), Some(&1));
+    assert_eq!(legacy_stats.missing_repo_by_source.len(), 1);
+    drop(ro_legacy);
+
+    // 2. Current v3 schema with ratcheted history, blank repo_id, and unknown/custom source tokens.
+    let v3_dir = TempDir::new()?;
+    let v3_path = v3_dir.path().join("index.sqlite");
+    drop(SqliteIndex::open(&v3_path)?);
+    {
+        let db = Connection::open(&v3_path)?;
+        db.execute_batch(
+            "INSERT INTO cases (case_id,latest_revision,data_rights,sensitivity,allow_export,
+                benchmark_candidate,link_confidence,repo_id,outcome,title,created_at,updated_at,
+                card_json,error_tags_json,sanitized_excerpt)
+             VALUES
+                ('2026-12-31_agy_11111111', 2, 'own_open', 'normal', 1, 0, 'exact', NULL,
+                 'success', 'Hidden Ratcheted', '1', '2', '{}', '[]', ''),
+                ('2026-12-31_codex_22222222', 1, 'own_private', 'secret', 0, 0, 'exact', '   ',
+                 'success', '[vault_only]', '1', '1', '{}', '[]', ''),
+                ('2026-12-31_acme-secret-client_33333333', 1, 'client_nda', 'secret', 0, 0, 'exact', NULL,
+                 'success', '[vault_only]', '1', '1', '{}', '[]', ''),
+                ('2026-12-31_t3_44444444', 1, 'own_open', 'normal', 1, 0, 'exact', 'github.com/acme/ok',
+                 'success', 'Visible', '1', '1', '{}', '[]', '');
+             INSERT INTO revisions (case_id,revision,data_rights,sensitivity,allow_export,
+                original_data_rights,original_sensitivity,link_confidence,state,manifest_sha256,created_at)
+             VALUES
+                ('2026-12-31_agy_11111111', 1, 'client_nda', 'secret', 0, 'client_nda', 'secret', 'exact', 'distilled', lower(hex(zeroblob(32))), '1'),
+                ('2026-12-31_agy_11111111', 2, 'own_open', 'normal', 1, 'own_open', 'normal', 'exact', 'distilled', lower(hex(zeroblob(32))), '2'),
+                ('2026-12-31_codex_22222222', 1, 'own_private', 'secret', 0, 'own_private', 'secret', 'exact', 'distilled', lower(hex(zeroblob(32))), '1'),
+                ('2026-12-31_acme-secret-client_33333333', 1, 'client_nda', 'secret', 0, 'client_nda', 'secret', 'exact', 'distilled', lower(hex(zeroblob(32))), '1'),
+                ('2026-12-31_t3_44444444', 1, 'own_open', 'normal', 1, 'own_open', 'normal', 'exact', 'distilled', lower(hex(zeroblob(32))), '1');",
+        )?;
+    }
+
+    let ro_v3 = SqliteIndex::open_readonly(&v3_path)?;
+    let v3_stats = ro_v3.classification_stats()?;
+    assert_eq!(v3_stats.total_cases, 4);
+    assert_eq!(v3_stats.searchable_cases, 1);
+    assert_eq!(v3_stats.vault_only_cases, 3);
+    // Case 1 ratchets to client_nda via rev 1; Case 3 is client_nda -> 2 client_nda, 1 secret_only.
+    assert_eq!(v3_stats.client_nda_cases, 2);
+    assert_eq!(v3_stats.secret_only_cases, 1);
+    assert_eq!(v3_stats.missing_repo_id_cases, 3);
+    assert_eq!(v3_stats.vault_only_missing_repo_id, 3);
+    assert_eq!(v3_stats.missing_repo_by_source.get("agy"), Some(&1));
+    assert_eq!(v3_stats.missing_repo_by_source.get("codex"), Some(&1));
+    // Custom/arbitrary case_id source label must collapse to "other" and never echo client names.
+    assert_eq!(v3_stats.missing_repo_by_source.get("other"), Some(&1));
+    assert!(
+        !v3_stats
+            .missing_repo_by_source
+            .keys()
+            .any(|k| k.contains("acme") || k.contains("secret-client"))
+    );
+    Ok(())
+}

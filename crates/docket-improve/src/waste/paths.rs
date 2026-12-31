@@ -2,16 +2,18 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use super::slice::{ReadSlice, ReadTarget, extract_json_read_slice, extract_shell_read_slice};
+
 const MAX_KEY_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SeparatorKind {
+pub(super) enum SeparatorKind {
     Pipe,
     Command,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ShellToken {
+pub(super) enum ShellToken {
     Word(String),
     OutputRedirect { dup_fd: bool },
     InputRedirect,
@@ -26,7 +28,7 @@ pub(crate) fn normalize_tool_name(raw: &str) -> String {
     stripped.trim().to_ascii_lowercase()
 }
 
-fn collapse_bounded(raw: &str) -> String {
+pub(super) fn collapse_bounded(raw: &str) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     for part in raw.split_whitespace() {
@@ -514,7 +516,7 @@ fn is_env_assignment(word: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn segment_words(segment: &[ShellToken]) -> Vec<&str> {
+pub(super) fn segment_words(segment: &[ShellToken]) -> Vec<&str> {
     let mut words = Vec::new();
     let mut idx = 0;
     while idx < segment.len() {
@@ -567,7 +569,124 @@ fn has_file_output_redirect(tokens: &[ShellToken]) -> bool {
     false
 }
 
-fn extract_shell_read_paths(tokens: &[ShellToken]) -> Vec<String> {
+fn normalize_shell_path(raw: &str) -> Option<String> {
+    let path = normalize_path(raw)?;
+    if path.contains(['$', '*', '?', '[', ']', '(', ')', '{', '}'])
+        || matches!(
+            path.as_str(),
+            "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr" | "/dev/tty"
+        )
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn extract_sed_file_paths(words: &[&str]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut has_script = false;
+    let mut skip_next = false;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut after_double_dash = false;
+    for token in words.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !after_double_dash {
+            if *token == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if matches!(*token, "-e" | "-f") {
+                has_script = true;
+                skip_next = true;
+                continue;
+            }
+            if (token.starts_with("-e") || token.starts_with("-f")) && token.len() > 2 {
+                has_script = true;
+                continue;
+            }
+            if token.starts_with('-') {
+                continue;
+            }
+        }
+        positional.push(token);
+    }
+    let file_args = if has_script {
+        positional.as_slice()
+    } else if positional.len() >= 2 {
+        &positional[1..]
+    } else {
+        &[]
+    };
+    for arg in file_args {
+        if let Some(path) = normalize_shell_path(arg) {
+            out.insert(path);
+        }
+    }
+    out
+}
+
+fn is_read_bin(bin: &str) -> bool {
+    matches!(bin, "cat" | "bat" | "less" | "nl" | "head" | "tail" | "sed")
+}
+
+fn is_benign_read_prefix_bin(bin: &str) -> bool {
+    matches!(bin, "cd" | "echo" | "printf" | "pwd" | "true")
+}
+
+fn resolve_with_cwd(cwd: Option<&str>, path: String) -> String {
+    let Some(dir) = cwd else {
+        return path;
+    };
+    if path.starts_with('/') || path.starts_with("~/") {
+        return path;
+    }
+    normalize_path(&format!("{dir}/{path}")).unwrap_or(path)
+}
+
+fn extract_pipeline_read_paths(bin: &str, words: &[&str], cwd: Option<&str>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    match bin {
+        "cat" | "bat" | "less" | "nl" => {
+            for token in words.iter().skip(1) {
+                if !token.starts_with('-')
+                    && let Some(path) = normalize_shell_path(token)
+                {
+                    out.insert(resolve_with_cwd(cwd, path));
+                }
+            }
+        }
+        "head" | "tail" => {
+            let mut skip_next = false;
+            for token in words.iter().skip(1) {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if matches!(*token, "-n" | "-c") {
+                    skip_next = true;
+                    continue;
+                }
+                if !token.starts_with('-')
+                    && let Some(path) = normalize_shell_path(token)
+                {
+                    out.insert(resolve_with_cwd(cwd, path));
+                }
+            }
+        }
+        "sed" => {
+            for path in extract_sed_file_paths(words) {
+                out.insert(resolve_with_cwd(cwd, path));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_shell_read_targets(tokens: &[ShellToken]) -> Vec<ReadTarget> {
     if has_file_output_redirect(tokens) {
         return Vec::new();
     }
@@ -590,55 +709,64 @@ fn extract_shell_read_paths(tokens: &[ShellToken]) -> Vec<String> {
         }
     }
 
-    let Some(first_seg) = segments.first() else {
-        return Vec::new();
-    };
-    let words = segment_words(first_seg);
-    let Some(&program) = words.first() else {
-        return Vec::new();
-    };
-    let bin = program.rsplit('/').next().unwrap_or(program);
-    let mut out = BTreeSet::new();
-    match bin {
-        "cat" | "bat" | "less" | "nl" => {
-            for token in words.iter().skip(1) {
-                if !token.starts_with('-')
-                    && let Some(path) = normalize_path(token)
-                {
-                    out.insert(path);
-                }
-            }
+    let pipelines: Vec<&[ShellToken]> = tokens
+        .split(|tok| matches!(tok, ShellToken::Separator(SeparatorKind::Command)))
+        .collect();
+    // Only treat a compound shell command as file-reading when every command stage is either
+    // a file reader or a benign framing helper (`cd`, `echo`, `printf`, `pwd`, `true`).
+    // Commands like `cargo test && tail -n 20 log` or `for ...; do cat ...; done` are not
+    // pure file-read calls.
+    for pipeline in &pipelines {
+        let Some(first_stage) = pipeline
+            .split(|tok| matches!(tok, ShellToken::Separator(SeparatorKind::Pipe)))
+            .next()
+        else {
+            continue;
+        };
+        let words = segment_words(first_stage);
+        let Some(&program) = words.first() else {
+            continue;
+        };
+        let bin = program.rsplit('/').next().unwrap_or(program);
+        if !is_read_bin(bin) && !is_benign_read_prefix_bin(bin) {
+            return Vec::new();
         }
-        "head" | "tail" => {
-            let mut skip_next = false;
-            for token in words.iter().skip(1) {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                if matches!(*token, "-n" | "-c") {
-                    skip_next = true;
-                    continue;
-                }
-                if !token.starts_with('-')
-                    && let Some(path) = normalize_path(token)
-                {
-                    out.insert(path);
-                }
-            }
-        }
-        "sed" => {
-            if let Some(last) = words
-                .last()
-                .filter(|t| words.len() >= 3 && !t.starts_with('-'))
-                && let Some(path) = normalize_path(last)
-            {
-                out.insert(path);
-            }
-        }
-        _ => {}
     }
-    out.into_iter().collect()
+
+    let mut targets = Vec::new();
+    let mut cwd: Option<String> = None;
+    for pipeline in pipelines {
+        let Some(first_stage) = pipeline
+            .split(|tok| matches!(tok, ShellToken::Separator(SeparatorKind::Pipe)))
+            .next()
+        else {
+            continue;
+        };
+        let words = segment_words(first_stage);
+        let Some(&program) = words.first() else {
+            continue;
+        };
+        let bin = program.rsplit('/').next().unwrap_or(program);
+        if bin == "cd" {
+            cwd = words
+                .iter()
+                .skip(1)
+                .find(|w| !w.starts_with('-'))
+                .and_then(|dir| normalize_shell_path(dir));
+            continue;
+        }
+        let out = extract_pipeline_read_paths(bin, &words, cwd.as_deref());
+        if !out.is_empty() {
+            let slice = extract_shell_read_slice(pipeline);
+            for path in out {
+                targets.push(ReadTarget {
+                    path,
+                    slice: slice.clone(),
+                });
+            }
+        }
+    }
+    targets
 }
 
 fn extract_shell_write_paths(tokens: &[ShellToken]) -> Vec<String> {
@@ -703,11 +831,18 @@ fn extract_shell_write_paths(tokens: &[ShellToken]) -> Vec<String> {
     out.into_iter().collect()
 }
 
-pub(crate) fn extract_read_paths(tool_name: &str, arguments: &str) -> Vec<String> {
+pub(crate) fn extract_read_targets(tool_name: &str, arguments: &str) -> Vec<ReadTarget> {
     if is_read_tool(tool_name) {
         let json_paths = extract_json_paths(arguments);
         if !json_paths.is_empty() {
-            return json_paths;
+            let slice = extract_json_read_slice(arguments);
+            return json_paths
+                .into_iter()
+                .map(|path| ReadTarget {
+                    path,
+                    slice: slice.clone(),
+                })
+                .collect();
         }
         if let Some(input) = extract_shell_input(arguments) {
             let fallback = match &input {
@@ -715,14 +850,17 @@ pub(crate) fn extract_read_paths(tool_name: &str, arguments: &str) -> Vec<String
                 ShellCommandInput::Argv(args) => Some(args.join(" ")),
             };
             let tokens = tokenize_shell_input(input);
-            let shell_paths = extract_shell_read_paths(&tokens);
-            if !shell_paths.is_empty() {
-                return shell_paths;
+            let shell_targets = extract_shell_read_targets(&tokens);
+            if !shell_targets.is_empty() {
+                return shell_targets;
             }
             if let Some(cmd) = fallback
                 && let Some(path) = normalize_path(&cmd)
             {
-                return vec![path];
+                return vec![ReadTarget {
+                    path,
+                    slice: ReadSlice::Whole,
+                }];
             }
         }
         return Vec::new();
@@ -731,9 +869,16 @@ pub(crate) fn extract_read_paths(tool_name: &str, arguments: &str) -> Vec<String
         && let Some(input) = extract_shell_input(arguments)
     {
         let tokens = tokenize_shell_input(input);
-        return extract_shell_read_paths(&tokens);
+        return extract_shell_read_targets(&tokens);
     }
     Vec::new()
+}
+
+pub(crate) fn extract_read_paths(tool_name: &str, arguments: &str) -> Vec<String> {
+    extract_read_targets(tool_name, arguments)
+        .into_iter()
+        .map(|target| target.path)
+        .collect()
 }
 
 pub(crate) fn extract_write_paths(tool_name: &str, arguments: &str) -> Vec<String> {

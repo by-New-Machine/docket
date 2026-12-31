@@ -4,6 +4,18 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-01
+
+### Fixed
+
+- **Skill-coverage precision (`docket-improve`):** `docket improve skill-coverage` now counts only actual skill tool invocations (`skill`, `load_skill`, etc.) and file/shell read calls targeting a `.../SKILL.md` file (including inline T3 shell command records), ignoring passive mentions in tool outputs, user/assistant prose, errors, and card text.
+- **Paginated-read calibration (`docket-improve`):** `docket improve waste` now tracks per-file read slices (`sed -n 'a,bp'`, `nl | sed -n ...`, `read_file` with `StartLine`/`EndLine`, `offset`/`limit`, `view_range`, `ByteOffset`, `head` vs. `tail`, and distinct piped filters) so disjoint paginated reads are no longer misclassified as `redundant_reads`, while overlapping ranges, repeated whole-file/tail/filter reads, and write-reset behavior remain detected.
+
+### Added
+
+- **Privacy-safe archive classification diagnostic (`docket-index`, `docket-bin`):** Added `ReadOnlySqliteIndex::classification_stats()` and an `archive_classification` check to `docket doctor` reporting `vault_only` (`client_nda` vs. `secret`) and `missing_repo_id` counts with a bounded built-in source breakdown without exposing private titles, repositories, or paths and without changing `DoctorReport` compatibility.
+- **Contract backward-compatibility tests:** Added regression tests verifying frozen pre-`v0.4.1` `CaseCard`, `EventSpan`, and legacy SQLite index fixtures plus strict `v0.4.0` `WasteReport`, `SkillCoverageReport`, and `DoctorReport` client schemas against `v0.4.1`.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

@@ -18,8 +18,9 @@ use thiserror::Error;
 pub use cache::{DEFAULT_CACHE_MAX_BYTES, SecureCache};
 pub use publication::PublicationLock;
 pub use sqlite::{
-    EvidenceRevision, IndexChangeToken, IndexStats, IndexedArtifactRecord, IndexedRevisionSummary,
-    LatestArtifactWatermark, MigrationState, ReadOnlySqliteIndex, SqliteIndex,
+    ArchiveClassificationStats, EvidenceRevision, IndexChangeToken, IndexStats,
+    IndexedArtifactRecord, IndexedRevisionSummary, LatestArtifactWatermark, MigrationState,
+    ReadOnlySqliteIndex, SqliteIndex,
 };
 
 /// Maximum number of sanitized events indexed per case in `events_fts`.

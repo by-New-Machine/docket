@@ -584,3 +584,60 @@ fn empty_docket_home_falls_back_and_symlinks_fail_closed() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn doctor_reports_archive_classification_and_preserves_legacy_json_contract() -> TestResult {
+    // Strict v0.4.0 client wire contract for `docket --json doctor`.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyDoctorCheck {
+        name: String,
+        ok: bool,
+        status: String,
+        detail: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyDoctorReport {
+        healthy: bool,
+        checks: Vec<LegacyDoctorCheck>,
+    }
+
+    let cli = CliFixture::new()?;
+    let _secret_id = collect_failure(
+        &cli,
+        "SUPER_SECRET_CLIENT_TITLE_MARKER",
+        "client-nda",
+        "secret",
+    )?;
+    let _open_id = collect_failure(&cli, "normal-open-session", "own-private", "normal")?;
+
+    let raw = cli.run(&["--json", "doctor"], 0)?;
+    assert!(
+        !raw.contains("SUPER_SECRET_CLIENT_TITLE_MARKER"),
+        "doctor output must never leak vault-only titles"
+    );
+
+    let report: LegacyDoctorReport = serde_json::from_str(&raw)?;
+    assert!(report.healthy);
+    let diag = report
+        .checks
+        .iter()
+        .find(|c| c.name == "archive_classification")
+        .ok_or("missing archive_classification check")?;
+    assert!(diag.ok);
+    assert_eq!(diag.status, "pass");
+    assert!(
+        diag.detail
+            .contains("vault_only=1 (client_nda=1, secret=0)"),
+        "unexpected archive_classification detail: {}",
+        diag.detail
+    );
+
+    // Also verify text mode prints the diagnostic line cleanly without secrets.
+    let text = cli.run(&["doctor"], 0)?;
+    assert!(text.contains("[OK] archive_classification:"));
+    assert!(!text.contains("SUPER_SECRET_CLIENT_TITLE_MARKER"));
+    Ok(())
+}
