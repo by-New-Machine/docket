@@ -54,6 +54,8 @@ impl CliFixture {
             .env_remove("PI_CODING_AGENT_SESSION_DIR")
             .env_remove("PI_CODING_AGENT_DIR")
             .env_remove("HERMES_HOME")
+            .env_remove("DOCKET_COPILOT_DIR")
+            .env_remove("DOCKET_AGY_DIR")
             .env("PATH", self.0.path())
             .args(["--vault-home", "home"]);
         command
@@ -180,6 +182,8 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                 && help.contains("--zed-db")
                 && help.contains("--pi-dir")
                 && help.contains("--hermes-db")
+                && help.contains("--copilot-dir")
+                && help.contains("--agy-dir")
         );
         if matches!(subcommand, "discover" | "sync") {
             assert!(
@@ -187,6 +191,8 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                     && help.contains("- zed:")
                     && help.contains("- pi:")
                     && help.contains("- hermes:")
+                    && help.contains("- copilot:")
+                    && help.contains("- agy:")
             );
         } else if subcommand == "collect" {
             assert!(
@@ -194,6 +200,8 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                     && help.contains("--zed-thread")
                     && help.contains("--pi-session")
                     && help.contains("--hermes-session")
+                    && help.contains("--copilot-session")
+                    && help.contains("--agy-session")
             );
         }
     }
@@ -211,6 +219,10 @@ fn help_and_completion_scripts_are_documented_and_reproducible() -> TestResult {
                 "zed-thread",
                 "pi-session",
                 "hermes-session",
+                "copilot-dir",
+                "agy-dir",
+                "copilot-session",
+                "agy-session",
             ]
             .iter()
             .all(|flag| output.contains(flag)),

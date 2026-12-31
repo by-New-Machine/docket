@@ -184,7 +184,7 @@ fn item_to_parts(row: &T3TurnItemRow, payload: &Map<String, Value>) -> EventPart
                 reasoning: None,
             }
         }
-        "file_change" | "dynamic_tool" | "web_search" => EventParts {
+        "file_change" | "dynamic_tool" | "web_search" | "file_search" | "subagent" => EventParts {
             actor: Actor::Tool,
             event_type: EventType::ToolCall,
             tool_name: Some(row.r#type.clone()),

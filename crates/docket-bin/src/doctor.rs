@@ -133,6 +133,8 @@ fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
             "zed" => inputs.zed_db.is_some(),
             "pi" => inputs.pi_dir.is_some(),
             "hermes" => inputs.hermes_db.is_some(),
+            "copilot" => inputs.copilot_dir.is_some(),
+            "agy" => inputs.agy_dir.is_some(),
             _ => {
                 // Health checks list installed plugins without executing third-party code.
                 sources.push(format!("plugin:{name}"));

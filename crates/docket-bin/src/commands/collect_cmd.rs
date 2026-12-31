@@ -4,8 +4,9 @@ use chrono::{SecondsFormat, Utc};
 use clap::Args;
 use docket_adapters::hash::sha256_digest;
 use docket_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, GeminiCliAdapter, HermesAdapter, OpenCodeAdapter,
-    PiAdapter, PolicySessionTarget, SourceAdapter, StageOptions, T3Adapter, ZedAdapter,
+    AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter, GeminiCliAdapter,
+    HermesAdapter, OpenCodeAdapter, PiAdapter, PolicySessionTarget, SourceAdapter, StageOptions,
+    T3Adapter, ZedAdapter,
     find_heuristic_codex_match, link_sessions, stage_case,
 };
 use docket_index::{
@@ -52,6 +53,12 @@ pub struct CollectArgs {
     /// Collect a Hermes agent session by native ID.
     #[arg(long)]
     pub hermes_session: Option<String>,
+    /// Collect a GitHub Copilot CLI session by native ID.
+    #[arg(long)]
+    pub copilot_session: Option<String>,
+    /// Collect an Antigravity session by native ID.
+    #[arg(long)]
+    pub agy_session: Option<String>,
     #[command(flatten)]
     pub plugin: super::discover_cmd::PluginArgs,
     /// Load this native session through the selected plugin.
@@ -79,12 +86,15 @@ enum SelectedSource<'a> {
     Zed(&'a str),
     Pi(&'a str),
     Hermes(&'a str),
+    Copilot(&'a str),
+    Agy(&'a str),
     Plugin(&'a str),
 }
 
 fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)> {
     const SOURCE_FLAGS: &str = "--t3-thread, --codex-thread, --claude-session, --opencode-session, \
                                 --gemini-session, --zed-thread, --pi-session, --hermes-session, \
+                                --copilot-session, --agy-session, \
                                 or --plugin-*";
     let mut selected = None;
     for candidate in [
@@ -100,6 +110,8 @@ fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)>
         args.zed_thread.as_deref().map(SelectedSource::Zed),
         args.pi_session.as_deref().map(SelectedSource::Pi),
         args.hermes_session.as_deref().map(SelectedSource::Hermes),
+        args.copilot_session.as_deref().map(SelectedSource::Copilot),
+        args.agy_session.as_deref().map(SelectedSource::Agy),
     ]
     .into_iter()
     .flatten()
@@ -145,6 +157,14 @@ fn resolve_linked_case(
         SelectedSource::Zed(id) => (Box::new(ZedAdapter::new(inputs.zed_db())), id),
         SelectedSource::Pi(id) => (Box::new(PiAdapter::new(inputs.pi_dir())), id),
         SelectedSource::Hermes(id) => (Box::new(HermesAdapter::new(inputs.hermes_db())), id),
+        SelectedSource::Copilot(id) => (Box::new(CopilotAdapter::new(inputs.copilot_dir())), id),
+        SelectedSource::Agy(id) => {
+            let adapter = match &inputs.agy_dir {
+                Some(dir) => AgyAdapter::new(dir.clone()),
+                None => AgyAdapter::from_roots(inputs.agy_roots()),
+            };
+            (Box::new(adapter), id)
+        }
         SelectedSource::Plugin(session) => {
             (Box::new(args.plugin.adapter(paths, Vec::new())?), session)
         }
@@ -205,6 +225,33 @@ impl CollectError {
     }
 }
 
+fn linked_adapter_for_provider(
+    provider: &str,
+    inputs: &SourcePaths,
+) -> Option<Box<dyn SourceAdapter>> {
+    match provider {
+        "codex" => {
+            let dir = inputs.codex_dir();
+            (inputs.codex_dir.is_some() || super::discover_cmd::codex_state(&dir))
+                .then(|| Box::new(CodexAdapter::new(dir)) as Box<dyn SourceAdapter>)
+        }
+        "antigravity" | "agy" => inputs
+            .agy_adapter()
+            .map(|adapter| Box::new(adapter) as Box<dyn SourceAdapter>),
+        "opencode" => {
+            let db = inputs.opencode_db();
+            (inputs.opencode_db.is_some() || db.is_file())
+                .then(|| Box::new(OpenCodeAdapter::new(db)) as Box<dyn SourceAdapter>)
+        }
+        "claude" | "claudeAgent" | "claude-code" => {
+            let dir = inputs.claude_dir();
+            (inputs.claude_dir.is_some() || dir.is_dir())
+                .then(|| Box::new(ClaudeAdapter::new(dir)) as Box<dyn SourceAdapter>)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn load_linked_case(
     source: &dyn SourceAdapter,
     id: &str,
@@ -225,33 +272,39 @@ pub(super) fn load_linked_case(
         return link_sessions(session, Vec::new(), LinkConfidence::Exact)
             .map_err(|e| LoadCaseError::Fatal(e.to_string()));
     }
-    let codex = CodexAdapter::new(inputs.codex_dir());
     let mut linked_sessions = Vec::new();
+    let mut seen_linked = BTreeSet::new();
     let mut confidence = LinkConfidence::Exact;
     for (src, cid) in &session.linked_native_ids {
-        if src == "codex" {
-            match codex.load_session(cid) {
-                Ok(cs) => linked_sessions.push(cs),
-                Err(AdapterError::NotFound(_)) => {}
-                Err(AdapterError::MalformedRecord(_) | AdapterError::OversizedRecord(_))
-                    if skip_malformed_linked => {}
-                Err(e) => {
-                    return Err(LoadCaseError::Fatal(format!(
-                        "failed to load linked codex session: {}",
-                        super::discover_cmd::adapter_error(e)
-                    )));
+        let Some(adapter) = linked_adapter_for_provider(src, inputs) else {
+            continue;
+        };
+        match adapter.load_session(cid) {
+            Ok(linked) => {
+                if seen_linked.insert((linked.source.clone(), linked.native_id.clone())) {
+                    linked_sessions.push(linked);
                 }
+            }
+            Err(AdapterError::NotFound(_)) => {}
+            Err(AdapterError::MalformedRecord(_) | AdapterError::OversizedRecord(_))
+                if skip_malformed_linked => {}
+            Err(e) => {
+                return Err(LoadCaseError::Fatal(format!(
+                    "failed to load linked {src} session: {}",
+                    super::discover_cmd::adapter_error(e)
+                )));
             }
         }
     }
-    if linked_sessions.is_empty()
-        && heuristic_link
-        && let Ok(summaries) = codex.list_summaries()
-        && let Some(matched_id) = find_heuristic_codex_match(&session, &summaries)
-        && let Ok(cs) = codex.load_session(&matched_id)
-    {
-        linked_sessions.push(cs);
-        confidence = LinkConfidence::Heuristic;
+    if linked_sessions.is_empty() && heuristic_link {
+        let codex = CodexAdapter::new(inputs.codex_dir());
+        if let Ok(summaries) = codex.list_summaries()
+            && let Some(matched_id) = find_heuristic_codex_match(&session, &summaries)
+            && let Ok(cs) = codex.load_session(&matched_id)
+        {
+            linked_sessions.push(cs);
+            confidence = LinkConfidence::Heuristic;
+        }
     }
     link_sessions(session, linked_sessions, confidence)
         .map_err(|e| LoadCaseError::Fatal(e.to_string()))

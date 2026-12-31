@@ -1,12 +1,15 @@
+pub mod agy;
 pub mod blobs;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
 pub mod distiller;
 mod evidence;
 pub mod gemini_cli;
 pub mod git_origin;
 pub mod hash;
 pub mod hermes;
+mod jsonl_stream;
 pub mod linker;
 pub mod opencode;
 pub mod packager;
@@ -26,11 +29,13 @@ use bytes::Bytes;
 use docket_spec::{Actor, EventType, HexDigest64, SafeFilename, SafeRelPath, SpecError};
 use thiserror::Error;
 
+pub use agy::AgyAdapter;
 pub use blobs::{BLOB_THRESHOLD_BYTES, OffloadOutcome, PREVIEW_EDGE_CHARS, offload_event_content};
 pub use claude::ClaudeAdapter;
 pub use codex::{
     CodexAdapter, CodexThreadSummary, RolloutLimits, has_unsafe_repo_path, normalize_repo_id,
 };
+pub use copilot::CopilotAdapter;
 pub use distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
 pub use evidence::CheckObserver;
 pub use gemini_cli::GeminiCliAdapter;

@@ -579,3 +579,69 @@ pub fn default_hermes_db() -> PathBuf {
         default_home_dir().join(".hermes").join("state.db")
     }
 }
+
+/// Default GitHub Copilot CLI session state directory (`DOCKET_COPILOT_DIR` or `~/.copilot/session-state`).
+#[must_use]
+pub fn default_copilot_dir() -> PathBuf {
+    env::var_os("DOCKET_COPILOT_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| is_allowed_local_disk_path(dir))
+        .unwrap_or_else(|| default_home_dir().join(".copilot").join("session-state"))
+}
+
+fn is_agy_root_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let has_brain = fs::symlink_metadata(dir.join("brain"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    let has_db = fs::symlink_metadata(dir.join("conversation_summaries.db"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+    has_brain || has_db
+}
+
+/// Default Antigravity session roots (`DOCKET_AGY_DIR`, or standalone `~/.gemini/antigravity`
+/// plus T3-managed `~/.t3/userdata/providers/antigravity/*/antigravity-acp`).
+#[must_use]
+pub fn default_agy_dirs() -> Vec<PathBuf> {
+    if let Some(dir) = env::var_os("DOCKET_AGY_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| is_allowed_local_disk_path(dir))
+    {
+        return vec![dir];
+    }
+    let mut roots = Vec::new();
+    let home = default_home_dir();
+    let standalone = home.join(".gemini").join("antigravity");
+    if is_agy_root_dir(&standalone) {
+        roots.push(standalone);
+    }
+    let t3_providers = home
+        .join(".t3")
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
+    if fs::symlink_metadata(&t3_providers).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && let Ok(entries) = fs::read_dir(&t3_providers)
+    {
+        let mut t3_roots = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                let acp = path.join("antigravity-acp");
+                if is_agy_root_dir(&acp) {
+                    t3_roots.push(acp);
+                }
+            }
+        }
+        t3_roots.sort();
+        roots.extend(t3_roots);
+    }
+    roots
+}

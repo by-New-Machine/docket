@@ -274,3 +274,67 @@ fn pseudonymization_survives_resolution_escalation_and_either_merge_order()
     }
     Ok(())
 }
+
+#[test]
+fn load_linked_case_handles_agy_unknown_and_malformed_links()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let agy_root = tmp.path().join("agy");
+    let logs = agy_root.join("brain/agy-bad/.system_generated/logs");
+    std::fs::create_dir_all(&logs)?;
+    std::fs::write(logs.join("transcript.jsonl"), "{ malformed json\n")?;
+
+    let t3_db = tmp.path().join("t3.sqlite");
+    let conn = rusqlite::Connection::open(&t3_db)?;
+    conn.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+         CREATE TABLE orchestration_v2_projection_threads (
+             thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT,
+             runtime_mode TEXT, interaction_mode TEXT, active_provider_thread_id TEXT,
+             created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+             thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, first_run_ordinal INTEGER, payload_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_runs (
+             thread_id TEXT, run_id TEXT, ordinal INTEGER, provider TEXT, provider_thread_id TEXT,
+             status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_messages (
+             thread_id TEXT, message_id TEXT, run_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_turn_items (
+             thread_id TEXT, turn_item_id TEXT, run_id TEXT, parent_item_id TEXT,
+             ordinal INTEGER, type TEXT, payload_json TEXT
+         );
+         INSERT INTO projection_projects VALUES ('p1', 'demo', '/workspace/demo');
+         INSERT INTO orchestration_v2_projection_threads VALUES (
+             't3-bad-agy', 'p1', 'Bad Agy Link', 'antigravity', 'auto', 'default', 'pt-1',
+             '2026-04-10T10:00:00Z', '2026-04-10T10:01:00Z', NULL, NULL, '{}'
+         );
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+             ('t3-bad-agy', 'pt-1', 'antigravity', 'active', 1, '{\"nativeThreadRef\":{\"strength\":\"strong\",\"nativeId\":\"agy-bad\"}}'),
+             ('t3-bad-agy', 'pt-2', 'unknown-provider', 'active', 2, '{\"nativeThreadRef\":{\"strength\":\"strong\",\"nativeId\":\"x\"}}');",
+    )?;
+    drop(conn);
+
+    let source = T3Adapter::new(t3_db);
+    let inputs = SourcePaths {
+        agy_dir: Some(agy_root),
+        ..SourcePaths::default()
+    };
+    let strict_err = load_linked_case(&source, "t3-bad-agy", &inputs, false, false)
+        .err()
+        .map(LoadCaseError::into_message)
+        .ok_or("expected malformed linked agy failure")?;
+    assert!(
+        strict_err.contains("malformed source record"),
+        "{strict_err}"
+    );
+
+    let lenient = load_linked_case(&source, "t3-bad-agy", &inputs, false, true)
+        .map_err(LoadCaseError::into_message)?;
+    assert_eq!(lenient.sessions.len(), 1);
+    assert_eq!(lenient.sessions[0].source, "t3");
+    Ok(())
+}

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 use docket_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, CompiledPolicyRules, DiscoveredSession,
-    GeminiCliAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, PluginAdapter,
+    AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CompiledPolicyRules, CopilotAdapter,
+    DiscoveredSession, GeminiCliAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, PluginAdapter,
     PluginSandboxConfig, PolicySessionTarget, SourceAdapter, T3Adapter, ZedAdapter,
     discover_plugin_adapters,
 };
@@ -36,6 +36,10 @@ pub enum Source {
     Pi,
     /// Hermes agent sessions.
     Hermes,
+    /// GitHub Copilot CLI sessions.
+    Copilot,
+    /// Antigravity standalone and T3-managed sessions.
+    Agy,
     /// Executable docket-adapter-* plugins on PATH.
     Plugin,
 }
@@ -67,16 +71,29 @@ pub struct SourcePaths {
     /// Read Hermes agent sessions from this SQLite database.
     #[arg(long, value_name = "PATH")]
     pub hermes_db: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read GitHub Copilot CLI sessions from this directory [env: DOCKET_COPILOT_DIR]"
+    )]
+    pub copilot_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read Antigravity sessions from this directory [env: DOCKET_AGY_DIR]"
+    )]
+    pub agy_dir: Option<PathBuf>,
 }
 
 pub(super) fn reserved(name: &str) -> bool {
     matches!(
         name,
-        "t3" | "codex" | "claude" | "opencode" | "gemini-cli" | "zed" | "pi" | "hermes"
+        "t3" | "codex" | "claude" | "opencode" | "gemini-cli" | "zed" | "pi" | "hermes" | "copilot"
+        | "agy"
     )
 }
 
-fn codex_state(dir: &Path) -> bool {
+pub(super) fn codex_state(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             entry
@@ -125,6 +142,27 @@ impl SourcePaths {
             .clone()
             .unwrap_or_else(paths::default_hermes_db)
     }
+    pub(super) fn copilot_dir(&self) -> PathBuf {
+        self.copilot_dir
+            .clone()
+            .unwrap_or_else(paths::default_copilot_dir)
+    }
+    pub(super) fn agy_roots(&self) -> Vec<PathBuf> {
+        match &self.agy_dir {
+            Some(dir) => vec![dir.clone()],
+            None => paths::default_agy_dirs(),
+        }
+    }
+    pub(super) fn agy_adapter(&self) -> Option<AgyAdapter> {
+        if let Some(dir) = &self.agy_dir {
+            return Some(AgyAdapter::new(dir.clone()));
+        }
+        let roots = paths::default_agy_dirs();
+        roots
+            .iter()
+            .any(|dir| dir.is_dir())
+            .then(|| AgyAdapter::from_roots(roots))
+    }
 
     pub(crate) fn adapters(
         &self,
@@ -157,6 +195,14 @@ impl SourcePaths {
         }
         if wanted(Source::Hermes) && (self.hermes_db.is_some() || self.hermes_db().is_file()) {
             adapters.push(Box::new(HermesAdapter::new(self.hermes_db())));
+        }
+        if wanted(Source::Copilot) && (self.copilot_dir.is_some() || self.copilot_dir().is_dir()) {
+            adapters.push(Box::new(CopilotAdapter::new(self.copilot_dir())));
+        }
+        if wanted(Source::Agy)
+            && let Some(adapter) = self.agy_adapter()
+        {
+            adapters.push(Box::new(adapter));
         }
         if wanted(Source::Plugin) {
             for plugin in discover_plugin_adapters() {
