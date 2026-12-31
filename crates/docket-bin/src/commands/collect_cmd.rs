@@ -6,8 +6,8 @@ use docket_adapters::hash::sha256_digest;
 use docket_adapters::{
     AcpAdapter, AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter,
     GeminiCliAdapter, GrokAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, PolicySessionTarget,
-    SourceAdapter, StageOptions, T3Adapter, ZedAdapter,
-    find_heuristic_codex_match, link_sessions, stage_case,
+    SourceAdapter, StageOptions, T3Adapter, ZedAdapter, find_heuristic_codex_match, link_sessions,
+    stage_case,
 };
 use docket_index::{
     DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexedEventInput,
@@ -29,7 +29,7 @@ mod tests;
 /// One native session and any optional classification overrides.
 #[derive(Debug, Args)]
 pub struct CollectArgs {
-    /// Collect a T3 thread and any linked Codex, Antigravity, `OpenCode` or Claude Code sessions (override default stores with --codex-dir, --agy-dir, --opencode-db, --claude-dir).
+    /// Collect a T3 thread and any linked Codex, Antigravity, `OpenCode`, Grok Build or Claude Code sessions (override default stores with --codex-dir, --agy-dir, --opencode-db, --grok-dir, --claude-dir).
     #[arg(long)]
     pub t3_thread: Option<String>,
     /// Collect a Codex thread by native ID.
@@ -263,6 +263,13 @@ fn linked_adapter_for_provider(
             Ok(
                 (inputs.claude_dir.is_some() || super::discover_cmd::is_regular_dir(&dir))
                     .then(|| Box::new(ClaudeAdapter::new(dir)) as Box<dyn SourceAdapter>),
+            )
+        }
+        "grok" | "grok-build" => {
+            let dir = inputs.grok_dir();
+            Ok(
+                (inputs.grok_dir.is_some() || super::discover_cmd::is_regular_dir(&dir))
+                    .then(|| Box::new(GrokAdapter::new(dir)) as Box<dyn SourceAdapter>),
             )
         }
         _ => Ok(None),

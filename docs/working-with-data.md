@@ -10,7 +10,7 @@ Start with the [synthetic walkthrough](../README.md#try-a-synthetic-session). Th
 
 | Source | Single session | Input override | What is captured |
 | --- | --- | --- | --- |
-| `t3` | `--t3-thread ID` | `--t3-db FILE`, `--codex-dir DIR`, `--agy-dir DIR`, `--opencode-db FILE`, `--claude-dir DIR` | T3 thread export and linked Codex, Antigravity, OpenCode and Claude Code sessions when available |
+| `t3` | `--t3-thread ID` | `--t3-db FILE`, `--codex-dir DIR`, `--agy-dir DIR`, `--opencode-db FILE`, `--grok-dir DIR`, `--claude-dir DIR` | T3 thread export and linked Codex, Antigravity, OpenCode, Grok Build and Claude Code sessions when available |
 | `codex` | `--codex-thread ID` | `--codex-dir DIR` | Rollout from the Codex state directory, including compressed JSONL |
 | `claude` | `--claude-session ID` | `--claude-dir DIR` | Claude Code JSONL session |
 | `opencode` | `--opencode-session ID` | `--opencode-db FILE` | Session, messages and parts exported from SQLite |
@@ -24,7 +24,7 @@ Start with the [synthetic walkthrough](../README.md#try-a-synthetic-session). Th
 | `grok` | `--grok-session ID` | `--grok-dir DIR` (`DOCKET_GROK_DIR`) | Grok Build `updates.jsonl` stream with `summary.json` and `signals.json` metadata |
 | `plugin` | `--plugin-session ID` | `--plugin-bin PATH --plugin-name NAME`, repeatable `--plugin-input FILE` | The selected adapter's `load` response |
 
-The [default paths](../crates/docket-bin/src/paths.rs) come from the client layout. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked sessions from your default Codex, Antigravity, OpenCode and Claude Code stores unless you set `--codex-dir DIR`, `--agy-dir DIR` (or `DOCKET_AGY_DIR`), `--opencode-db FILE` and `--claude-dir DIR`. Set `--copilot-dir DIR` (or `DOCKET_COPILOT_DIR`) to isolate Copilot discovery. A recorded working directory can also lead to local Git configuration and a project policy.
+The [default paths](../crates/docket-bin/src/paths.rs) come from the client layout. `--vault-home` changes the archive location. It **does not redirect discovery** to another set of client databases. For an isolated import, specify both the archive and the inputs. In particular, `sync --source t3` and `collect --t3-thread ID` can load linked sessions from your default Codex, Antigravity, OpenCode, Grok Build and Claude Code stores unless you set `--codex-dir DIR`, `--agy-dir DIR` (or `DOCKET_AGY_DIR`), `--opencode-db FILE`, `--grok-dir DIR` (or `DOCKET_GROK_DIR`) and `--claude-dir DIR`. Set `--copilot-dir DIR` (or `DOCKET_COPILOT_DIR`) and `--acp-dir DIR` (or `DOCKET_ACP_DIR`) to isolate Copilot and ACP discovery. A recorded working directory can also lead to local Git configuration and a project policy.
 
 Omitting `--source` can run plugins found on `PATH` alongside detected built-ins. An explicit built-in source avoids this. Plugins get no session files by default. Only an explicitly selected plugin can receive copies of your [chosen inputs](plugin-protocol.md#discovery-and-selection). Windows users should select a built-in source. A discovered plugin can cause an unfiltered command to fail there.
 
@@ -33,7 +33,7 @@ Omitting `--source` can run plugins found on `PATH` alongside detected built-ins
 Check the [vault home and backend](architecture.md#workstation-layout) first. Use a private, trusted directory and review [policies](privacy-and-data-rights.md#policy-files) before ingesting anything. Leave excluded or unauthorized work out of the input set. `client_nda` and `secret` keep a case out of ordinary search and export, but allow it to be archived. Restricted metadata can remain on disk.
 
 1. Run `docket init` for a new archive. Store recovery copies of **both** keys separately. `docket doctor` reports on local setup, policies and adapters.
-2. Run `docket collect --codex-thread THREAD_ID` for the session you chose. With no explicit rights classification the default is `own_private`. Normal private cases are searchable. Each explicit collection creates a revision even if the input is unchanged. For T3, native references can bring linked Codex, Antigravity, OpenCode and Claude Code sessions into the same case. `--heuristic-link` opts into a weaker match when no exact link loads.
+2. Run `docket collect --codex-thread THREAD_ID` for the session you chose. With no explicit rights classification the default is `own_private`. Normal private cases are searchable. Each explicit collection creates a revision even if the input is unchanged. For T3, native references can bring linked Codex, Antigravity, OpenCode, Grok Build and Claude Code sessions into the same case. `--heuristic-link` opts into a weaker match when no exact link loads.
 3. Copy the case ID and revision from the result. Run `docket upload-and-verify CASE_ID --revision 1` for revision 1. This writes to the configured primary vault, locally by default. The command checks the captured bytes and the encrypted manifest. Keep the staging copy until verification succeeds.
 4. Check `docket status` for verified versus total revisions. `docket list` includes restricted entries with masked titles by default. `docket search` browses only searchable cases.
 

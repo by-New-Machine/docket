@@ -355,3 +355,79 @@ fn colliding_acp_and_grok_path_plugins_are_never_executed() -> TestResult {
     assert!(!cli.path("called").exists());
     Ok(())
 }
+
+#[test]
+fn t3_multi_provider_linking_loads_grok_session() -> TestResult {
+    let cli = CliFixture::new()?;
+    cli.run(&["init"], 0)?;
+    let repo = cli.path("repo");
+    fs::create_dir_all(&repo)?;
+    write_grok_fixture(&cli, &repo)?;
+
+    let t3 = rusqlite::Connection::open(cli.path("t3.sqlite"))?;
+    t3.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+         CREATE TABLE orchestration_v2_projection_threads (
+             thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT,
+             runtime_mode TEXT, interaction_mode TEXT, active_provider_thread_id TEXT,
+             created_at TEXT, updated_at TEXT, deleted_at TEXT, branch TEXT, settings_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+             thread_id TEXT, provider_thread_id TEXT, provider TEXT, status TEXT, ordinal INTEGER, payload_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_messages (
+             thread_id TEXT, message_id TEXT, run_id TEXT, role TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_turn_items (
+             thread_id TEXT, turn_item_id TEXT, run_id TEXT, parent_item_id TEXT,
+             ordinal INTEGER, type TEXT, payload_json TEXT
+         );",
+    )?;
+    t3.execute(
+        "INSERT INTO projection_projects VALUES ('p1', 'demo', ?1)",
+        [repo.to_string_lossy().as_ref()],
+    )?;
+    t3.execute_batch(&format!(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (
+             't3-grok', 'p1', 'Grok thread', 'grok', 'auto', 'default', 'pt-grok',
+             '{UPDATED}', '{UPDATED}', NULL, NULL, '{{}}'
+         );
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+             ('t3-grok', 'pt-grok', 'grok', 'active', 1, '{{\"nativeThreadRef\":{{\"strength\":\"strong\",\"nativeId\":\"{GROK_ID}\"}}}}');
+         INSERT INTO orchestration_v2_projection_turn_items VALUES
+             ('t3-grok', 'ti-1', 'r1', NULL, 1, 'user_message', '{{\"text\":\"Run Grok checks\",\"startedAt\":\"{UPDATED}\"}}');"
+    ))?;
+    drop(t3);
+
+    let receipt = cli.json(&[
+        "collect",
+        "--t3-thread",
+        "t3-grok",
+        "--t3-db",
+        "t3.sqlite",
+        "--grok-dir",
+        "grok-sessions",
+    ])?;
+    // 1 T3 thread + 3 Grok Build artifacts (updates.jsonl + summary.json + signals.json)
+    assert_eq!(receipt["artifacts"], 4);
+
+    let case_id = receipt["case_id"].as_str().ok_or("case_id")?;
+    let manifest_raw =
+        fs::read_to_string(cli.path(&format!("home/staging/cases/{case_id}/rev-1/manifest.json")))?;
+    let manifest: Value = serde_json::from_str(&manifest_raw)?;
+    let sources: Vec<&str> = manifest["artifacts"]
+        .as_array()
+        .ok_or("artifacts")?
+        .iter()
+        .filter_map(|a| a["source"].as_str())
+        .collect();
+    assert!(sources.contains(&"t3"), "{sources:?}");
+    assert!(sources.contains(&"grok"), "{sources:?}");
+
+    let help = cli.run(&["collect", "--help"], 0)?;
+    assert!(
+        help.contains("--grok-dir"),
+        "collect --help missing --grok-dir"
+    );
+    Ok(())
+}

@@ -98,8 +98,17 @@ pub struct SourcePaths {
 pub(super) fn reserved(name: &str) -> bool {
     matches!(
         name,
-        "t3" | "codex" | "claude" | "opencode" | "gemini-cli" | "zed" | "pi" | "hermes" | "copilot"
-        | "agy" | "acp" | "grok"
+        "t3" | "codex"
+            | "claude"
+            | "opencode"
+            | "gemini-cli"
+            | "zed"
+            | "pi"
+            | "hermes"
+            | "copilot"
+            | "agy"
+            | "acp"
+            | "grok"
     )
 }
 

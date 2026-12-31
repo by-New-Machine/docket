@@ -289,6 +289,7 @@ impl SourceAdapter for HermesAdapter {
             outcome,
             outcome_origin,
             raw_artifact,
+            extra_raw_artifacts: Vec::new(),
             events,
         })
     }

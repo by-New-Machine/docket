@@ -420,6 +420,7 @@ impl SourceAdapter for AgyAdapter {
                 raw_data: parsed.raw_data,
                 raw_sha256: parsed.raw_sha256,
             },
+            extra_raw_artifacts: Vec::new(),
             events: parsed.events,
         })
     }
