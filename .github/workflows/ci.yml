@@ -138,8 +138,9 @@ jobs:
       - if: matrix.suite != 'ubuntu-latest'
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          # Keep the partition algorithm identical across both Windows jobs.
-          tool: nextest@0.9.155
+          # Keep the partition algorithm identical across both Windows jobs and fail fast on manifest drift.
+          tool: nextest@0.9.154
+          fallback: none
       - if: matrix.suite == 'ubuntu-latest'
         run: cargo fmt --all -- --check
       - if: matrix.suite != 'windows-latest'

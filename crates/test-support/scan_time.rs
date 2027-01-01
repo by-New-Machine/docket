@@ -14,8 +14,10 @@ impl ScanClock {
     }
 
     pub fn elapsed(&self) -> std::time::Duration {
-        (Self::now().0 - self.0)
-            .try_into()
+        Self::now()
+            .0
+            .checked_sub(self.0)
+            .and_then(|delta| delta.try_into().ok())
             .unwrap_or(std::time::Duration::MAX)
     }
 }
