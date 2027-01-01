@@ -46,6 +46,7 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rmcp = { version = "3.16", features = ["server", "transport-io"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup", "modern_sqlite"] }
+rustix = { version = "1", features = ["time"] }
 schemars = "1"
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }

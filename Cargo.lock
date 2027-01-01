@@ -1039,6 +1039,7 @@ dependencies = [
  "proptest",
  "regex",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1182,6 +1183,7 @@ dependencies = [
  "docket-spec",
  "proptest",
  "regex",
+ "rustix",
  "thiserror 2.0.21",
 ]
 

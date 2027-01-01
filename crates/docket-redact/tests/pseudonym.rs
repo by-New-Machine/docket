@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use docket_redact::{CasePseudonymizer, PseudonymError};
 use proptest::prelude::*;
 
+#[path = "../../test-support/scan_time.rs"]
+mod scan_time;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
@@ -156,7 +159,7 @@ fn separate_cases_reset_numbering_and_keep_assignment_syntax() -> TestResult {
 fn long_nonmatches_finish_without_unbounded_rescanning() -> TestResult {
     let mut case = CasePseudonymizer::new();
     let mut counts = BTreeMap::new();
-    let start = std::time::Instant::now();
+    let start = scan_time::ScanClock::now();
     for token in ["@", "a", "1", ".", ":", "/", "A", "界", "_"] {
         let input = token.repeat(100_000);
         assert!(matches!(
@@ -164,7 +167,11 @@ fn long_nonmatches_finish_without_unbounded_rescanning() -> TestResult {
             std::borrow::Cow::Borrowed(_)
         ));
     }
-    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "pseudonymization scan took {elapsed:?}"
+    );
     Ok(())
 }
 
