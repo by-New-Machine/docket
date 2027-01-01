@@ -28,5 +28,5 @@ jobs:
           persist-credentials: false
       - run: cargo install --locked kani-verifier --version 0.68.0
       - run: cargo kani setup
-      - run: cargo kani -p docket-spec
+      - run: cargo kani -p docket-spec --jobs 2 --output-format terse
       - run: git diff --exit-code -- Cargo.lock

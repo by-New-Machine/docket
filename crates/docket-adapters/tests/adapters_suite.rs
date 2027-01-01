@@ -33,6 +33,8 @@ mod edge_cases;
 mod evidence;
 #[path = "adapters_suite/pre_flight.rs"]
 mod pre_flight;
+#[path = "../../test-support/scan_time.rs"]
+mod scan_time;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -11,7 +11,7 @@ use docket_index::{
 };
 use docket_spec::{
     CaseCard, CaseId, CaseManifest, CaseManifestInit, Classification, DataRights, HexDigest64,
-    Sensitivity,
+    RevisionNumber, Sensitivity,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -24,6 +24,15 @@ fn sample(
     repo: Option<&str>,
     tags: &[&str],
 ) -> Result<DistilledRevisionWrite, Box<dyn std::error::Error>> {
+    sample_with(id, repo, tags, |_| {})
+}
+
+fn sample_with(
+    id: &str,
+    repo: Option<&str>,
+    tags: &[&str],
+    configure: impl FnOnce(&mut CaseManifestInit),
+) -> Result<DistilledRevisionWrite, Box<dyn std::error::Error>> {
     let mut init: CaseManifestInit = serde_json::from_str(include_str!(
         "../../../fixtures/t3-codex-basic/expected/manifest.json"
     ))?;
@@ -31,6 +40,7 @@ fn sample(
         "../../../fixtures/t3-codex-basic/expected/card.json"
     ))?;
     init.case_id = CaseId::parse(id)?;
+    configure(&mut init);
     init.project.repo_id = repo.map(str::to_owned);
     init.artifacts.clear();
     card.case_id = init.case_id.clone();
@@ -428,20 +438,42 @@ fn newer_restricted_cases_cannot_displace_searchable_evidence() -> TestResult {
     insert(&index, "older", None, &["lint"])?;
     let engine = SqliteProposalEngine::new(&index);
     let baseline = engine.cluster_failures(1)?;
+    assert_eq!(baseline.len(), 1);
+    assert_eq!(baseline[0].case_ids, [CaseId::parse("older")?]);
     let report = evaluate_holdout(&index, &HoldoutConfig::default())?;
+    assert_eq!(report.total_searchable_cases, 1);
+    // Keep a real purge for each policy. For the other rows, append an open
+    // revision to an already restricted case. Filtering on the latest manifest
+    // instead of the effective policy must still crowd out the older case.
+    let second = RevisionNumber::new(2)?;
     for n in 0..505 {
-        let mut write = sample(&format!("restricted-{n}"), None, &["hidden"])?;
-        write.updated_at = "2026-02-01T00:00:00Z".into();
+        let id = format!("restricted-{n}");
         let rights = if n % 2 == 0 {
             DataRights::ClientNda
         } else {
             DataRights::OwnPrivate
         };
-        index.record_distilled_revision(&write)?;
-        index.ratchet_classification(
-            write.manifest.case_id(),
-            Classification::new(rights, Sensitivity::Secret),
-        )?;
+        let policy = Classification::new(rights, Sensitivity::Secret);
+        let mut latest = if n < 2 {
+            sample(&id, None, &["hidden"])?
+        } else {
+            let restricted = sample_with(&id, None, &["hidden"], |init| {
+                init.data_rights = rights;
+                init.sensitivity = Sensitivity::Secret;
+            })?;
+            assert_eq!(index.record_distilled_revision(&restricted)?, policy);
+            sample_with(&id, None, &["hidden"], |init| init.revision = second)?
+        };
+        latest.updated_at = "2026-02-01T00:00:00Z".into();
+        let effective = index.record_distilled_revision(&latest)?;
+        if n < 2 {
+            assert_eq!(
+                index.ratchet_classification(latest.manifest.case_id(), policy)?,
+                policy
+            );
+        } else {
+            assert_eq!(effective, policy);
+        }
     }
     assert_eq!(index.stats()?.vault_only_cases, 505);
     assert_eq!(engine.cluster_failures(1)?, baseline);
