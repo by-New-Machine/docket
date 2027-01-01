@@ -9,6 +9,11 @@ priority = 100
 filter = 'binary(install_script) | binary(cli_suite) | binary(daemon_suite)'
 priority = 50
 
+# Start the two 500+ case SQLite fixtures early so they do not linger at the tail on Windows.
+[[profile.default.overrides]]
+filter = 'package(docket-improve) and (test(=newer_restricted_cases_cannot_displace_searchable_evidence) | test(=analytics_include_every_searchable_case_beyond_the_list_limit))'
+priority = 50
+
 [profile.ci]
 fail-fast = false
 retries = 0
