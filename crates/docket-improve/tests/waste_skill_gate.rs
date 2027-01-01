@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use docket_improve::{
     CardProposalEngine, FailureCluster, ImproveError, ImproveFilter, NoChangeReason,
     ProposalDisposition, ProposalGateConfig, SanitizedEventSource, SkillCoverageConfig,
-    WasteConfig, analyze_skill_coverage, analyze_waste, draft_proposal, draft_proposals_checked,
-    evaluate_proposal_gate,
+    WasteConfig, analyze_case_waste, analyze_skill_coverage, analyze_waste, detect_case_skills,
+    draft_proposal, draft_proposals_checked, evaluate_proposal_gate,
 };
 use docket_index::{
     DistilledRevisionWrite, IndexError, SearchableCardRecord, SearchableCardSource,
@@ -1478,11 +1478,20 @@ fn v040_frozen_fixtures_and_strict_old_client_contracts_remain_compatible() -> T
     let mut row = make_row(card.case_id.as_str(), Some(DEMO), "success", &["build"])?;
     row.card = card.clone();
 
+    let repeat_row = make_row("2026-12-31_codex_beef0002", Some(DEMO), "success", &[])?;
+    let repeat_id = repeat_row.card.case_id.clone();
+    let repeat_events = vec![
+        tool_call(&repeat_id, 1, "r1", "read_file", r#"{"path":"Cargo.toml"}"#)?,
+        tool_call(&repeat_id, 2, "r2", "read_file", r#"{"path":"Cargo.toml"}"#)?,
+        tool_call(&repeat_id, 3, "r3", "read_file", r#"{"path":"Cargo.toml"}"#)?,
+    ];
+
     let mut archive = MemoryArchive {
-        rows: vec![row],
+        rows: vec![row, repeat_row],
         ..Default::default()
     };
     archive.events.insert(card.case_id, events);
+    archive.events.insert(repeat_id, repeat_events);
 
     let waste_report = analyze_waste(
         &archive,
@@ -1499,53 +1508,253 @@ fn v040_frozen_fixtures_and_strict_old_client_contracts_remain_compatible() -> T
 
     let legacy_waste: LegacyWasteReport =
         serde_json::from_str(&serde_json::to_string(&waste_report)?)?;
-    assert_eq!(legacy_waste.total_cases, 1);
-    assert_eq!(legacy_waste.analyzed_cases, 1);
+    assert_eq!(legacy_waste.total_cases, 2);
+    assert_eq!(legacy_waste.analyzed_cases, 2);
     assert_eq!(legacy_waste.skipped_cases, 0);
-    assert_eq!(legacy_waste.cases_with_waste, 0);
+    assert_eq!(legacy_waste.cases_with_waste, 1);
     assert_eq!(legacy_waste.rework_loop_count, 0);
-    assert_eq!(legacy_waste.redundant_read_count, 0);
+    assert_eq!(legacy_waste.redundant_read_count, 1);
     assert_eq!(legacy_waste.steering_rework_count, 0);
-    assert_eq!(legacy_waste.total_wasted_calls, 0);
-    assert_eq!(legacy_waste.waste_rate_bps, 0);
-    assert!(legacy_waste.top_tools.is_empty());
-    assert!(legacy_waste.cases.is_empty());
-    for tool in &legacy_waste.top_tools {
-        let _ = (
-            &tool.tool_name,
-            tool.rework_loops,
-            tool.redundant_reads,
-            tool.steering_reworks,
-            tool.wasted_calls,
-        );
-    }
-    for case in &legacy_waste.cases {
-        let _ = (
-            &case.case_id,
-            &case.repo_id,
-            case.rework_loops,
-            case.redundant_reads,
-            case.steering_reworks,
-            case.total_wasted_calls,
-        );
-    }
+    assert_eq!(legacy_waste.total_wasted_calls, 2);
+    assert_eq!(legacy_waste.waste_rate_bps, 5_000);
+    assert_eq!(legacy_waste.top_tools.len(), 1);
+    assert_eq!(legacy_waste.top_tools[0].tool_name, "read_file");
+    assert_eq!(legacy_waste.top_tools[0].rework_loops, 0);
+    assert_eq!(legacy_waste.top_tools[0].redundant_reads, 1);
+    assert_eq!(legacy_waste.top_tools[0].steering_reworks, 0);
+    assert_eq!(legacy_waste.top_tools[0].wasted_calls, 2);
+    assert_eq!(legacy_waste.cases.len(), 1);
+    assert_eq!(legacy_waste.cases[0].case_id, "2026-12-31_codex_beef0002");
+    assert_eq!(legacy_waste.cases[0].repo_id.as_deref(), Some(DEMO));
+    assert_eq!(legacy_waste.cases[0].rework_loops, 0);
+    assert_eq!(legacy_waste.cases[0].redundant_reads, 1);
+    assert_eq!(legacy_waste.cases[0].steering_reworks, 0);
+    assert_eq!(legacy_waste.cases[0].total_wasted_calls, 2);
 
     let legacy_skills: LegacySkillCoverageReport =
         serde_json::from_str(&serde_json::to_string(&skill_report)?)?;
-    assert_eq!(legacy_skills.total_cases, 1);
-    assert_eq!(legacy_skills.analyzed_cases, 1);
+    assert_eq!(legacy_skills.total_cases, 2);
+    assert_eq!(legacy_skills.analyzed_cases, 2);
     assert_eq!(legacy_skills.skipped_cases, 0);
     assert_eq!(legacy_skills.cases_with_any_skill, 1);
-    assert_eq!(legacy_skills.coverage_bps, 10_000);
+    assert_eq!(legacy_skills.coverage_bps, 5_000);
     assert_eq!(legacy_skills.skills.len(), 1);
     let skill = &legacy_skills.skills[0];
     assert_eq!(skill.skill_name, "rust-audit");
     assert_eq!(skill.case_count, 1);
-    assert_eq!(skill.coverage_bps, 10_000);
+    assert_eq!(skill.coverage_bps, 5_000);
     assert_eq!(skill.success_count, 1);
     assert_eq!(skill.success_rate_bps, 10_000);
-    assert_eq!(skill.baseline_success_rate_bps, 0);
+    assert_eq!(skill.baseline_success_rate_bps, 10_000);
     assert_eq!(skill.waste_case_count, 0);
     assert_eq!(skill.waste_rate_bps, 0);
+    Ok(())
+}
+
+#[test]
+fn byte_offset_with_line_range_and_bridging_slice_merges_behave_accurately() -> TestResult {
+    let row = make_row("case-byte-and-bridge", Some(DEMO), "success", &[])?;
+    let card = &row.card;
+    let id = &card.case_id;
+    let cfg = WasteConfig::default();
+
+    let make_reads = |args: &[&str]| -> Result<Vec<EventSpan>, Box<dyn std::error::Error>> {
+        args.iter()
+            .enumerate()
+            .map(|(i, arg)| tool_call(id, i as u64 + 1, &format!("r{i}"), "read_file", arg))
+            .collect()
+    };
+
+    // 1. Paginated ByteOffset continuation within StartLine/EndLine, limit:0, and view_range -> 0 redundant.
+    let paginated = make_reads(&[
+        r#"{"Path":"src/big.rs","StartLine":1,"EndLine":800,"ByteOffset":0}"#,
+        r#"{"Path":"src/big.rs","StartLine":1,"EndLine":800,"ByteOffset":46080}"#,
+        r#"{"Path":"src/big.rs","StartLine":1,"EndLine":800,"ByteOffset":92160}"#,
+        r#"{"path":"src/zero.rs","offset":10,"limit":0}"#,
+        r#"{"path":"src/zero.rs","offset":10,"limit":5}"#,
+        r#"{"path":"src/view.rs","view_range":[10,5]}"#,
+        r#"{"path":"src/view.rs","view_range":[15,20]}"#,
+        r#"{"path":"src/view.rs","view_range":[25,-1]}"#,
+    ])?;
+    assert_eq!(
+        analyze_case_waste(card, &paginated, &cfg)?.redundant_reads,
+        0
+    );
+
+    // 2. Bridging read [10,20] merges disjoint clusters [1,10] and [20,30] -> 1 redundant read.
+    let bridged = make_reads(&[
+        r#"{"path":"src/lib.rs","start_line":1,"end_line":10}"#,
+        r#"{"path":"src/lib.rs","start_line":20,"end_line":30}"#,
+        r#"{"path":"src/lib.rs","start_line":10,"end_line":20}"#,
+    ])?;
+    let bridged_summary = analyze_case_waste(card, &bridged, &cfg)?;
+    assert_eq!(bridged_summary.redundant_reads, 1);
+    assert_eq!(bridged_summary.total_wasted_calls, 2);
+
+    // 3. Peek [1,50], then Whole, then re-read [1,50] and [51,100] -> merges into 1 Whole cluster.
+    let whole_bridge = make_reads(&[
+        r#"{"path":"src/whole.rs","start_line":1,"end_line":50}"#,
+        r#"{"path":"src/whole.rs"}"#,
+        r#"{"path":"src/whole.rs","start_line":1,"end_line":50}"#,
+        r#"{"path":"src/whole.rs","start_line":51,"end_line":100}"#,
+    ])?;
+    let whole_summary = analyze_case_waste(card, &whole_bridge, &cfg)?;
+    assert_eq!(whole_summary.redundant_reads, 1);
+    assert_eq!(whole_summary.total_wasted_calls, 3);
+    Ok(())
+}
+
+#[test]
+fn shell_cd_chaining_and_byte_slices_are_calibrated() -> TestResult {
+    let row = make_row("case-shell-edge-cases", Some(DEMO), "success", &[])?;
+    let card = &row.card;
+    let id = &card.case_id;
+    let cfg = WasteConfig::default();
+
+    // Chained relative cd resolves cleanly; unknown cd does not collide bare paths.
+    let cd_cmds = [
+        r#"{"command":"cd /repo-a && cd crates/foo && cat Cargo.toml"}"#,
+        r#"{"command":"cd /repo-b && cd crates/bar && cat Cargo.toml"}"#,
+        r#"{"command":"cd /repo-c && cd crates/baz && cat Cargo.toml"}"#,
+        r#"{"command":"cd \"$DIR_A\" && cat Cargo.toml"}"#,
+        r#"{"command":"cd - && cat Cargo.toml"}"#,
+        r#"{"command":"cd && cat Cargo.toml"}"#,
+    ];
+    let cd_events: Vec<EventSpan> = cd_cmds
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| tool_call(id, i as u64 + 1, &format!("c{i}"), "bash", cmd))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        analyze_case_waste(card, &cd_events, &cfg)?.redundant_reads,
+        0
+    );
+
+    // Disjoint head -c / tail -c and multi-range sed -n do not false-positive.
+    let slice_cmds = [
+        r#"{"command":"head -c 100 big.bin"}"#,
+        r#"{"command":"head -c 200 big.bin"}"#,
+        r#"{"command":"head -c 300 big.bin"}"#,
+        r#"{"command":"tail -c +100 big.bin"}"#,
+        r#"{"command":"tail -c +200 big.bin"}"#,
+        r#"{"command":"tail -c +300 big.bin"}"#,
+        r#"{"command":"sed -n '1,100p;200,300p' src/lib.rs"}"#,
+        r#"{"command":"sed -n '1,100p;301,400p' src/lib.rs"}"#,
+        r#"{"command":"sed -n '1,100p;401,500p' src/lib.rs"}"#,
+    ];
+    let slice_events: Vec<EventSpan> = slice_cmds
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| tool_call(id, i as u64 + 1, &format!("s{i}"), "bash", cmd))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        analyze_case_waste(card, &slice_events, &cfg)?.redundant_reads,
+        0
+    );
+
+    // Non-`-n` sed prints the whole file, so repeated calls with different ranges are redundant.
+    let loud_cmds = [
+        r#"{"command":"sed '1,50p' src/a.rs"}"#,
+        r#"{"command":"sed '51,100p' src/a.rs"}"#,
+        r#"{"command":"sed '101,150p' src/a.rs"}"#,
+    ];
+    let loud_sed: Vec<EventSpan> = loud_cmds
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| tool_call(id, i as u64 + 1, &format!("l{i}"), "bash", cmd))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        analyze_case_waste(card, &loud_sed, &cfg)?.redundant_reads,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn sed_in_place_variants_and_pascal_skill_paths_are_handled() -> TestResult {
+    let row = make_row("case-sed-in-place-and-skills", Some(DEMO), "success", &[])?;
+    let card = &row.card;
+    let id = &card.case_id;
+    let cfg = WasteConfig::default();
+
+    // sed --in-place / -ni / -Ei are rejected as reads AND reset prior reads as writes.
+    let sed_in_place = vec![
+        tool_call(id, 1, "r1", "read_file", r#"{"path":"src/edit.rs"}"#)?,
+        tool_call(id, 2, "r2", "read_file", r#"{"path":"src/edit.rs"}"#)?,
+        tool_call(
+            id,
+            3,
+            "e1",
+            "bash",
+            r#"{"command":"sed --in-place 's/foo/bar/' src/edit.rs"}"#,
+        )?,
+        tool_call(id, 4, "r3", "read_file", r#"{"path":"src/edit.rs"}"#)?,
+        tool_call(id, 5, "r4", "read_file", r#"{"path":"src/edit.rs"}"#)?,
+        tool_call(
+            id,
+            6,
+            "e2",
+            "bash",
+            r#"{"command":"sed -Ei 's/bar/baz/' src/edit.rs"}"#,
+        )?,
+        tool_call(
+            id,
+            7,
+            "e3",
+            "bash",
+            r#"{"command":"sed -ni '1,10p' src/edit.rs"}"#,
+        )?,
+        tool_call(id, 8, "r5", "read_file", r#"{"path":"src/edit.rs"}"#)?,
+    ];
+    assert_eq!(
+        analyze_case_waste(card, &sed_in_place, &cfg)?.redundant_reads,
+        0
+    );
+
+    // Skill tool with PascalCase Path, bare JSON string, or compound shell read is detected,
+    // while in-place sed edit or redirected copy of SKILL.md is not counted as loading a skill.
+    let skill_events = vec![
+        tool_call(
+            id,
+            1,
+            "k1",
+            "load_skill",
+            r#"{"Path":"/home/dev/.agents/skills/pascal-skill/SKILL.md"}"#,
+        )?,
+        tool_call(
+            id,
+            2,
+            "k2",
+            "use_skill",
+            r#""/home/dev/.agents/skills/string-skill/SKILL.md""#,
+        )?,
+        tool_call(
+            id,
+            3,
+            "k3",
+            "bash",
+            r#"{"command":"git status && sed -n '1,120p' ~/.agents/skills/compound-skill/SKILL.md"}"#,
+        )?,
+        tool_call(
+            id,
+            4,
+            "k4",
+            "bash",
+            r#"{"command":"sed -i 's/a/b/' ~/.agents/skills/edited-skill/SKILL.md"}"#,
+        )?,
+        tool_call(
+            id,
+            5,
+            "k5",
+            "bash",
+            r#"{"command":"cat ~/.agents/skills/copied-skill/SKILL.md > /tmp/copied.md"}"#,
+        )?,
+    ];
+    let detected = detect_case_skills(card, Some(&skill_events));
+    assert!(detected.contains("pascal-skill"));
+    assert!(detected.contains("string-skill"));
+    assert!(detected.contains("compound-skill"));
+    assert!(!detected.contains("edited-skill"));
+    assert!(!detected.contains("copied-skill"));
     Ok(())
 }

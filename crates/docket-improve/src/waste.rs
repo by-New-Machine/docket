@@ -400,18 +400,32 @@ fn record_read_target(
     tool_name: String,
 ) {
     let clusters = runs.entry(path).or_default();
-    if let Some(cluster) = clusters
-        .iter_mut()
-        .find(|existing| existing.covered.covers_or_overlaps(&slice))
-    {
-        cluster.covered.merge_overlapping(&slice);
-        cluster.tools.push(tool_name);
+    let mut merged: Option<ReadCluster> = None;
+    let mut retained = Vec::with_capacity(clusters.len() + 1);
+    for cluster in clusters.drain(..) {
+        if cluster.covered.covers_or_overlaps(&slice) {
+            if let Some(mut acc) = merged.take() {
+                acc.covered.merge_overlapping(&cluster.covered);
+                acc.tools.extend(cluster.tools);
+                merged = Some(acc);
+            } else {
+                merged = Some(cluster);
+            }
+        } else {
+            retained.push(cluster);
+        }
+    }
+    if let Some(mut acc) = merged {
+        acc.covered.merge_overlapping(&slice);
+        acc.tools.push(tool_name);
+        retained.push(acc);
     } else {
-        clusters.push(ReadCluster {
+        retained.push(ReadCluster {
             covered: slice,
             tools: vec![tool_name],
         });
     }
+    *clusters = retained;
 }
 
 fn flush_redundant_reads(

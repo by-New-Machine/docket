@@ -605,6 +605,17 @@ fn doctor_reports_archive_classification_and_preserves_legacy_json_contract() ->
     }
 
     let cli = CliFixture::new()?;
+    cli.run(&["init"], 0)?;
+    let empty_report: LegacyDoctorReport =
+        serde_json::from_str(&cli.run(&["--json", "doctor"], 0)?)?;
+    assert!(empty_report.healthy);
+    let empty_diag = empty_report
+        .checks
+        .iter()
+        .find(|c| c.name == "archive_classification")
+        .ok_or("missing empty archive_classification check")?;
+    assert_eq!(empty_diag.detail, "0 cases indexed");
+
     let _secret_id = collect_failure(
         &cli,
         "SUPER_SECRET_CLIENT_TITLE_MARKER",

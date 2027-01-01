@@ -316,7 +316,7 @@ fn extract_skill_tool_argument(content: &str, out: &mut BTreeSet<String>) {
                     return;
                 }
             }
-            for key in ["path", "file_path"] {
+            for key in ["path", "file_path", "Path", "AbsolutePath", "TargetFile"] {
                 if let Some(text) = obj.get(key).and_then(Value::as_str) {
                     let before = out.len();
                     extract_skill_md_from_path(text, out);
@@ -329,10 +329,14 @@ fn extract_skill_tool_argument(content: &str, out: &mut BTreeSet<String>) {
                     }
                 }
             }
-        } else if let Some(text) = value.as_str()
-            && let Some(skill) = normalize_skill_name(text)
-        {
-            out.insert(skill);
+        } else if let Some(text) = value.as_str() {
+            let before = out.len();
+            extract_skill_md_from_path(text, out);
+            if out.len() == before
+                && let Some(skill) = normalize_skill_name(text)
+            {
+                out.insert(skill);
+            }
         }
         return;
     }

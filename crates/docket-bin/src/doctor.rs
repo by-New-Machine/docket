@@ -262,30 +262,8 @@ fn check_sqlite_index(paths: &VaultPaths, index_stat_ok: bool) -> (DoctorCheck, 
         );
     }
     match SqliteIndex::open_readonly(&paths.index_db) {
-        Ok(idx) => match (
-            idx.integrity_check(),
-            idx.stats(),
-            idx.classification_stats(),
-        ) {
-            (Ok(true), Ok(stats), Ok(classification)) => (
-                DoctorCheck::new(
-                    "sqlite_index",
-                    CheckStatus::Pass,
-                    format!(
-                        "integrity_check=ok (cases={}, searchable={}, vault_only={}, verified_revs={})",
-                        stats.total_cases,
-                        stats.searchable_cases,
-                        stats.vault_only_cases,
-                        stats.verified_revisions
-                    ),
-                ),
-                DoctorCheck::new(
-                    "archive_classification",
-                    CheckStatus::Pass,
-                    format_archive_classification(&classification),
-                ),
-            ),
-            (Ok(false), _, _) => (
+        Ok(idx) => match idx.integrity_check() {
+            Ok(false) => (
                 DoctorCheck::new(
                     "sqlite_index",
                     CheckStatus::Fail,
@@ -297,7 +275,7 @@ fn check_sqlite_index(paths: &VaultPaths, index_stat_ok: bool) -> (DoctorCheck, 
                     "skipped: sqlite_index check failed",
                 ),
             ),
-            (Err(e), _, _) | (_, Err(e), _) => (
+            Err(e) => (
                 DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string()),
                 DoctorCheck::new(
                     "archive_classification",
@@ -305,20 +283,42 @@ fn check_sqlite_index(paths: &VaultPaths, index_stat_ok: bool) -> (DoctorCheck, 
                     "skipped: sqlite_index check failed",
                 ),
             ),
-            (Ok(true), Ok(stats), Err(e)) => (
-                DoctorCheck::new(
-                    "sqlite_index",
-                    CheckStatus::Pass,
-                    format!(
-                        "integrity_check=ok (cases={}, searchable={}, vault_only={}, verified_revs={})",
-                        stats.total_cases,
-                        stats.searchable_cases,
-                        stats.vault_only_cases,
-                        stats.verified_revisions
+            Ok(true) => match idx.stats() {
+                Err(e) => (
+                    DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string()),
+                    DoctorCheck::new(
+                        "archive_classification",
+                        CheckStatus::Skip,
+                        "skipped: sqlite_index check failed",
                     ),
                 ),
-                DoctorCheck::new("archive_classification", CheckStatus::Fail, e.to_string()),
-            ),
+                Ok(stats) => {
+                    let sqlite_check = DoctorCheck::new(
+                        "sqlite_index",
+                        CheckStatus::Pass,
+                        format!(
+                            "integrity_check=ok (cases={}, searchable={}, vault_only={}, verified_revs={})",
+                            stats.total_cases,
+                            stats.searchable_cases,
+                            stats.vault_only_cases,
+                            stats.verified_revisions
+                        ),
+                    );
+                    let classification_check = match idx.classification_stats() {
+                        Ok(classification) => DoctorCheck::new(
+                            "archive_classification",
+                            CheckStatus::Pass,
+                            format_archive_classification(&classification),
+                        ),
+                        Err(e) => DoctorCheck::new(
+                            "archive_classification",
+                            CheckStatus::Fail,
+                            e.to_string(),
+                        ),
+                    };
+                    (sqlite_check, classification_check)
+                }
+            },
         },
         Err(e) => (
             DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string()),

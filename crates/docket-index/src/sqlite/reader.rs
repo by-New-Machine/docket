@@ -207,7 +207,7 @@ impl ReadOnlySqliteIndex {
         let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT c.case_id, {EFFECTIVE_POLICY},
-                    (c.repo_id IS NULL OR trim(c.repo_id) = '') AS missing_repo
+                    (c.repo_id IS NULL OR trim(c.repo_id, char(9, 10, 11, 12, 13, 32)) = '') AS missing_repo
              FROM cases c LEFT JOIN revisions h USING (case_id)
              GROUP BY c.case_id"
         );

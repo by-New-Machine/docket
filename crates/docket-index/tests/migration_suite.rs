@@ -630,12 +630,14 @@ fn classification_stats_handles_frozen_legacy_schema_and_ratcheted_v3_privacy_sa
              VALUES
                 ('2026-12-31_agy_11111111', 2, 'own_open', 'normal', 1, 0, 'exact', NULL,
                  'success', 'Hidden Ratcheted', '1', '2', '{}', '[]', ''),
-                ('2026-12-31_codex_22222222', 1, 'own_private', 'secret', 0, 0, 'exact', '   ',
+                ('2026-12-31_codex_22222222', 1, 'own_private', 'secret', 0, 0, 'exact', char(9, 10, 32),
                  'success', '[vault_only]', '1', '1', '{}', '[]', ''),
                 ('2026-12-31_acme-secret-client_33333333', 1, 'client_nda', 'secret', 0, 0, 'exact', NULL,
                  'success', '[vault_only]', '1', '1', '{}', '[]', ''),
                 ('2026-12-31_t3_44444444', 1, 'own_open', 'normal', 1, 0, 'exact', 'github.com/acme/ok',
-                 'success', 'Visible', '1', '1', '{}', '[]', '');
+                 'success', 'Visible', '1', '1', '{}', '[]', ''),
+                ('2026-12-31_pi_55555555', 1, 'own_private', 'normal', 1, 0, 'exact', NULL,
+                 'success', 'Zero Revs', '1', '1', '{}', '[]', '');
              INSERT INTO revisions (case_id,revision,data_rights,sensitivity,allow_export,
                 original_data_rights,original_sensitivity,link_confidence,state,manifest_sha256,created_at)
              VALUES
@@ -649,16 +651,17 @@ fn classification_stats_handles_frozen_legacy_schema_and_ratcheted_v3_privacy_sa
 
     let ro_v3 = SqliteIndex::open_readonly(&v3_path)?;
     let v3_stats = ro_v3.classification_stats()?;
-    assert_eq!(v3_stats.total_cases, 4);
-    assert_eq!(v3_stats.searchable_cases, 1);
+    assert_eq!(v3_stats.total_cases, 5);
+    assert_eq!(v3_stats.searchable_cases, 2);
     assert_eq!(v3_stats.vault_only_cases, 3);
     // Case 1 ratchets to client_nda via rev 1; Case 3 is client_nda -> 2 client_nda, 1 secret_only.
     assert_eq!(v3_stats.client_nda_cases, 2);
     assert_eq!(v3_stats.secret_only_cases, 1);
-    assert_eq!(v3_stats.missing_repo_id_cases, 3);
+    assert_eq!(v3_stats.missing_repo_id_cases, 4);
     assert_eq!(v3_stats.vault_only_missing_repo_id, 3);
     assert_eq!(v3_stats.missing_repo_by_source.get("agy"), Some(&1));
     assert_eq!(v3_stats.missing_repo_by_source.get("codex"), Some(&1));
+    assert_eq!(v3_stats.missing_repo_by_source.get("pi"), Some(&1));
     // Custom/arbitrary case_id source label must collapse to "other" and never echo client names.
     assert_eq!(v3_stats.missing_repo_by_source.get("other"), Some(&1));
     assert!(
