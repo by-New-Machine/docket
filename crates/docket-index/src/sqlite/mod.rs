@@ -19,7 +19,8 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 pub use evidence::EvidenceRevision;
 pub use reader::{
-    IndexStats, IndexedArtifactRecord, IndexedRevisionSummary, LatestArtifactWatermark,
+    ArchiveClassificationStats, IndexStats, IndexedArtifactRecord, IndexedRevisionSummary,
+    LatestArtifactWatermark,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

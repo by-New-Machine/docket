@@ -5,7 +5,7 @@ license: Apache-2.0
 compatibility: Requires the docket CLI or a configured Docket read-only MCP server (stdio or HTTP).
 metadata:
   author: loutab4k
-  version: "0.4.0"
+  version: "0.4.1"
 ---
 
 # Docket

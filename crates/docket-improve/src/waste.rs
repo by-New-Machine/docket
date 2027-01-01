@@ -1,4 +1,5 @@
 mod paths;
+mod slice;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
@@ -7,8 +8,9 @@ use docket_index::SearchableCardSource;
 use docket_spec::{Actor, CaseCard, CaseId, EventSpan, EventType};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use self::paths::normalize_tool_name;
-use self::paths::{extract_read_paths, extract_target_key, extract_write_paths};
+pub(crate) use self::paths::{extract_read_paths, normalize_tool_name};
+use self::paths::{extract_read_targets, extract_target_key, extract_write_paths};
+use self::slice::ReadSlice;
 use crate::cards::authorized_cards;
 use crate::trajectory::bps;
 use crate::{ImproveError, ImproveFilter};
@@ -329,6 +331,103 @@ fn resolve_stream_calls(events: &[EventSpan]) -> Vec<ResolvedCall> {
     calls
 }
 
+struct ReadCluster {
+    covered: ReadSlice,
+    tools: Vec<String>,
+}
+
+fn flush_read_clusters(
+    clusters: Vec<ReadCluster>,
+    min_redundant_reads: usize,
+    redundant_reads: &mut usize,
+    total_wasted_calls: &mut usize,
+    tools: &mut BTreeMap<String, ToolTally>,
+) {
+    for cluster in clusters {
+        flush_redundant_reads(
+            cluster.tools,
+            min_redundant_reads,
+            redundant_reads,
+            total_wasted_calls,
+            tools,
+        );
+    }
+}
+
+fn paths_match_for_reset(read_path: &str, write_path: &str) -> bool {
+    if read_path == write_path {
+        return true;
+    }
+    let is_suffix_match = |abs: &str, rel: &str| {
+        abs.starts_with('/')
+            && !rel.starts_with('/')
+            && abs.ends_with(rel)
+            && abs.as_bytes().get(abs.len().saturating_sub(rel.len() + 1)) == Some(&b'/')
+    };
+    is_suffix_match(read_path, write_path) || is_suffix_match(write_path, read_path)
+}
+
+fn flush_matching_reads(
+    read_runs: &mut BTreeMap<String, Vec<ReadCluster>>,
+    write_path: &str,
+    min_redundant_reads: usize,
+    redundant_reads: &mut usize,
+    total_wasted_calls: &mut usize,
+    tools: &mut BTreeMap<String, ToolTally>,
+) {
+    let keys: Vec<String> = read_runs
+        .keys()
+        .filter(|read_path| paths_match_for_reset(read_path, write_path))
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(prev_reads) = read_runs.remove(&key) {
+            flush_read_clusters(
+                prev_reads,
+                min_redundant_reads,
+                redundant_reads,
+                total_wasted_calls,
+                tools,
+            );
+        }
+    }
+}
+
+fn record_read_target(
+    runs: &mut BTreeMap<String, Vec<ReadCluster>>,
+    path: String,
+    slice: ReadSlice,
+    tool_name: String,
+) {
+    let clusters = runs.entry(path).or_default();
+    let mut merged: Option<ReadCluster> = None;
+    let mut retained = Vec::with_capacity(clusters.len() + 1);
+    for cluster in clusters.drain(..) {
+        if cluster.covered.covers_or_overlaps(&slice) {
+            if let Some(mut acc) = merged.take() {
+                acc.covered.merge_overlapping(&cluster.covered);
+                acc.tools.extend(cluster.tools);
+                merged = Some(acc);
+            } else {
+                merged = Some(cluster);
+            }
+        } else {
+            retained.push(cluster);
+        }
+    }
+    if let Some(mut acc) = merged {
+        acc.covered.merge_overlapping(&slice);
+        acc.tools.push(tool_name);
+        retained.push(acc);
+    } else {
+        retained.push(ReadCluster {
+            covered: slice,
+            tools: vec![tool_name],
+        });
+    }
+    *clusters = retained;
+}
+
 fn flush_redundant_reads(
     reads: Vec<String>,
     min_redundant_reads: usize,
@@ -391,7 +490,7 @@ fn analyze_case_detail(
     }
 
     // 2. Redundant reads & 3. Steering reworks in chronological call order.
-    let mut read_runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut read_runs: BTreeMap<String, Vec<ReadCluster>> = BTreeMap::new();
     let mut last_edit_epoch: BTreeMap<String, usize> = BTreeMap::new();
 
     for call in &calls {
@@ -399,15 +498,14 @@ fn analyze_case_detail(
         if !write_paths.is_empty() {
             if !call.failed {
                 for path in write_paths {
-                    if let Some(prev_reads) = read_runs.remove(&path) {
-                        flush_redundant_reads(
-                            prev_reads,
-                            config.min_redundant_reads,
-                            &mut redundant_reads,
-                            &mut total_wasted_calls,
-                            &mut tools,
-                        );
-                    }
+                    flush_matching_reads(
+                        &mut read_runs,
+                        &path,
+                        config.min_redundant_reads,
+                        &mut redundant_reads,
+                        &mut total_wasted_calls,
+                        &mut tools,
+                    );
                     if let Some(&prev_epoch) = last_edit_epoch.get(&path)
                         && prev_epoch < call.user_turn_epoch
                     {
@@ -423,17 +521,19 @@ fn analyze_case_detail(
             continue;
         }
 
-        let read_paths = extract_read_paths(&call.tool_name, &call.arguments);
-        for path in read_paths {
-            read_runs
-                .entry(path)
-                .or_default()
-                .push(call.tool_name.clone());
+        let read_targets = extract_read_targets(&call.tool_name, &call.arguments);
+        for target in read_targets {
+            record_read_target(
+                &mut read_runs,
+                target.path,
+                target.slice,
+                call.tool_name.clone(),
+            );
         }
     }
 
     for (_, prev_reads) in read_runs {
-        flush_redundant_reads(
+        flush_read_clusters(
             prev_reads,
             config.min_redundant_reads,
             &mut redundant_reads,

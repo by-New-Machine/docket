@@ -1,8 +1,10 @@
+use std::cmp::Reverse;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use docket_index::SqliteIndex;
 use docket_index::directory::{MissingDirectory, checked_directory};
+use docket_index::{ArchiveClassificationStats, SqliteIndex};
 use docket_vault::{AgeRawKeyRing, AgeSanitizedKeyRing, SanitizedVaultReader};
 use serde::Serialize;
 
@@ -206,37 +208,126 @@ fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
     )
 }
 
-fn check_sqlite_index(paths: &VaultPaths, index_stat_ok: bool) -> DoctorCheck {
+fn format_archive_classification(stats: &ArchiveClassificationStats) -> String {
+    const MAX_SHOWN: usize = 5;
+    if stats.total_cases == 0 {
+        return "0 cases indexed".into();
+    }
+    let mut detail = format!(
+        "vault_only={} (client_nda={}, secret={}), missing_repo_id={}",
+        stats.vault_only_cases,
+        stats.client_nda_cases,
+        stats.secret_only_cases,
+        stats.missing_repo_id_cases
+    );
+    if stats.missing_repo_id_cases > 0 {
+        let mut by_source: Vec<(&str, u64)> = stats
+            .missing_repo_by_source
+            .iter()
+            .map(|(source, count)| (source.as_str(), *count))
+            .collect();
+        by_source.sort_by(|a, b| (Reverse(a.1), a.0).cmp(&(Reverse(b.1), b.0)));
+        let mut parts: Vec<String> = by_source
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|(source, count)| format!("{source}={count}"))
+            .collect();
+        if by_source.len() > MAX_SHOWN {
+            let extra: u64 = by_source.iter().skip(MAX_SHOWN).map(|(_, c)| *c).sum();
+            parts.push(format!("+{extra} more"));
+        }
+        let _ = write!(
+            detail,
+            " (vault_only={}; sources: {})",
+            stats.vault_only_missing_repo_id,
+            parts.join(", ")
+        );
+    }
+    detail
+}
+
+fn check_sqlite_index(paths: &VaultPaths, index_stat_ok: bool) -> (DoctorCheck, DoctorCheck) {
     if !index_stat_ok {
-        return DoctorCheck::new(
-            "sqlite_index",
-            CheckStatus::Skip,
-            "skipped: index_db_perms check failed",
+        return (
+            DoctorCheck::new(
+                "sqlite_index",
+                CheckStatus::Skip,
+                "skipped: index_db_perms check failed",
+            ),
+            DoctorCheck::new(
+                "archive_classification",
+                CheckStatus::Skip,
+                "skipped: index_db_perms check failed",
+            ),
         );
     }
     match SqliteIndex::open_readonly(&paths.index_db) {
-        Ok(idx) => match (idx.integrity_check(), idx.stats()) {
-            (Ok(true), Ok(stats)) => DoctorCheck::new(
-                "sqlite_index",
-                CheckStatus::Pass,
-                format!(
-                    "integrity_check=ok (cases={}, searchable={}, vault_only={}, verified_revs={})",
-                    stats.total_cases,
-                    stats.searchable_cases,
-                    stats.vault_only_cases,
-                    stats.verified_revisions
+        Ok(idx) => match idx.integrity_check() {
+            Ok(false) => (
+                DoctorCheck::new(
+                    "sqlite_index",
+                    CheckStatus::Fail,
+                    "PRAGMA integrity_check failed",
+                ),
+                DoctorCheck::new(
+                    "archive_classification",
+                    CheckStatus::Skip,
+                    "skipped: sqlite_index check failed",
                 ),
             ),
-            (Ok(false), _) => DoctorCheck::new(
-                "sqlite_index",
-                CheckStatus::Fail,
-                "PRAGMA integrity_check failed",
+            Err(e) => (
+                DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string()),
+                DoctorCheck::new(
+                    "archive_classification",
+                    CheckStatus::Skip,
+                    "skipped: sqlite_index check failed",
+                ),
             ),
-            (Err(e), _) | (_, Err(e)) => {
-                DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string())
-            }
+            Ok(true) => match idx.stats() {
+                Err(e) => (
+                    DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string()),
+                    DoctorCheck::new(
+                        "archive_classification",
+                        CheckStatus::Skip,
+                        "skipped: sqlite_index check failed",
+                    ),
+                ),
+                Ok(stats) => {
+                    let sqlite_check = DoctorCheck::new(
+                        "sqlite_index",
+                        CheckStatus::Pass,
+                        format!(
+                            "integrity_check=ok (cases={}, searchable={}, vault_only={}, verified_revs={})",
+                            stats.total_cases,
+                            stats.searchable_cases,
+                            stats.vault_only_cases,
+                            stats.verified_revisions
+                        ),
+                    );
+                    let classification_check = match idx.classification_stats() {
+                        Ok(classification) => DoctorCheck::new(
+                            "archive_classification",
+                            CheckStatus::Pass,
+                            format_archive_classification(&classification),
+                        ),
+                        Err(e) => DoctorCheck::new(
+                            "archive_classification",
+                            CheckStatus::Fail,
+                            e.to_string(),
+                        ),
+                    };
+                    (sqlite_check, classification_check)
+                }
+            },
         },
-        Err(e) => DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string()),
+        Err(e) => (
+            DoctorCheck::new("sqlite_index", CheckStatus::Fail, e.to_string()),
+            DoctorCheck::new(
+                "archive_classification",
+                CheckStatus::Skip,
+                "skipped: sqlite_index check failed",
+            ),
+        ),
     }
 }
 
@@ -305,7 +396,7 @@ pub(crate) async fn run_with_sources(paths: &VaultPaths, inputs: &SourcePaths) -
     let raw = check_private_file_stat("raw_key_perms", &paths.raw_key, "ok");
     let ready = home.ok && keys.ok && vault.ok && sanitized.ok && raw.ok;
     let index = check_private_file_stat("index_db_perms", &paths.index_db, "ok");
-    let sqlite = check_sqlite_index(paths, index.ok && home.ok);
+    let (sqlite, archive_classification) = check_sqlite_index(paths, index.ok && home.ok);
     let checks = vec![
         home,
         keys,
@@ -316,6 +407,7 @@ pub(crate) async fn run_with_sources(paths: &VaultPaths, inputs: &SourcePaths) -
         sanitized,
         raw,
         sqlite,
+        archive_classification,
         check_binding(paths, ready).await,
         check("policy", check_policy(paths)),
         check_local_sources(inputs),
