@@ -15,22 +15,24 @@ mod encode;
 mod exclusions;
 mod publish;
 
-use encode::{FileBuffer, check_size, pretty_json};
+use encode::{check_size, pretty_json, write_event_to, write_pretty_json_to};
 use exclusions::{ExcludedPaths, is_tool_event};
 
 pub fn validate_exclude_patterns(patterns: &[String]) -> Result<(), AdapterError> {
     exclusions::validate_exclude_patterns(patterns)
 }
 
-use publish::write_staged_files_atomically;
+use publish::StagedDir;
 
 use crate::blobs::{
     BLOB_THRESHOLD_BYTES, OffloadOutcome, PREVIEW_EDGE_CHARS, offload_event_content,
 };
 use crate::distiller::{CardDistiller, DeterministicCardDistiller, DistillInput};
-use crate::hash::{blake3_digest, sha256_digest, sha256_hex_string};
+use crate::hash::sha256_hex_string;
 use crate::linker::LinkedCase;
-use crate::{AdapterError, RawAdapterEvent, SourceSession};
+use crate::{
+    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, RawAdapterEvent, RawArtifactData, SourceSession,
+};
 
 #[derive(Debug, Clone)]
 pub struct StageOptions<'a> {
@@ -192,7 +194,6 @@ fn collect_ordered_events<'a>(
 }
 
 struct RedactedEvents {
-    jsonl: Bytes,
     events: Vec<EventSpan>,
     blobs: BTreeMap<HexDigest64, Bytes>,
     checks: crate::CheckObserver,
@@ -202,12 +203,16 @@ fn redact_and_offload_events(
     linked: &LinkedCase,
     redactions: &mut Redactions<'_>,
     exclusions: &ExcludedPaths,
+    staged: &mut StagedDir,
 ) -> Result<RedactedEvents, AdapterError> {
     let ordered = collect_ordered_events(&linked.sessions, exclusions);
     let mut events = Vec::with_capacity(ordered.len());
-    let mut jsonl = FileBuffer::new();
     let mut blobs = BTreeMap::new();
     let mut checks = crate::CheckObserver::default();
+    let mut jsonl_writer = staged.open_hashing_writer(
+        SafeRelPath::parse("sanitized/events.jsonl")?,
+        DEFAULT_MAX_DECOMPRESSED_BYTES,
+    )?;
 
     for (idx, event) in ordered.into_iter().enumerate() {
         let raw = event.raw;
@@ -253,15 +258,16 @@ fn redact_and_offload_events(
         {
             blobs.insert(sha256, bytes);
         }
-        jsonl.event(&span)?;
+        write_event_to(&mut jsonl_writer, &span)?;
         events.push(span);
     }
+
+    jsonl_writer.finish()?;
 
     Ok(RedactedEvents {
         events,
         blobs,
         checks,
-        jsonl: jsonl.finish(),
     })
 }
 
@@ -344,18 +350,24 @@ fn build_project_and_provenance(
     ))
 }
 
-fn assemble_raw_artifacts(
+struct ValidatedRawArtifact<'a> {
+    raw: &'a crate::RawArtifactPayload,
+    paths: Vec<SafeRelPath>,
+    entry: ManifestArtifactEntry,
+}
+
+fn validate_raw_artifacts(
     sessions: &[SourceSession],
-) -> Result<(BTreeMap<SafeRelPath, Bytes>, Vec<ManifestArtifactEntry>), AdapterError> {
-    let mut files_content: BTreeMap<SafeRelPath, Bytes> = BTreeMap::new();
+) -> Result<Vec<ValidatedRawArtifact<'_>>, AdapterError> {
     let mut seen_artifact_ids = std::collections::BTreeSet::new();
     let mut seen_raw_stems = std::collections::BTreeSet::new();
+    let mut seen_paths = std::collections::BTreeSet::new();
     let mut cumulative_raw_bytes = 0u64;
     let total_artifacts = sessions
         .iter()
         .map(|s| 1 + s.extra_raw_artifacts.len())
         .sum();
-    let mut artifacts = Vec::with_capacity(total_artifacts);
+    let mut validated = Vec::with_capacity(total_artifacts);
 
     for session in sessions {
         for raw in session.all_raw_artifacts() {
@@ -377,65 +389,92 @@ fn assemble_raw_artifacts(
                     raw.raw_filename.as_str()
                 )));
             }
-            let entries = raw.staged_entries()?;
+            let paths = raw.staged_paths()?;
             let size_bytes = raw.total_bytes();
             cumulative_raw_bytes =
                 cumulative_raw_bytes
                     .checked_add(size_bytes)
                     .ok_or_else(|| {
                         AdapterError::OversizedRecord(
-                            "cumulative raw artifacts exceeded the 1 GiB total raw artifact limit"
+                            "cumulative raw artifacts exceeded the 64 GiB total raw artifact limit"
                                 .to_owned(),
                         )
                     })?;
             if cumulative_raw_bytes > crate::DEFAULT_MAX_RAW_ARTIFACT_BYTES {
                 return Err(AdapterError::OversizedRecord(
-                    "cumulative raw artifacts exceeded the 1 GiB total raw artifact limit"
+                    "cumulative raw artifacts exceeded the 64 GiB total raw artifact limit"
                         .to_owned(),
                 ));
             }
-            for (rel, bytes) in entries {
-                if files_content.contains_key(&rel) {
+            for rel in &paths {
+                if !seen_paths.insert(rel.clone()) {
                     return Err(AdapterError::MalformedRecord(format!(
                         "duplicate raw artifact filename: {}",
                         rel.as_str()
                     )));
                 }
-                files_content.insert(rel, bytes);
             }
-            artifacts.push(ManifestArtifactEntry {
-                artifact_id: raw.artifact_id.clone(),
-                source: raw.source.clone(),
-                storage_kind: raw.storage_kind.clone(),
-                source_path: raw.source_path.to_string_lossy().into_owned(),
-                raw_sha256: raw.raw_sha256.clone(),
-                size_bytes,
+            validated.push(ValidatedRawArtifact {
+                raw,
+                paths,
+                entry: ManifestArtifactEntry {
+                    artifact_id: raw.artifact_id.clone(),
+                    source: raw.source.clone(),
+                    storage_kind: raw.storage_kind.clone(),
+                    source_path: raw.source_path.to_string_lossy().into_owned(),
+                    raw_sha256: raw.raw_sha256.clone(),
+                    size_bytes,
+                },
             });
         }
     }
 
-    Ok((files_content, artifacts))
+    Ok(validated)
 }
 
-fn append_sanitized_and_distilled_files(
-    files_content: &mut BTreeMap<SafeRelPath, Bytes>,
-    jsonl: Bytes,
+fn stream_raw_artifacts(
+    validated: Vec<ValidatedRawArtifact<'_>>,
+    staged: &mut StagedDir,
+) -> Result<Vec<ManifestArtifactEntry>, AdapterError> {
+    let mut artifacts = Vec::with_capacity(validated.len());
+    for item in validated {
+        match &item.raw.raw_data {
+            RawArtifactData::Single(bytes) => {
+                if let Some(rel) = item.paths.first() {
+                    staged.write_bytes(rel, bytes)?;
+                }
+            }
+            RawArtifactData::Chunked(parts) => {
+                for (rel, part) in item.paths.iter().zip(parts.iter()) {
+                    staged.write_bytes(rel, part)?;
+                }
+            }
+            RawArtifactData::Spool(spool) => {
+                for (idx, rel) in item.paths.iter().enumerate() {
+                    staged.copy_spool_chunk(rel, spool, idx)?;
+                }
+            }
+        }
+        artifacts.push(item.entry);
+    }
+    Ok(artifacts)
+}
+
+fn write_blobs_and_card(
+    staged: &mut StagedDir,
     blobs: &BTreeMap<HexDigest64, Bytes>,
     card: &CaseCard,
 ) -> Result<(), AdapterError> {
-    files_content.insert(SafeRelPath::parse("sanitized/events.jsonl")?, jsonl);
-
     for (digest, blob_bytes) in blobs {
         let rel = SafeRelPath::parse(format!("sanitized/blobs/{digest}.txt"))?;
-        files_content.insert(rel, blob_bytes.clone());
+        staged.write_bytes(&rel, blob_bytes)?;
     }
-
-    files_content.insert(
+    let mut card_writer = staged.open_hashing_writer(
         SafeRelPath::parse("distilled/card.json")?,
-        pretty_json(card)?,
-    );
-
-    Ok(())
+        DEFAULT_MAX_DECOMPRESSED_BYTES,
+    )?;
+    write_pretty_json_to(&mut card_writer, card)?;
+    card_writer.finish()
 }
 
 pub fn stage_case(
@@ -452,7 +491,15 @@ pub fn stage_case(
     let primary = &linked.sessions[0];
     let exclusions = ExcludedPaths::compile(opts)?;
     exclusions.check_cwds(&linked.sessions)?;
-    let (mut files_content, artifacts) = assemble_raw_artifacts(&linked.sessions)?;
+    let validated_raw = validate_raw_artifacts(&linked.sessions)?;
+
+    let mut staged = StagedDir::create(
+        opts.staging_root,
+        linked.case_id.as_str(),
+        opts.revision,
+        opts.refuse_existing_stage_dir,
+    )?;
+    let artifacts = stream_raw_artifacts(validated_raw, &mut staged)?;
 
     let mut redactions = Redactions {
         redactor,
@@ -463,9 +510,8 @@ pub fn stage_case(
     let RedactedEvents {
         events,
         blobs,
-        jsonl,
         checks,
-    } = redact_and_offload_events(linked, &mut redactions, &exclusions)?;
+    } = redact_and_offload_events(linked, &mut redactions, &exclusions, &mut staged)?;
     let redacted_title = redactions.redact_and_pseudonymize(&primary.title)?;
     let outcome = redactions.redact_and_pseudonymize(&primary.outcome)?;
     let (project, provenance) =
@@ -489,14 +535,9 @@ pub fn stage_case(
     let tests_passed = evidence.checks.tests_passed;
     card.evidence = Some(evidence);
     let (final_class, allow_export) = opts.resolve_policy(redactions.secret);
-    append_sanitized_and_distilled_files(&mut files_content, jsonl, &blobs, &card)?;
+    write_blobs_and_card(&mut staged, &blobs, &card)?;
 
-    let mut files_sha256 = BTreeMap::new();
-    let mut files_blake3 = BTreeMap::new();
-    for (rel, content) in &files_content {
-        files_sha256.insert(rel.clone(), sha256_digest(content)?);
-        files_blake3.insert(rel.clone(), blake3_digest(content)?);
-    }
+    let (files_sha256, files_blake3) = staged.take_hashes();
 
     let signals = CaseSignals {
         outcome,
@@ -523,14 +564,7 @@ pub fn stage_case(
     })?;
 
     let manifest_json = pretty_json(&manifest)?;
-    let stage_dir = write_staged_files_atomically(
-        opts.staging_root,
-        linked.case_id.as_str(),
-        opts.revision,
-        &files_content,
-        &manifest_json,
-        opts.refuse_existing_stage_dir,
-    )?;
+    let stage_dir = staged.commit(&manifest_json)?;
 
     Ok(StagedCase {
         stage_dir,

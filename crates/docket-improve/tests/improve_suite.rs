@@ -1022,3 +1022,117 @@ fn catalog_cost_scope_and_balanced_attribution() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn single_and_evidence_lookups_use_point_reads_without_scanning_all_cards() -> TestResult {
+    struct PointOnlySource {
+        rows: Vec<DistilledRevisionWrite>,
+        list_calls: AtomicUsize,
+        point_calls: AtomicUsize,
+    }
+
+    impl SearchableCardSource for PointOnlySource {
+        fn list_searchable_cards(
+            &self,
+            _allowed_rights: Option<&[DataRights]>,
+            _repo_id: Option<&str>,
+        ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
+            Err(IndexError::Storage(
+                "list_searchable_cards must not be called for point or evidence lookups".into(),
+            ))
+        }
+
+        fn get_searchable_card(
+            &self,
+            case_id: &CaseId,
+            allowed_rights: Option<&[DataRights]>,
+        ) -> Result<Option<SearchableCardRecord>, IndexError> {
+            self.get_searchable_card_for_repo(case_id, allowed_rights, None)
+        }
+
+        fn get_searchable_card_for_repo(
+            &self,
+            case_id: &CaseId,
+            allowed_rights: Option<&[DataRights]>,
+            repo_id: Option<&str>,
+        ) -> Result<Option<SearchableCardRecord>, IndexError> {
+            self.point_calls.fetch_add(1, Ordering::Relaxed);
+            self.rows
+                .iter()
+                .find(|row| {
+                    row.manifest.case_id() == case_id
+                        && !row.manifest.classification().is_vault_only()
+                        && allowed_rights.is_none_or(|r| {
+                            r.contains(&row.manifest.classification().data_rights())
+                        })
+                        && repo_id
+                            .is_none_or(|id| row.manifest.project().repo_id.as_deref() == Some(id))
+                })
+                .map(|row| {
+                    Ok(SearchableCardRecord {
+                        case_id: row.manifest.case_id().clone(),
+                        card_json: serde_json::to_string(&row.card)?,
+                    })
+                })
+                .transpose()
+        }
+    }
+
+    let source = PointOnlySource {
+        rows: vec![
+            sample("ev-01", Some(DEMO), &["lint"])?,
+            sample("ev-02", Some(DEMO), &["lint"])?,
+        ],
+        list_calls: AtomicUsize::new(0),
+        point_calls: AtomicUsize::new(0),
+    };
+    let cluster = FailureCluster {
+        error_tag: "lint".into(),
+        case_ids: vec![CaseId::parse("ev-02")?, CaseId::parse("ev-01")?],
+        summary: String::new(),
+    };
+    let filter = ImproveFilter {
+        allowed_rights: Some(vec![DataRights::OwnOpen]),
+        repo_id: Some(DEMO.into()),
+        include_subagents: false,
+    };
+    let draft = docket_improve::draft_proposal(&source, &cluster, &filter)?;
+    assert_eq!(draft.target_repo, DEMO);
+    assert_eq!(source.list_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(source.point_calls.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+fn for_each_authorized_card_streams_multiple_keyset_pages_and_supports_early_stop() -> TestResult {
+    use std::ops::ControlFlow;
+
+    let dir = TempDir::new()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    for i in 0..530_u32 {
+        insert(&index, &format!("page-case-{i:04}"), Some(DEMO), &["lint"])?;
+    }
+
+    let mut visited = Vec::new();
+    docket_improve::for_each_authorized_card(&index, &ImproveFilter::default(), |card| {
+        visited.push(card.case_id.as_str().to_owned());
+        Ok(ControlFlow::Continue(()))
+    })?;
+    assert_eq!(visited.len(), 530);
+    assert_eq!(visited[0], "page-case-0000");
+    assert_eq!(visited[529], "page-case-0529");
+
+    let mut stopped = Vec::new();
+    docket_improve::for_each_authorized_card(&index, &ImproveFilter::default(), |card| {
+        stopped.push(card.case_id.as_str().to_owned());
+        if stopped.len() == 10 {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    })?;
+    assert_eq!(stopped.len(), 10);
+    assert_eq!(stopped[9], "page-case-0009");
+    Ok(())
+}

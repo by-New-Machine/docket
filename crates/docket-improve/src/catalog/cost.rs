@@ -201,7 +201,7 @@ pub fn summarize_cost_efficiency(
     let mut successes = 0;
     let mut total = 0_u128;
     let mut failed = 0_u128;
-    for card in filter.cards(source)?.all()? {
+    filter.cards(source)?.for_each(|card| {
         let ok = card.outcome == "success";
         let tokens = card.metrics.total_tokens.unwrap_or_default();
         report.total_cases += 1;
@@ -218,7 +218,8 @@ pub fn summarize_cost_efficiency(
             }
         }
         add_models(&mut rows, attributed, tokens);
-    }
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     report.failed_cases = report.total_cases - report.successful_cases;
     report.unpriced_cases = report.total_cases - report.priced_cases;
     report.total_estimated_cost_micros = capped(total);

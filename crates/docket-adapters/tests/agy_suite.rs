@@ -432,7 +432,7 @@ fn agy_enforces_chunking_limits_and_path_traversal_rejection() -> TestResult {
         })
         .load_session("chunked")?;
     assert!(chunked.raw_artifact.raw_data.is_chunked());
-    assert!(chunked.raw_artifact.chunks().len() >= 2);
+    assert!(chunked.raw_artifact.chunk_count() >= 2);
 
     let line_err = AgyAdapter::new(root.clone())
         .with_limits(RolloutLimits {

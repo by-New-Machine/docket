@@ -1,57 +1,132 @@
 mod events;
 
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use bytes::Bytes;
 use docket_spec::{Actor, SafeFilename};
 use rusqlite::{Connection, Row};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde_json::Value;
 
-use docket_pipeline::hash::{safe_id_part, sha256_digest, sort_json_keys, truncate_chars};
+use docket_pipeline::hash::{safe_id_part, truncate_chars};
+use docket_pipeline::spool::SpoolWriter;
 use docket_pipeline::sqlite_snapshot::{
-    DEFAULT_BACKUP_MAX_BYTES, TableColumns, with_readonly_sqlite_snapshot,
+    DEFAULT_BACKUP_MAX_BYTES, SharedSqliteSnapshot, TableColumns, with_readonly_sqlite_snapshot,
 };
 use docket_pipeline::{
     AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, DiscoveredSession, RawArtifactPayload,
-    SourceAdapter, SourceSession, outcome_from_events,
+    RolloutLimits, SourceAdapter, SourceSession, outcome_from_events,
 };
 
 #[derive(Debug, Clone)]
 pub struct ZedAdapter {
     db_path: PathBuf,
+    rollout_limits: RolloutLimits,
 }
 
 impl ZedAdapter {
     #[must_use]
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self {
+            db_path,
+            rollout_limits: RolloutLimits::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_rollout_limits(mut self, limits: RolloutLimits) -> Self {
+        self.rollout_limits = limits;
+        self
     }
 
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
+}
 
-    fn export(&self, row: &ThreadRow, thread: Value) -> Result<RawArtifactPayload, AdapterError> {
-        let mut export = json!({"schema": "zed_export_v0.1", "metadata": row});
-        export["thread"] = thread;
-        let mut bytes = serde_json::to_vec_pretty(&sort_json_keys(export))
-            .map_err(|_| malformed("cannot encode thread export"))?;
-        bytes.push(b'\n');
-        let raw_bytes = Bytes::from(bytes);
-        let id = &row.metadata.id;
-        Ok(RawArtifactPayload {
-            artifact_id: format!("zed:{id}"),
-            source: self.source_name().to_owned(),
-            storage_kind: "sqlite_export".to_owned(),
-            source_path: self.db_path.clone(),
-            raw_filename: SafeFilename::parse(format!("zed_{}.json", safe_id_part(id)))?,
-            raw_sha256: sha256_digest(&raw_bytes)?,
-            raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
-        })
+struct SortedValue<'a>(&'a Value);
+
+impl Serialize for SortedValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Number(n) => n.serialize(serializer),
+            Value::String(s) => serializer.serialize_str(s),
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&SortedValue(item))?;
+                }
+                seq.end()
+            }
+            Value::Object(map) => {
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_by_key(|(k, _)| *k);
+                let mut out = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    out.serialize_entry(k, &SortedValue(v))?;
+                }
+                out.end()
+            }
+        }
     }
+}
+
+#[derive(Serialize)]
+struct ZedExport<'a> {
+    metadata: &'a ThreadRow,
+    schema: &'static str,
+    thread: SortedValue<'a>,
+}
+
+fn export_thread_artifact(
+    db_path: &Path,
+    rollout_limits: RolloutLimits,
+    row: &ThreadRow,
+    thread: &Value,
+) -> Result<RawArtifactPayload, AdapterError> {
+    let export = ZedExport {
+        metadata: row,
+        schema: "zed_export_v0.1",
+        thread: SortedValue(thread),
+    };
+    let mut writer = SpoolWriter::new(0, rollout_limits);
+    serde_json::to_writer_pretty(&mut writer, &export).map_err(|e| {
+        if e.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            AdapterError::OversizedRecord(format!(
+                "Zed: export exceeds {} byte limit",
+                rollout_limits.max_raw_bytes
+            ))
+        } else {
+            malformed("cannot encode thread export")
+        }
+    })?;
+    writer.write_all(b"\n").map_err(|e| {
+        if e.kind() == io::ErrorKind::FileTooLarge {
+            AdapterError::OversizedRecord(format!(
+                "Zed: export exceeds {} byte limit",
+                rollout_limits.max_raw_bytes
+            ))
+        } else {
+            malformed("cannot encode thread export")
+        }
+    })?;
+    let (raw_data, raw_sha256) = writer.finish()?;
+    let id = &row.id;
+    Ok(RawArtifactPayload {
+        artifact_id: format!("zed:{id}"),
+        source: "zed".to_owned(),
+        storage_kind: "sqlite_export".to_owned(),
+        source_path: db_path.to_path_buf(),
+        raw_filename: SafeFilename::parse(format!("zed_{}.json", safe_id_part(id)))?,
+        raw_sha256,
+        raw_data,
+    })
 }
 
 fn malformed(reason: &str) -> AdapterError {
@@ -132,12 +207,56 @@ fn first_in_display_order<'a>(
     first.map(|(_, path)| path)
 }
 
+// Fields kept in strict alphabetical order for canonical streaming JSON export.
 #[derive(Serialize)]
 struct ThreadRow {
-    #[serde(flatten)]
-    metadata: Metadata,
-    parent_id: Option<String>,
+    created_at: Option<String>,
     data_type: String,
+    folder_paths: Option<String>,
+    folder_paths_order: Option<String>,
+    id: String,
+    parent_id: Option<String>,
+    summary: String,
+    updated_at: String,
+}
+
+impl ThreadRow {
+    fn from_parts(metadata: Metadata, parent_id: Option<String>, data_type: String) -> Self {
+        Self {
+            created_at: metadata.created_at,
+            data_type,
+            folder_paths: metadata.folder_paths,
+            folder_paths_order: metadata.folder_paths_order,
+            id: metadata.id,
+            parent_id,
+            summary: metadata.summary,
+            updated_at: metadata.updated_at,
+        }
+    }
+
+    fn title(&self, thread: Option<&Value>) -> String {
+        let title = nonempty(&self.summary).or_else(|| {
+            let thread = thread?;
+            ["title", "summary"]
+                .into_iter()
+                .find_map(|field| thread.get(field)?.as_str().and_then(nonempty))
+        });
+        truncate_chars(title.unwrap_or(&self.id), 200)
+    }
+
+    fn cwd(&self) -> Option<PathBuf> {
+        let paths = self.folder_paths.as_deref()?.split('\n').map(Path::new);
+        if let Some(order) = &self.folder_paths_order
+            && paths.clone().is_sorted()
+            && let Some(path) = first_in_display_order(paths.clone(), order)
+        {
+            return Some(path.to_owned());
+        }
+        paths
+            .filter(|path| !path.as_os_str().is_empty())
+            .min()
+            .map(Path::to_owned)
+    }
 }
 
 fn columns(conn: &Connection) -> Result<TableColumns, AdapterError> {
@@ -172,11 +291,7 @@ fn query_thread(conn: &Connection, id: &str) -> Result<(ThreadRow, Value), Adapt
     let row = rows
         .next()?
         .ok_or_else(|| AdapterError::NotFound(id.to_owned()))?;
-    let thread = ThreadRow {
-        metadata: Metadata::read(row)?,
-        parent_id: row.get(6)?,
-        data_type: row.get(7)?,
-    };
+    let thread = ThreadRow::from_parts(Metadata::read(row)?, row.get(6)?, row.get(7)?);
     let oversized: bool = row.get(8)?;
     let bytes = row
         .get_ref(9)?
@@ -260,30 +375,109 @@ fn model_name(thread: &Value) -> Option<String> {
     )
 }
 
+fn discover_from_conn(conn: &Connection) -> Result<Vec<DiscoveredSession>, AdapterError> {
+    let fields = Metadata::projection(&columns(conn)?);
+    let mut statement = conn.prepare(&format!(
+        "SELECT {fields} FROM threads ORDER BY updated_at DESC, id ASC"
+    ))?;
+    let rows = statement.query_map([], |row| {
+        let metadata = Metadata::read(row)?;
+        Ok(DiscoveredSession {
+            source: "zed".to_owned(),
+            title: metadata.title(None),
+            cwd: metadata.cwd(),
+            repo_id: None,
+            native_id: metadata.id,
+            updated_at: metadata.updated_at,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn build_zed_session(
+    db_path: &Path,
+    rollout_limits: RolloutLimits,
+    row: ThreadRow,
+    thread: &Value,
+) -> Result<SourceSession, AdapterError> {
+    let events = events::parse(thread, &row.updated_at)?;
+    let first_user_text = events
+        .iter()
+        .find(|event| event.actor == Actor::User && !event.raw_content.is_empty())
+        .map_or_else(String::new, |event| event.raw_content.clone());
+    let parent = row.parent_id.as_deref().and_then(nonempty).or_else(|| {
+        thread
+            .pointer("/subagent_context/parent_thread_id")?
+            .as_str()
+            .and_then(nonempty)
+    });
+    let cwd = row.cwd();
+    let repo_id = cwd
+        .as_deref()
+        .and_then(docket_pipeline::infer_repo_id_from_cwd);
+    let parent_session_id = parent.map(|id| format!("zed:{id}"));
+    let raw_artifact = export_thread_artifact(db_path, rollout_limits, &row, thread)?;
+    Ok(SourceSession {
+        source: "zed".to_owned(),
+        native_id: row.id.clone(),
+        title: row.title(Some(thread)),
+        cwd,
+        repo_id,
+        branch: None,
+        base_commit: None,
+        final_commit: None,
+        created_at: row
+            .created_at
+            .as_deref()
+            .and_then(nonempty)
+            .unwrap_or(&row.updated_at)
+            .to_owned(),
+        updated_at: row.updated_at,
+        models: model_name(thread).into_iter().collect(),
+        linked_native_ids: parent
+            .map(|id| ("zed".to_owned(), id.to_owned()))
+            .into_iter()
+            .collect(),
+        parent_session_id,
+        first_user_text,
+        outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
+        outcome: outcome_from_events(&events),
+        raw_artifact,
+        extra_raw_artifacts: Vec::new(),
+        events,
+    })
+}
+
+struct ZedBatchAdapter {
+    db_path: PathBuf,
+    rollout_limits: RolloutLimits,
+    snapshot: Arc<SharedSqliteSnapshot>,
+}
+
+impl SourceAdapter for ZedBatchAdapter {
+    fn source_name(&self) -> &'static str {
+        "zed"
+    }
+
+    fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
+        self.snapshot.with_conn(discover_from_conn)
+    }
+
+    fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
+        let (row, thread) = self
+            .snapshot
+            .with_conn(|conn| query_thread(conn, native_id))?;
+        build_zed_session(&self.db_path, self.rollout_limits, row, &thread)
+    }
+}
+
 impl SourceAdapter for ZedAdapter {
     fn source_name(&self) -> &'static str {
         "zed"
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
-        with_readonly_sqlite_snapshot(&self.db_path, DEFAULT_BACKUP_MAX_BYTES, |conn| {
-            let fields = Metadata::projection(&columns(conn)?);
-            let mut statement = conn.prepare(&format!(
-                "SELECT {fields} FROM threads ORDER BY updated_at DESC, id ASC"
-            ))?;
-            let rows = statement.query_map([], |row| {
-                let metadata = Metadata::read(row)?;
-                Ok(DiscoveredSession {
-                    source: self.source_name().to_owned(),
-                    title: metadata.title(None),
-                    cwd: metadata.cwd(),
-                    repo_id: None,
-                    native_id: metadata.id,
-                    updated_at: metadata.updated_at,
-                })
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        })
+        with_readonly_sqlite_snapshot(&self.db_path, DEFAULT_BACKUP_MAX_BYTES, discover_from_conn)
     }
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
@@ -291,51 +485,15 @@ impl SourceAdapter for ZedAdapter {
             with_readonly_sqlite_snapshot(&self.db_path, DEFAULT_BACKUP_MAX_BYTES, |conn| {
                 query_thread(conn, native_id)
             })?;
-        let events = events::parse(&thread, &row.metadata.updated_at)?;
-        let first_user_text = events
-            .iter()
-            .find(|event| event.actor == Actor::User && !event.raw_content.is_empty())
-            .map_or_else(String::new, |event| event.raw_content.clone());
-        let parent = row.parent_id.as_deref().and_then(nonempty).or_else(|| {
-            thread
-                .pointer("/subagent_context/parent_thread_id")?
-                .as_str()
-                .and_then(nonempty)
-        });
-        let metadata = &row.metadata;
-        let cwd = metadata.cwd();
-        let repo_id = cwd
-            .as_deref()
-            .and_then(docket_pipeline::infer_repo_id_from_cwd);
-        let parent_session_id = parent.map(|id| format!("{}:{id}", self.source_name()));
-        Ok(SourceSession {
-            source: self.source_name().to_owned(),
-            native_id: metadata.id.clone(),
-            title: metadata.title(Some(&thread)),
-            cwd,
-            repo_id,
-            branch: None,
-            base_commit: None,
-            final_commit: None,
-            created_at: metadata
-                .created_at
-                .as_deref()
-                .and_then(nonempty)
-                .unwrap_or(&metadata.updated_at)
-                .to_owned(),
-            updated_at: metadata.updated_at.clone(),
-            models: model_name(&thread).into_iter().collect(),
-            linked_native_ids: parent
-                .map(|id| (self.source_name().to_owned(), id.to_owned()))
-                .into_iter()
-                .collect(),
-            parent_session_id,
-            first_user_text,
-            outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
-            outcome: outcome_from_events(&events),
-            raw_artifact: self.export(&row, thread)?,
-            extra_raw_artifacts: Vec::new(),
-            events,
-        })
+        build_zed_session(&self.db_path, self.rollout_limits, row, &thread)
+    }
+
+    fn prepare_batch(&self) -> Result<Option<Box<dyn SourceAdapter>>, AdapterError> {
+        let snapshot = SharedSqliteSnapshot::open(&self.db_path, DEFAULT_BACKUP_MAX_BYTES)?;
+        Ok(Some(Box::new(ZedBatchAdapter {
+            db_path: self.db_path.clone(),
+            rollout_limits: self.rollout_limits,
+            snapshot: Arc::new(snapshot),
+        })))
     }
 }

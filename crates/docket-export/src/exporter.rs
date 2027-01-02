@@ -824,34 +824,34 @@ where
     }
 
     fn select_all(&self, request: &ExportRequest) -> Result<SelectedCases, ExportError> {
-        const PAGE: u32 = 500;
+        const PAGE: usize = 500;
         let mut selected = SelectedCases::default();
-        let mut seen = HashSet::new();
-        let mut offset = 0u32;
+        let mut cursor: Option<CaseId> = None;
         loop {
-            let page = self.index.as_ref().list_cases_paged(PAGE, offset)?;
-            let last = page.len() < PAGE as usize;
+            let page = self
+                .index
+                .as_ref()
+                .list_cases_after(cursor.as_ref(), PAGE)?;
+            let last = page.len() < PAGE;
             for case in page {
-                if seen.insert(case.case_id.clone()) {
-                    self.select(
-                        request,
-                        &self.filter,
-                        SelectionMode::Bulk,
-                        &case,
-                        &mut selected,
-                    )?;
+                if let Some(prev) = &cursor
+                    && case.case_id <= *prev
+                {
+                    return Err(ExportError::InvalidTrajectory("case order"));
                 }
+                self.select(
+                    request,
+                    &self.filter,
+                    SelectionMode::Bulk,
+                    &case,
+                    &mut selected,
+                )?;
+                cursor = Some(case.case_id);
             }
             if last {
                 break;
             }
-            offset = offset
-                .checked_add(PAGE)
-                .ok_or(ExportError::InvalidTrajectory("case count"))?;
         }
-        selected
-            .cases
-            .sort_unstable_by(|(a, _), (b, _)| a.binding.case_id.cmp(&b.binding.case_id));
         Ok(selected)
     }
 }

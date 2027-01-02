@@ -133,6 +133,10 @@ pub(super) fn validate_manifest_binding(
             "manifest files_blake3 and files_sha256 key sets do not match".to_owned(),
         ));
     }
+    for rel in manifest.files_blake3().keys() {
+        docket_vault::domain_for_staged_path(rel)
+            .map_err(|err| (1, format!("invalid manifest path {}: {err}", rel.as_str())))?;
+    }
     Ok(())
 }
 
@@ -175,7 +179,7 @@ fn load_staged_revision(
     })
 }
 
-async fn verify_vault_split_keys(
+pub(super) async fn verify_vault_split_keys(
     vault: &Backend,
     san_keys: &AgeSanitizedKeyRing,
     raw_keys: &AgeRawKeyRing,
@@ -196,9 +200,12 @@ async fn verify_vault_split_keys(
     Ok(())
 }
 
-pub(super) async fn upload(
+pub(super) async fn upload_with_handles(
     paths: &VaultPaths,
     index: &SqliteIndex,
+    vault: &Backend,
+    san_keys: &AgeSanitizedKeyRing,
+    raw_keys: &AgeRawKeyRing,
     record: &IndexedRevisionRecord,
     purge: bool,
 ) -> CommandResult<UploadVerifyReport> {
@@ -214,13 +221,10 @@ pub(super) async fn upload(
         manifest_bytes,
     } = load_staged_revision(paths, record)?;
     let source = DirStagedFileSource { dir };
-    let (vault, san_keys) = super::open_primary(paths)?;
-    let raw_keys = AgeRawKeyRing::load_file(&paths.raw_key).map_err(failure)?;
-    verify_vault_split_keys(&vault, &san_keys, &raw_keys).await?;
     let (report, proof) = upload_and_verify_revision_from_source(
-        &vault,
-        &san_keys,
-        &raw_keys,
+        vault,
+        san_keys,
+        raw_keys,
         &manifest,
         &manifest_bytes,
         &source,
@@ -241,6 +245,24 @@ pub(super) async fn upload(
         staging::purge_one(paths, index, &record.case_id, record.revision)?;
     }
     Ok(report)
+}
+
+pub(super) async fn upload(
+    paths: &VaultPaths,
+    index: &SqliteIndex,
+    record: &IndexedRevisionRecord,
+    purge: bool,
+) -> CommandResult<UploadVerifyReport> {
+    if !record.state.is_uploadable() {
+        return Err(failure(format!(
+            "refusing upload-and-verify from revision state {}",
+            record.state.as_str()
+        )));
+    }
+    let (vault, san_keys) = super::open_primary(paths)?;
+    let raw_keys = AgeRawKeyRing::load_file(&paths.raw_key).map_err(failure)?;
+    verify_vault_split_keys(&vault, &san_keys, &raw_keys).await?;
+    upload_with_handles(paths, index, &vault, &san_keys, &raw_keys, record, purge).await
 }
 
 pub(super) async fn cmd_upload_and_verify(

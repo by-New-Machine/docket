@@ -998,3 +998,30 @@ async fn rights_escalation_during_read_blocks_publication() -> Result {
     assert_eq!(fs::read(req.output_path)?, b"previous");
     Ok(())
 }
+
+#[tokio::test]
+async fn bulk_keyset_export_streams_multiple_pages_in_deterministic_case_id_order() -> Result {
+    let dir = TempDir::new()?;
+    let fixture = Fixture::empty(&dir)?;
+    // Seed 520 cases (exceeding the 500-case keyset page size) in reverse order.
+    let total = 520usize;
+    for i in (0..total).rev() {
+        fixture.seed(Seed::open(&format!("case-{i:04}"))).await?;
+    }
+    let (exporter, _) = fixture.exporter()?;
+    let req = request(&dir, ExportFormat::SftJsonl);
+    let report = exporter.with_filter(enabled()).export_report(&req).await?;
+    assert_eq!(report.exported_cases, total);
+    let ids: Vec<String> = fs::read_to_string(&req.output_path)?
+        .lines()
+        .map(|line| {
+            let v: Value = serde_json::from_str(line)?;
+            Ok::<_, Box<dyn std::error::Error>>(
+                v["case_id"].as_str().ok_or("missing case_id")?.to_owned(),
+            )
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let expected: Vec<String> = (0..total).map(|i| format!("case-{i:04}")).collect();
+    assert_eq!(ids, expected);
+    Ok(())
+}

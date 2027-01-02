@@ -344,3 +344,228 @@ async fn replicates_primary_proof_with_readback_verification() -> TestResult {
     assert_eq!(secondary.store.get_proof(id, rev).await?, proof);
     Ok(())
 }
+
+struct SlowTrackingVault {
+    inner: OpenDalVault,
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak_in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl SlowTrackingVault {
+    fn new(id: &str) -> Result<Self, VaultError> {
+        Ok(Self {
+            inner: OpenDalVault::memory(id)?,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn record_enter(&self) {
+        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(active, Ordering::SeqCst);
+    }
+
+    fn record_exit(&self) {
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl SanitizedVaultReader for SlowTrackingVault {
+    fn backend_id(&self) -> &str {
+        self.inner.backend_id()
+    }
+
+    fn get_sanitized_object<'a>(
+        &'a self,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Bytes, VaultError>> {
+        self.get_object(KeyDomain::Sanitized, digest)
+    }
+
+    fn head_sanitized_object<'a>(
+        &'a self,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Option<u64>, VaultError>> {
+        self.head_object(KeyDomain::Sanitized, digest)
+    }
+
+    fn get_ref<'a>(
+        &'a self,
+        case_id: &'a docket_spec::CaseId,
+        revision: RevisionNumber,
+    ) -> docket_vault::BoxFuture<'a, Result<Bytes, VaultError>> {
+        self.inner.get_ref(case_id, revision)
+    }
+
+    fn get_proof<'a>(
+        &'a self,
+        case_id: &'a docket_spec::CaseId,
+        revision: RevisionNumber,
+    ) -> docket_vault::BoxFuture<'a, Result<Bytes, VaultError>> {
+        self.inner.get_proof(case_id, revision)
+    }
+
+    fn list_refs<'a>(
+        &'a self,
+        case_id: Option<&'a docket_spec::CaseId>,
+    ) -> docket_vault::BoxFuture<'a, Result<Vec<docket_vault::RefKey>, VaultError>> {
+        self.inner.list_refs(case_id)
+    }
+
+    fn get_vault_meta(&self) -> docket_vault::BoxFuture<'_, Result<VaultMeta, VaultError>> {
+        self.inner.get_vault_meta()
+    }
+
+    fn health_check(
+        &self,
+    ) -> docket_vault::BoxFuture<'_, Result<docket_vault::BackendHealth, VaultError>> {
+        self.inner.health_check()
+    }
+}
+
+impl VaultBackend for SlowTrackingVault {
+    fn put_vault_meta<'a>(
+        &'a self,
+        meta: &'a VaultMeta,
+    ) -> docket_vault::BoxFuture<'a, Result<(), VaultError>> {
+        self.inner.put_vault_meta(meta)
+    }
+
+    fn put_object<'a>(
+        &'a self,
+        domain: KeyDomain,
+        digest: &'a docket_spec::Blake3Digest,
+        ciphertext: Bytes,
+    ) -> docket_vault::BoxFuture<'a, Result<(), VaultError>> {
+        Box::pin(async move {
+            self.record_enter();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let res = self.inner.put_object(domain, digest, ciphertext).await;
+            self.record_exit();
+            res
+        })
+    }
+
+    fn get_object<'a>(
+        &'a self,
+        domain: KeyDomain,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Bytes, VaultError>> {
+        self.inner.get_object(domain, digest)
+    }
+
+    fn head_object<'a>(
+        &'a self,
+        domain: KeyDomain,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Option<u64>, VaultError>> {
+        self.inner.head_object(domain, digest)
+    }
+
+    fn put_ref<'a>(
+        &'a self,
+        case_id: &'a docket_spec::CaseId,
+        revision: RevisionNumber,
+        ciphertext: Bytes,
+    ) -> docket_vault::BoxFuture<'a, Result<(), VaultError>> {
+        self.inner.put_ref(case_id, revision, ciphertext)
+    }
+
+    fn put_proof<'a>(
+        &'a self,
+        case_id: &'a docket_spec::CaseId,
+        revision: RevisionNumber,
+        proof_json: Bytes,
+    ) -> docket_vault::BoxFuture<'a, Result<(), VaultError>> {
+        self.inner.put_proof(case_id, revision, proof_json)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_object_replication_copies_concurrently_and_dedups_incrementally() -> TestResult {
+    let primary = OpenDalVault::memory("primary")?;
+    let keys = AgeSanitizedKeyRing::generate();
+    let meta = VaultMeta {
+        sanitized_recipient: keys.recipient_string(),
+        ..vault_meta("parallel-source")
+    };
+    primary.put_vault_meta(&meta).await?;
+
+    let mut files = BTreeMap::new();
+    let mut digests = Vec::new();
+    for i in 0..20_u32 {
+        let layer = if i % 2 == 0 { "raw" } else { "sanitized" };
+        let path = SafeRelPath::parse(format!("{layer}/item-{i:02}"))?;
+        let data = Bytes::from(format!("payload-{i:02}"));
+        let domain = if i % 2 == 0 {
+            KeyDomain::Raw
+        } else {
+            KeyDomain::Sanitized
+        };
+        let digest = blake3_of(&data)?;
+        primary
+            .put_object(domain, &digest, Bytes::from(format!("cipher-{i:02}")))
+            .await?;
+        digests.push((domain, digest));
+        files.insert(path, data);
+    }
+    let manifest = split_key_manifest(&files)?;
+    let encrypted = keys.encrypt_sanitized(&serde_json::to_vec(&manifest)?)?;
+    primary
+        .put_ref(manifest.case_id(), manifest.revision(), encrypted)
+        .await?;
+
+    let secondary = SlowTrackingVault::new("replica")?;
+    let first = replicate_revision_opaque(
+        &primary,
+        &secondary,
+        &keys,
+        manifest.case_id(),
+        manifest.revision(),
+        "replica",
+    )
+    .await?;
+    assert_eq!(first.report.replicated_objects, 20);
+    assert_eq!(first.report.deduplicated_objects, 0);
+    assert_eq!(first.report.verified_objects, 20);
+    let peak = secondary.peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded parallelism 2..=4, got {peak}"
+    );
+
+    // Incremental second run skips all 20 writes.
+    let second = replicate_revision_opaque(
+        &primary,
+        &secondary,
+        &keys,
+        manifest.case_id(),
+        manifest.revision(),
+        "replica",
+    )
+    .await?;
+    assert_eq!(second.report.replicated_objects, 0);
+    assert_eq!(second.report.deduplicated_objects, 20);
+    assert_eq!(second.report.verified_objects, 20);
+
+    // Corrupting 2 objects repairs only those 2 incrementally.
+    for (domain, digest) in digests.iter().take(2) {
+        secondary
+            .inner
+            .put_object(*domain, digest, Bytes::from_static(b"corrupted"))
+            .await?;
+    }
+    let repaired = replicate_revision_opaque(
+        &primary,
+        &secondary,
+        &keys,
+        manifest.case_id(),
+        manifest.revision(),
+        "replica",
+    )
+    .await?;
+    assert_eq!(repaired.report.replicated_objects, 2);
+    assert_eq!(repaired.report.deduplicated_objects, 18);
+    assert_eq!(repaired.report.verified_objects, 20);
+    Ok(())
+}

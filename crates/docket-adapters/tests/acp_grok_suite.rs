@@ -887,13 +887,8 @@ fn enforces_streaming_line_raw_stream_extracted_limits_and_chunked_capture() -> 
         })
         .load_session("lim")?;
     assert!(chunked.raw_artifact.raw_data.is_chunked());
-    assert!(chunked.raw_artifact.chunks().len() >= 3);
-    let reassembled: Vec<u8> = chunked
-        .raw_artifact
-        .chunks()
-        .iter()
-        .flat_map(|c| c.iter().copied())
-        .collect();
+    assert!(chunked.raw_artifact.chunk_count() >= 3);
+    let reassembled = chunked.raw_artifact.raw_data.read_all_bytes()?;
     assert_eq!(reassembled, body);
     assert_eq!(chunked.raw_artifact.raw_sha256, sha256_digest(&body)?);
 
@@ -1337,11 +1332,12 @@ fn packager_rejects_duplicate_artifact_ids_and_cumulative_raw_oversize() -> Test
         Err(AdapterError::MalformedRecord(ref msg)) if msg.contains("duplicate raw artifact id")
     ));
 
-    // Cumulative raw bytes across raw_artifact + extra_raw_artifacts exceeding 1 GiB must fail.
+    // Cumulative raw bytes across raw_artifact + extra_raw_artifacts exceeding 64 GiB must fail
+    // before any staging directory or bytes are written.
     let mut big_sess = adapter.load_session("base")?;
     let shared_chunk = Bytes::from(vec![b'x'; 64 * 1024 * 1024]);
     let chunk_sha = sha256_digest(&shared_chunk)?;
-    for idx in 0..9 {
+    for idx in 0..513 {
         big_sess.extra_raw_artifacts.push(RawArtifactPayload {
             artifact_id: format!("acp:base:big-{idx}"),
             source: "acp".to_owned(),
@@ -1361,8 +1357,9 @@ fn packager_rejects_duplicate_artifact_ids_and_cumulative_raw_oversize() -> Test
             None,
             &StageOptions::new(big_stage.path(), RevisionNumber::new(1)?),
         ),
-        Err(AdapterError::OversizedRecord(ref msg)) if msg.contains("1 GiB")
+        Err(AdapterError::OversizedRecord(ref msg)) if msg.contains("64 GiB")
     ));
+    assert!(!big_stage.path().join("cases").exists());
     Ok(())
 }
 
@@ -1500,12 +1497,7 @@ proptest! {
         });
         let _ = adapter.discover();
         if let Ok(sess) = adapter.load_session("fuzz-acp") {
-            let reassembled: Vec<u8> = sess
-                .raw_artifact
-                .chunks()
-                .iter()
-                .flat_map(|c| c.iter().copied())
-                .collect();
+            let reassembled = sess.raw_artifact.raw_data.read_all_bytes()?;
             prop_assert_eq!(reassembled, bytes);
         }
     }

@@ -6,15 +6,14 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use bytes::Bytes;
-use docket_spec::SafeFilename;
+use docket_spec::{HexDigest64, SafeFilename};
 use serde_json::Value;
 
 use self::replay::Conversation;
-use docket_pipeline::hash::{safe_id_part, sha256_digest, truncate_chars};
+use docket_pipeline::hash::{safe_id_part, truncate_chars};
 use docket_pipeline::{
-    AdapterError, DiscoveredSession, RawArtifactPayload, SourceAdapter, SourceSession,
-    outcome_from_events,
+    AdapterError, DiscoveredSession, RawArtifactData, RawArtifactPayload, RolloutLimits,
+    SourceAdapter, SourceSession, outcome_from_events,
 };
 
 const SOURCE: &str = "gemini-cli";
@@ -32,11 +31,18 @@ struct Recording {
     first_user_text: String,
     record: Conversation,
     path: PathBuf,
-    raw_bytes: Bytes,
+    raw_data: RawArtifactData,
+    raw_sha256: HexDigest64,
 }
 
 impl Recording {
-    fn new(record: Conversation, path: PathBuf, raw_bytes: Bytes, native_id: String) -> Self {
+    fn new(
+        record: Conversation,
+        path: PathBuf,
+        raw_data: RawArtifactData,
+        raw_sha256: HexDigest64,
+        native_id: String,
+    ) -> Self {
         let first_user_text = record
             .messages()
             .filter(|m| m.get("type").and_then(Value::as_str) == Some("user"))
@@ -77,7 +83,8 @@ impl Recording {
             first_user_text,
             record,
             path,
-            raw_bytes,
+            raw_data,
+            raw_sha256,
         }
     }
 
@@ -87,7 +94,8 @@ impl Recording {
             first_user_text,
             record,
             path,
-            raw_bytes,
+            raw_data,
+            raw_sha256,
         } = self;
         let (events, models) = events::collect(&record);
         let created_at = record
@@ -121,8 +129,8 @@ impl Recording {
                 safe_id_part(&summary.native_id)
             ))?,
             source_path: path,
-            raw_sha256: sha256_digest(&raw_bytes)?,
-            raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
+            raw_sha256,
+            raw_data,
         };
         let repo_id = summary
             .cwd
@@ -155,12 +163,22 @@ impl Recording {
 #[derive(Debug, Clone)]
 pub struct GeminiCliAdapter {
     root_dir: PathBuf,
+    rollout_limits: RolloutLimits,
 }
 
 impl GeminiCliAdapter {
     #[must_use]
     pub fn new(root_dir: PathBuf) -> Self {
-        Self { root_dir }
+        Self {
+            root_dir,
+            rollout_limits: RolloutLimits::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_rollout_limits(mut self, limits: RolloutLimits) -> Self {
+        self.rollout_limits = limits;
+        self
     }
 
     fn scan<T>(
@@ -169,36 +187,45 @@ impl GeminiCliAdapter {
         select: impl Fn(Recording) -> T,
     ) -> Result<Vec<T>, AdapterError> {
         let mut selected = BTreeMap::new();
-        let mut oversized = false;
-        files::visit(&self.root_dir, requested, |path, data| {
-            let files::Transcript::Complete(raw_bytes) = data else {
-                oversized = true;
-                return;
-            };
-            let Some(record) = Conversation::parse(&raw_bytes) else {
-                return;
-            };
-            let Some(id) = record.field("sessionId") else {
-                return;
-            };
-            if requested.is_some_and(|wanted| wanted != id) || !valid_id(id) {
-                return;
-            }
-            let id = id.to_owned();
-            let recording = Recording::new(record, path, raw_bytes, id.clone());
-            let rank = (
-                recording.path.extension().is_some_and(|ext| ext == "jsonl"),
-                recording.summary.updated_at.clone(),
-                Reverse(recording.path.clone()),
-            );
-            if selected.get(&id).is_none_or(|(current, _)| rank > *current) {
-                selected.insert(id, (rank, select(recording)));
-            }
-        })?;
-        if oversized && selected.is_empty() {
-            return Err(AdapterError::OversizedRecord(
-                "Gemini CLI session exceeds 128 MiB".to_owned(),
-            ));
+        let mut oversized_reason: Option<String> = None;
+        files::visit(
+            &self.root_dir,
+            requested,
+            self.rollout_limits,
+            |path, data| {
+                let files::Transcript::Complete {
+                    raw_data,
+                    raw_sha256,
+                    record,
+                } = data
+                else {
+                    if let files::Transcript::Oversized(reason) = data {
+                        oversized_reason.get_or_insert(reason);
+                    }
+                    return;
+                };
+                let Some(id) = record.field("sessionId") else {
+                    return;
+                };
+                if requested.is_some_and(|wanted| wanted != id) || !valid_id(id) {
+                    return;
+                }
+                let id = id.to_owned();
+                let recording = Recording::new(record, path, raw_data, raw_sha256, id.clone());
+                let rank = (
+                    recording.path.extension().is_some_and(|ext| ext == "jsonl"),
+                    recording.summary.updated_at.clone(),
+                    Reverse(recording.path.clone()),
+                );
+                if selected.get(&id).is_none_or(|(current, _)| rank > *current) {
+                    selected.insert(id, (rank, select(recording)));
+                }
+            },
+        )?;
+        if let Some(reason) = oversized_reason
+            && selected.is_empty()
+        {
+            return Err(AdapterError::OversizedRecord(reason));
         }
         Ok(selected.into_values().map(|(_, item)| item).collect())
     }

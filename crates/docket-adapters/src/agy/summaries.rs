@@ -22,9 +22,7 @@ const MAX_WORKSPACE_URIS_BYTES: usize = 64 * 1024;
 const MAX_STATUS_BYTES: usize = 128;
 const MAX_KILLED_TEXT_BYTES: usize = 16;
 const MAX_WORKSPACE_URI_ITEMS: usize = 256;
-const MAX_SUMMARY_ROWS: usize = 100_000;
-const MAX_SUMMARIES_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-const SUMMARY_ROW_OVERHEAD_BYTES: u64 = 256;
+const SUMMARY_LOOKUP_CHUNK: usize = 500;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct ConversationSummary {
@@ -365,17 +363,6 @@ fn bounded_killed_col(columns: &TableColumns) -> String {
     }
 }
 
-fn bounded_octet_expr(columns: &TableColumns, name: &'static str, max_bytes: usize) -> String {
-    if columns.has(name) {
-        format!(
-            "CASE WHEN typeof({name}) = 'text' AND octet_length({name}) <= {max_bytes} \
-             THEN octet_length({name}) ELSE 0 END"
-        )
-    } else {
-        "0".to_owned()
-    }
-}
-
 fn select_projection(columns: &TableColumns) -> String {
     let title = bounded_text_col(columns, "title", MAX_TITLE_BYTES);
     let last_modified = bounded_timestamp_col(columns);
@@ -426,59 +413,16 @@ fn row_to_summary(row: &Row<'_>) -> Option<ConversationSummary> {
     })
 }
 
-fn summary_memory_bytes(summary: &ConversationSummary) -> u64 {
-    let heap = summary
-        .conversation_id
-        .len()
-        .saturating_mul(2)
-        .saturating_add(summary.title.len())
-        .saturating_add(summary.last_modified_time.len())
-        .saturating_add(summary.cwd.as_ref().map_or(0, |p| p.as_os_str().len()))
-        .saturating_add(summary.status.as_deref().map_or(0, str::len))
-        .saturating_add(
-            summary
-                .parent_conversation_id
-                .as_deref()
-                .map_or(0, str::len),
-        );
-    SUMMARY_ROW_OVERHEAD_BYTES.saturating_add(heap as u64)
-}
-
-fn check_summaries_budget(
-    conn: &rusqlite::Connection,
-    columns: &TableColumns,
-) -> Result<(), AdapterError> {
-    let title_len = bounded_octet_expr(columns, "title", MAX_TITLE_BYTES);
-    let ts_len = bounded_octet_expr(columns, "last_modified_time", MAX_TIMESTAMP_BYTES);
-    let status_len = bounded_octet_expr(columns, "status", MAX_STATUS_BYTES);
-    let parent_len = bounded_octet_expr(columns, "parent_conversation_id", MAX_ID_BYTES);
-    let sql = format!(
-        "SELECT COUNT(*), COALESCE(SUM(\
-            octet_length(conversation_id) + {title_len} + {ts_len} + {status_len} + {parent_len} \
-            + {SUMMARY_ROW_OVERHEAD_BYTES}\
-         ), 0) \
-         FROM conversation_summaries \
-         WHERE typeof(conversation_id) = 'text' \
-           AND octet_length(conversation_id) BETWEEN 1 AND {MAX_ID_BYTES}"
-    );
-    let (row_count, est_bytes): (i64, i64) =
-        conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    if usize::try_from(row_count).unwrap_or(usize::MAX) > MAX_SUMMARY_ROWS
-        || u64::try_from(est_bytes).unwrap_or(u64::MAX) > MAX_SUMMARIES_TOTAL_BYTES
-    {
-        return Err(AdapterError::OversizedRecord(format!(
-            "Antigravity conversation_summaries exceeds {MAX_SUMMARIES_TOTAL_BYTES} byte / {MAX_SUMMARY_ROWS} row limit"
-        )));
-    }
-    Ok(())
-}
-
-pub(super) fn load_summaries(
+/// Loads summaries only for the given `conversation_id` values using a single read-only
+/// SQLite snapshot and per-row sanity limits, avoiding hard total-row / total-byte rejection
+/// caps on large Antigravity histories (>100k rows).
+pub(super) fn load_summaries_for_ids(
     root: &Path,
+    ids: &[String],
     backup_max_bytes: u64,
 ) -> Result<BTreeMap<String, ConversationSummary>, AdapterError> {
     let db_path = root.join("conversation_summaries.db");
-    if !ensure_regular_db_path(&db_path)? {
+    if !ensure_regular_db_path(&db_path)? || ids.is_empty() {
         return Ok(BTreeMap::new());
     }
     with_readonly_sqlite_snapshot(&db_path, backup_max_bytes, |conn| {
@@ -486,28 +430,26 @@ pub(super) fn load_summaries(
         if columns.is_empty() || !columns.has("conversation_id") {
             return Ok(BTreeMap::new());
         }
-        check_summaries_budget(conn, &columns)?;
         let projection = select_projection(&columns);
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {projection} FROM conversation_summaries \
-             WHERE typeof(conversation_id) = 'text' \
-               AND octet_length(conversation_id) BETWEEN 1 AND {MAX_ID_BYTES} \
-             LIMIT {MAX_SUMMARY_ROWS}"
-        ))?;
-        let mut rows = stmt.query([])?;
         let mut map = BTreeMap::new();
-        let mut total_bytes = 0u64;
-        while let Some(row) = rows.next()? {
-            let Some(summary) = row_to_summary(row) else {
-                continue;
-            };
-            total_bytes = total_bytes.saturating_add(summary_memory_bytes(&summary));
-            if total_bytes > MAX_SUMMARIES_TOTAL_BYTES {
-                return Err(AdapterError::OversizedRecord(format!(
-                    "Antigravity conversation_summaries exceeds {MAX_SUMMARIES_TOTAL_BYTES} byte limit"
-                )));
+        for chunk in ids.chunks(SUMMARY_LOOKUP_CHUNK) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT {projection} FROM conversation_summaries \
+                 WHERE conversation_id IN ({placeholders}) \
+                   AND typeof(conversation_id) = 'text' \
+                   AND octet_length(conversation_id) BETWEEN 1 AND {MAX_ID_BYTES}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params = rusqlite::params_from_iter(chunk.iter().map(String::as_str));
+            let mut rows = stmt.query(params)?;
+            while let Some(row) = rows.next()? {
+                if let Some(summary) = row_to_summary(row) {
+                    map.insert(summary.conversation_id.clone(), summary);
+                }
             }
-            map.insert(summary.conversation_id.clone(), summary);
         }
         Ok(map)
     })

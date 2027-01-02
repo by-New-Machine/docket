@@ -6,7 +6,7 @@ filter = '(package(docket-vault) and binary(local_fs)) | (package(docket-vault-r
 priority = 100
 
 [[profile.default.overrides]]
-filter = 'binary(install_script) | binary(cli_suite) | binary(daemon_suite)'
+filter = 'binary(install_script) | binary(cli_suite) | binary(daemon_suite) | binary(scale_suite)'
 priority = 50
 
 # Start the two 500+ case SQLite fixtures early so they do not linger at the tail on Windows.

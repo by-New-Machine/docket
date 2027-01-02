@@ -446,9 +446,9 @@ pub fn configure_pragmas(conn: &Connection, read_only: bool) -> Result<(), Index
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
-         PRAGMA cache_size = -16384;
+         PRAGMA cache_size = -65536;
          PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = 67108864;",
+         PRAGMA mmap_size = 268435456;",
     )?;
     if !read_only {
         conn.execute_batch(
@@ -582,7 +582,7 @@ fn checkpoint_purge(conn: &Connection, migrated: bool) -> Result<(), IndexError>
         return Ok(());
     }
     let _timeout_guard = BusyTimeoutGuard::cap(conn, 50)?;
-    let delays_ms = [25_u64, 50, 100];
+    let delays_ms = [25_u64, 50, 75, 100, 150, 200, 200, 200];
     for attempt in 0..=delays_ms.len() {
         match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
             r.get::<_, bool>(0)

@@ -210,12 +210,16 @@ impl VaultPaths {
                 primary
             });
 
-        let vault_dir = override_vault_dir.map_or_else(|| root.join("vault"), Path::to_path_buf);
+        let explicit_vault = override_vault_dir
+            .map(Path::to_path_buf)
+            .or_else(|| non_empty_env("DOCKET_VAULT_DIR"));
+        let explicit_vault_dir = explicit_vault.is_some();
+        let vault_dir = explicit_vault.unwrap_or_else(|| root.join("vault"));
         let keys_dir = root.join("keys");
 
         Self {
             options: VaultOptions::default(),
-            explicit_vault_dir: override_vault_dir.is_some(),
+            explicit_vault_dir,
             index_db: root.join("index.sqlite"),
             staging_dir: root.join("staging"),
             cache_dir: root.join("cache"),

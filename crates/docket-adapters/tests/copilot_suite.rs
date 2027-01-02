@@ -405,7 +405,7 @@ fn copilot_enforces_chunking_size_limits_and_path_traversal_rejection() -> TestR
         .with_limits(chunk_limits)
         .load_session("chunked-sess")?;
     assert!(chunked.raw_artifact.raw_data.is_chunked());
-    assert!(chunked.raw_artifact.chunks().len() >= 2);
+    assert!(chunked.raw_artifact.chunk_count() >= 2);
 
     // Oversized line rejected
     let tight_line = RolloutLimits {

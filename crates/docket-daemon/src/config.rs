@@ -2,6 +2,7 @@ use std::{
     env, io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use docket_spec::is_allowed_local_disk_path;
@@ -12,6 +13,7 @@ use crate::{DaemonError, auth::load_token_file};
 pub const DEFAULT_BIND: SocketAddr =
     SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8787));
 pub const DEFAULT_SECONDARY_ID: &str = "secondary";
+pub const DEFAULT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Explicit credential mode for `/v1/*` and `/mcp`.
 #[derive(Debug, Clone)]
@@ -37,6 +39,7 @@ pub struct DaemonConfig {
     pub secondary_backend_id: String,
     pub auth: DaemonAuthMode,
     pub max_object_bytes: usize,
+    pub chunk_idle_timeout: Duration,
 }
 
 impl DaemonConfig {
@@ -56,6 +59,7 @@ impl DaemonConfig {
             secondary_backend_id: DEFAULT_SECONDARY_ID.to_owned(),
             auth,
             max_object_bytes: 256 * 1024 * 1024,
+            chunk_idle_timeout: DEFAULT_CHUNK_IDLE_TIMEOUT,
         }
     }
 

@@ -3,14 +3,16 @@ use std::collections::BTreeMap;
 use docket_spec::{
     ArtifactState, CaseId, DataRights, HexDigest64, LinkConfidence, RevisionNumber, SnapshotId,
 };
-use rusqlite::{OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{OptionalExtension, Row, params, params_from_iter, types::Value};
 
 use super::{ReadOnlySqliteIndex, SqliteIndex, classification, str_to_link_conf, str_to_state};
 use crate::schema::EFFECTIVE_POLICY;
 use crate::{
-    EventSearchHit, EventSearchQuery, IndexError, IndexReader, IndexedCaseSummary,
+    CaseSummary, EventSearchHit, EventSearchQuery, IndexError, IndexReader, IndexedCaseSummary,
     IndexedRevisionRecord, SearchHit, SearchQuery, SearchableCardRecord, SearchableCardSource,
 };
+
+pub(super) const MAX_KEYSET_LIMIT: usize = 5_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedArtifactRecord {
@@ -92,7 +94,7 @@ fn known_source_bucket(case_id: &str) -> &'static str {
     }
 }
 
-fn case_summaries(selection: &str) -> String {
+fn case_summaries_ordered(selection: &str, order_by: &str) -> String {
     format!(
         "SELECT c.case_id, c.latest_revision, {EFFECTIVE_POLICY},
                     c.link_confidence, c.repo_id, c.outcome, c.title, c.updated_at,
@@ -104,8 +106,16 @@ fn case_summaries(selection: &str) -> String {
                    FROM cases {selection}) c
              JOIN revisions r ON r.case_id = c.case_id AND r.revision = c.latest_revision
              JOIN revisions h ON h.case_id = c.case_id
-             GROUP BY c.case_id ORDER BY c.updated_at DESC, c.case_id ASC"
+             GROUP BY c.case_id ORDER BY {order_by}"
     )
+}
+
+fn case_summaries(selection: &str) -> String {
+    case_summaries_ordered(selection, "c.updated_at DESC, c.case_id ASC")
+}
+
+pub(super) fn clamp_keyset_limit(limit: usize) -> i64 {
+    i64::try_from(limit.clamp(1, MAX_KEYSET_LIMIT)).unwrap_or(5_000)
 }
 
 pub(super) const SEARCHABLE: &str =
@@ -272,6 +282,32 @@ impl ReadOnlySqliteIndex {
             .collect()
     }
 
+    /// Keyset-paginated case listing ordered deterministically by `case_id ASC` without SQL `OFFSET`.
+    ///
+    /// `limit` is clamped to `1..=5_000`.
+    pub fn list_cases_after(
+        &self,
+        after: Option<&CaseId>,
+        limit: usize,
+    ) -> Result<Vec<CaseSummary>, IndexError> {
+        let conn = self.lock_conn()?;
+        let limit = clamp_keyset_limit(limit);
+        if let Some(after) = after {
+            let sql = case_summaries_ordered(
+                "WHERE case_id > ?1 ORDER BY case_id ASC LIMIT ?2",
+                "c.case_id ASC",
+            );
+            conn.prepare(&sql)?
+                .query_and_then(params![after.as_str(), limit], case_summary)?
+                .collect()
+        } else {
+            let sql = case_summaries_ordered("ORDER BY case_id ASC LIMIT ?1", "c.case_id ASC");
+            conn.prepare(&sql)?
+                .query_and_then(params![limit], case_summary)?
+                .collect()
+        }
+    }
+
     pub fn list_all_revisions(&self) -> Result<Vec<IndexedRevisionSummary>, IndexError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -286,6 +322,82 @@ impl ReadOnlySqliteIndex {
             })
         })?
         .collect()
+    }
+
+    /// Keyset-paginated revision listing ordered deterministically by `(case_id ASC, revision ASC)`.
+    ///
+    /// `limit` is clamped to `1..=5_000`.
+    pub fn list_revisions_after(
+        &self,
+        after: Option<(&CaseId, RevisionNumber)>,
+        limit: usize,
+    ) -> Result<Vec<IndexedRevisionSummary>, IndexError> {
+        let conn = self.lock_conn()?;
+        let limit = clamp_keyset_limit(limit);
+        let map_row = |row: &Row<'_>| -> Result<IndexedRevisionSummary, IndexError> {
+            Ok(IndexedRevisionSummary {
+                case_id: CaseId::parse(row.get::<_, String>(0)?)?,
+                revision: RevisionNumber::new(row.get(1)?)?,
+                link_confidence: str_to_link_conf(&row.get::<_, String>(2)?)?,
+                state: str_to_state(&row.get::<_, String>(3)?)?,
+            })
+        };
+        if let Some((case_id, revision)) = after {
+            let mut stmt = conn.prepare(
+                "SELECT case_id, revision, link_confidence, state
+                 FROM revisions
+                 WHERE (case_id, revision) > (?1, ?2)
+                 ORDER BY case_id ASC, revision ASC
+                 LIMIT ?3",
+            )?;
+            stmt.query_and_then(params![case_id.as_str(), revision.get(), limit], map_row)?
+                .collect()
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT case_id, revision, link_confidence, state
+                 FROM revisions
+                 ORDER BY case_id ASC, revision ASC
+                 LIMIT ?1",
+            )?;
+            stmt.query_and_then(params![limit], map_row)?.collect()
+        }
+    }
+
+    /// Lists all revisions for a single case ordered by `revision ASC`.
+    pub fn list_revisions_for_case(
+        &self,
+        case_id: &CaseId,
+    ) -> Result<Vec<IndexedRevisionSummary>, IndexError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT case_id, revision, link_confidence, state
+             FROM revisions
+             WHERE case_id = ?1
+             ORDER BY revision ASC",
+        )?;
+        stmt.query_and_then(params![case_id.as_str()], |row| {
+            Ok(IndexedRevisionSummary {
+                case_id: CaseId::parse(row.get::<_, String>(0)?)?,
+                revision: RevisionNumber::new(row.get(1)?)?,
+                link_confidence: str_to_link_conf(&row.get::<_, String>(2)?)?,
+                state: str_to_state(&row.get::<_, String>(3)?)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Returns whether `(case_id, revision)` exists in `revisions` via a direct primary-key probe.
+    pub fn has_revision(
+        &self,
+        case_id: &CaseId,
+        revision: RevisionNumber,
+    ) -> Result<bool, IndexError> {
+        let exists: bool = self.lock_conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE case_id = ?1 AND revision = ?2)",
+            params![case_id.as_str(), revision.get()],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
     }
 
     /// Loads every latest-revision artifact in a single JOIN for fast incremental sync watermarks.
@@ -308,6 +420,64 @@ impl ReadOnlySqliteIndex {
             })
         })?
         .collect()
+    }
+
+    /// Keyset-paginated latest-revision artifact watermarks grouped by case (`case_id ASC`, `artifact_id ASC`).
+    ///
+    /// `limit` bounds the number of cases with artifacts returned per page (clamped to `1..=5_000`),
+    /// ensuring all latest-revision artifacts for a case stay together on the same page.
+    pub fn list_latest_artifact_watermarks_after(
+        &self,
+        after_case_id: Option<&CaseId>,
+        limit: usize,
+    ) -> Result<Vec<LatestArtifactWatermark>, IndexError> {
+        let conn = self.lock_conn()?;
+        let limit = clamp_keyset_limit(limit);
+        let map_row = |row: &Row<'_>| -> Result<LatestArtifactWatermark, IndexError> {
+            Ok(LatestArtifactWatermark {
+                case_id: CaseId::parse(row.get::<_, String>(0)?)?,
+                updated_at: row.get(1)?,
+                artifact_id: row.get(2)?,
+                source: row.get(3)?,
+            })
+        };
+        if let Some(after) = after_case_id {
+            let mut stmt = conn.prepare(
+                "SELECT c.case_id, c.updated_at, a.artifact_id, a.source
+                 FROM (
+                     SELECT case_id, latest_revision, updated_at
+                     FROM cases
+                     WHERE case_id > ?1
+                       AND EXISTS (
+                           SELECT 1 FROM artifacts a
+                           WHERE a.case_id = cases.case_id AND a.revision = cases.latest_revision
+                       )
+                     ORDER BY case_id ASC
+                     LIMIT ?2
+                 ) c
+                 JOIN artifacts a ON a.case_id = c.case_id AND a.revision = c.latest_revision
+                 ORDER BY c.case_id ASC, a.artifact_id ASC",
+            )?;
+            stmt.query_and_then(params![after.as_str(), limit], map_row)?
+                .collect()
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT c.case_id, c.updated_at, a.artifact_id, a.source
+                 FROM (
+                     SELECT case_id, latest_revision, updated_at
+                     FROM cases
+                     WHERE EXISTS (
+                         SELECT 1 FROM artifacts a
+                         WHERE a.case_id = cases.case_id AND a.revision = cases.latest_revision
+                     )
+                     ORDER BY case_id ASC
+                     LIMIT ?1
+                 ) c
+                 JOIN artifacts a ON a.case_id = c.case_id AND a.revision = c.latest_revision
+                 ORDER BY c.case_id ASC, a.artifact_id ASC",
+            )?;
+            stmt.query_and_then(params![limit], map_row)?.collect()
+        }
     }
 
     pub fn list_artifacts(
@@ -355,18 +525,30 @@ impl ReadOnlySqliteIndex {
     fn searchable_cards(
         &self,
         case_id: Option<&CaseId>,
+        after: Option<&CaseId>,
+        limit: Option<usize>,
         allowed_rights: Option<&[DataRights]>,
         repo_id: Option<&str>,
     ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+        if let Some(rights) = allowed_rights
+            && !rights.contains(&DataRights::OwnOpen)
+            && !rights.contains(&DataRights::OwnPrivate)
+        {
+            return Ok(Vec::new());
+        }
         let mut sql = format!("SELECT c.case_id, c.card_json FROM cases c WHERE {SEARCHABLE}");
-        let mut values = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
         if let Some(id) = case_id {
             sql.push_str(" AND c.case_id = ?");
-            values.push(id.as_str());
+            values.push(Value::Text(id.as_str().to_owned()));
+        }
+        if let Some(cursor) = after {
+            sql.push_str(" AND c.case_id > ?");
+            values.push(Value::Text(cursor.as_str().to_owned()));
         }
         if let Some(repo) = repo_id {
             sql.push_str(" AND c.repo_id = ?");
-            values.push(repo);
+            values.push(Value::Text(repo.to_owned()));
         }
         if let Some(rights) = allowed_rights {
             if !rights.contains(&DataRights::OwnOpen) {
@@ -376,7 +558,11 @@ impl ReadOnlySqliteIndex {
                 sql.push_str(" AND c.data_rights != 'own_private'");
             }
         }
-        sql.push_str(" ORDER BY c.case_id");
+        sql.push_str(" ORDER BY c.case_id ASC");
+        if let Some(limit) = limit {
+            sql.push_str(" LIMIT ?");
+            values.push(Value::Integer(clamp_keyset_limit(limit)));
+        }
         self.lock_conn()?
             .prepare(&sql)?
             .query_and_then(params_from_iter(values), |row| {
@@ -386,6 +572,29 @@ impl ReadOnlySqliteIndex {
                 })
             })?
             .collect()
+    }
+
+    /// Keyset-paginated searchable cards ordered deterministically by `case_id ASC`.
+    pub fn list_searchable_cards_after(
+        &self,
+        after: Option<&CaseId>,
+        limit: usize,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+        self.searchable_cards(None, after, Some(limit), allowed_rights, repo_id)
+    }
+
+    /// O(1) single-case searchable card lookup with optional rights and repository filters.
+    pub fn get_searchable_card_for_repo(
+        &self,
+        case_id: &CaseId,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Option<SearchableCardRecord>, IndexError> {
+        Ok(self
+            .searchable_cards(Some(case_id), None, None, allowed_rights, repo_id)?
+            .pop())
     }
 
     pub fn list_searchable_cards_json(&self) -> Result<Vec<(CaseId, String)>, IndexError> {
@@ -409,7 +618,7 @@ impl SearchableCardSource for ReadOnlySqliteIndex {
         allowed_rights: Option<&[DataRights]>,
         repo_id: Option<&str>,
     ) -> Result<Vec<SearchableCardRecord>, IndexError> {
-        self.searchable_cards(None, allowed_rights, repo_id)
+        self.searchable_cards(None, None, None, allowed_rights, repo_id)
     }
 
     fn get_searchable_card(
@@ -417,9 +626,26 @@ impl SearchableCardSource for ReadOnlySqliteIndex {
         case_id: &CaseId,
         allowed_rights: Option<&[DataRights]>,
     ) -> Result<Option<SearchableCardRecord>, IndexError> {
-        Ok(self
-            .searchable_cards(Some(case_id), allowed_rights, None)?
-            .pop())
+        self.get_searchable_card_for_repo(case_id, allowed_rights, None)
+    }
+
+    fn get_searchable_card_for_repo(
+        &self,
+        case_id: &CaseId,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Option<SearchableCardRecord>, IndexError> {
+        Self::get_searchable_card_for_repo(self, case_id, allowed_rights, repo_id)
+    }
+
+    fn list_searchable_cards_after(
+        &self,
+        after: Option<&CaseId>,
+        limit: usize,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+        Self::list_searchable_cards_after(self, after, limit, allowed_rights, repo_id)
     }
 }
 
@@ -438,6 +664,27 @@ impl SearchableCardSource for SqliteIndex {
         allowed_rights: Option<&[DataRights]>,
     ) -> Result<Option<SearchableCardRecord>, IndexError> {
         self.inner.get_searchable_card(case_id, allowed_rights)
+    }
+
+    fn get_searchable_card_for_repo(
+        &self,
+        case_id: &CaseId,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Option<SearchableCardRecord>, IndexError> {
+        self.inner
+            .get_searchable_card_for_repo(case_id, allowed_rights, repo_id)
+    }
+
+    fn list_searchable_cards_after(
+        &self,
+        after: Option<&CaseId>,
+        limit: usize,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+        self.inner
+            .list_searchable_cards_after(after, limit, allowed_rights, repo_id)
     }
 }
 

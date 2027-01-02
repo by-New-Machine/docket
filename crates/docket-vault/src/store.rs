@@ -4,8 +4,8 @@ use bytes::Bytes;
 use docket_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 
 use crate::{
-    BackendHealth, BoxFuture, RefKey, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
-    object_rel_path, proof_rel_path, ref_rel_path,
+    BackendHealth, BoxFuture, RefKey, RefPage, SanitizedVaultReader, VaultBackend, VaultError,
+    VaultMeta, object_rel_path, paginate_refs, proof_rel_path, ref_rel_path,
 };
 
 pub(crate) const VAULT_META_PATH: &str = "vault.meta.json";
@@ -83,6 +83,17 @@ pub(crate) trait Store: Send + Sync {
         &self,
         case: Option<&CaseId>,
     ) -> impl Future<Output = Result<Vec<RefKey>, VaultError>> + Send;
+    fn refs_page(
+        &self,
+        case: Option<&CaseId>,
+        after: Option<&RefKey>,
+        limit: usize,
+    ) -> impl Future<Output = Result<RefPage, VaultError>> + Send {
+        async move {
+            let all = self.refs(case).await?;
+            Ok(paginate_refs(all, after, limit))
+        }
+    }
     fn health(&self) -> impl Future<Output = Result<BackendHealth, VaultError>> + Send;
 }
 
@@ -130,6 +141,15 @@ impl<T: Store> SanitizedVaultReader for T {
             refs.sort_unstable();
             Ok(refs)
         })
+    }
+
+    fn list_refs_page<'a>(
+        &'a self,
+        case_id: Option<&'a CaseId>,
+        after: Option<&'a RefKey>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<RefPage, VaultError>> {
+        Box::pin(async move { self.refs_page(case_id, after, limit).await })
     }
 
     fn get_vault_meta(&self) -> BoxFuture<'_, Result<VaultMeta, VaultError>> {

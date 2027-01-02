@@ -1,18 +1,19 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use bytes::Bytes;
 use docket_spec::{Actor, EventType, SafeFilename};
 use serde_json::{Map, Value};
 
-use docket_pipeline::hash::{safe_id_part, sha256_digest, truncate_chars};
+use docket_pipeline::hash::{safe_id_part, truncate_chars};
+use docket_pipeline::jsonl_stream::{event_memory_bytes, load_jsonl_stream};
 use docket_pipeline::{
-    AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
-    SourceSession, numeric_exit_code, outcome_from_events,
+    AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, RolloutLimits,
+    SourceAdapter, SourceSession, numeric_exit_code, outcome_from_events,
 };
 
-const MAX_CLAUDE_FILE_BYTES: u64 = docket_pipeline::DEFAULT_MAX_DECOMPRESSED_BYTES;
 const HEAD_BYTES: u64 = 512 * 1024;
 const HEAD_LINES: usize = 64;
 const TAIL_BYTES: u64 = 64 * 1024;
@@ -20,12 +21,22 @@ const TAIL_BYTES: u64 = 64 * 1024;
 #[derive(Debug, Clone)]
 pub struct ClaudeAdapter {
     projects_dir: PathBuf,
+    rollout_limits: RolloutLimits,
 }
 
 impl ClaudeAdapter {
     #[must_use]
     pub fn new(projects_dir: PathBuf) -> Self {
-        Self { projects_dir }
+        Self {
+            projects_dir,
+            rollout_limits: RolloutLimits::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_rollout_limits(mut self, limits: RolloutLimits) -> Self {
+        self.rollout_limits = limits;
+        self
     }
 
     fn collect_jsonl_files(&self) -> Result<Vec<PathBuf>, AdapterError> {
@@ -314,23 +325,6 @@ fn discover_file(path: &Path, stem: &str) -> io::Result<DiscoveredSession> {
     })
 }
 
-fn load_transcript(path: &Path) -> Result<Bytes, AdapterError> {
-    let source_error = |e| AdapterError::SourceIo(format!("read claude session failed: {e}"));
-    let too_large = || AdapterError::OversizedRecord("Claude session exceeds 128 MiB".to_owned());
-    let (file, len) = docket_pipeline::open_regular_source_file(path).map_err(source_error)?;
-    if len > MAX_CLAUDE_FILE_BYTES {
-        return Err(too_large());
-    }
-    let mut raw = Vec::with_capacity(usize::try_from(len).unwrap_or_default());
-    file.take(MAX_CLAUDE_FILE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(source_error)?;
-    if raw.len() as u64 > MAX_CLAUDE_FILE_BYTES {
-        return Err(too_large());
-    }
-    Ok(Bytes::from(raw))
-}
-
 fn push_record(
     rec: &Map<String, Value>,
     index: usize,
@@ -386,6 +380,196 @@ fn push_record(
     extract_claude_content(msg, ts, &uuid, actor, events);
 }
 
+#[derive(Default)]
+struct ClaudeSessionState {
+    events: Vec<RawAdapterEvent>,
+    extracted_bytes: u64,
+    models: Vec<String>,
+    cwd: Option<PathBuf>,
+    branch: Option<String>,
+    parent_session_id: Option<String>,
+    created_at: String,
+    updated_at: String,
+    valid_idx: usize,
+}
+
+impl ClaudeSessionState {
+    fn apply_record(
+        &mut self,
+        rec: &Map<String, Value>,
+        max_extracted_events_bytes: u64,
+    ) -> Result<(), AdapterError> {
+        let idx = self.valid_idx;
+        self.valid_idx = self.valid_idx.saturating_add(1);
+        if self.cwd.is_none()
+            && let Some(c) = rec
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            self.cwd = Some(PathBuf::from(c));
+        }
+        if self.branch.is_none()
+            && let Some(b) = rec
+                .get("gitBranch")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            self.branch = Some(b.to_owned());
+        }
+        if self.parent_session_id.is_none()
+            && let Some(id) = rec
+                .get("parentSessionId")
+                .or_else(|| rec.get("parent_session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            self.parent_session_id = Some(format!("claude:{id}"));
+        }
+        let ts = rec.get("timestamp").and_then(Value::as_str).unwrap_or("");
+        if !ts.is_empty() {
+            if self.created_at.is_empty() {
+                ts.clone_into(&mut self.created_at);
+            }
+            ts.clone_into(&mut self.updated_at);
+        }
+        let before_len = self.events.len();
+        push_record(rec, idx, ts, &mut self.events, &mut self.models);
+        for ev in &self.events[before_len..] {
+            self.extracted_bytes = self.extracted_bytes.saturating_add(event_memory_bytes(ev));
+            if self.extracted_bytes > max_extracted_events_bytes {
+                return Err(AdapterError::OversizedRecord(format!(
+                    "Claude session extracted events exceed {max_extracted_events_bytes} byte limit"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_session_from_path(
+    native_id: &str,
+    path: PathBuf,
+    limits: RolloutLimits,
+) -> Result<SourceSession, AdapterError> {
+    let mut state = ClaudeSessionState::default();
+    let (raw_data, raw_sha256) =
+        load_jsonl_stream(&path, limits, "Claude session", |_line_no, line| {
+            let Ok(rec) = serde_json::from_slice::<Map<String, Value>>(line) else {
+                return Ok(());
+            };
+            state.apply_record(&rec, limits.max_extracted_events_bytes)
+        })?;
+
+    let repo_id = state
+        .cwd
+        .as_deref()
+        .and_then(docket_pipeline::infer_repo_id_from_cwd);
+    let first_user_text = state
+        .events
+        .iter()
+        .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
+        .map_or_else(String::new, |e| e.raw_content.clone());
+    let title = if first_user_text.is_empty() {
+        native_id.to_owned()
+    } else {
+        truncate_chars(first_user_text.trim(), 160)
+    };
+    let raw_filename = SafeFilename::parse(format!("claude_{}.jsonl", safe_id_part(native_id)))?;
+
+    Ok(SourceSession {
+        source: "claude".to_owned(),
+        native_id: native_id.to_owned(),
+        title,
+        cwd: state.cwd,
+        repo_id,
+        branch: state.branch,
+        base_commit: None,
+        final_commit: None,
+        created_at: state.created_at,
+        updated_at: state.updated_at,
+        models: state.models,
+        linked_native_ids: Vec::new(),
+        parent_session_id: state.parent_session_id,
+        first_user_text,
+        outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
+        outcome: outcome_from_events(&state.events),
+        raw_artifact: RawArtifactPayload {
+            artifact_id: format!("claude:{native_id}"),
+            source: "claude".to_owned(),
+            storage_kind: "file".to_owned(),
+            source_path: path,
+            raw_filename,
+            raw_data,
+            raw_sha256,
+        },
+        extra_raw_artifacts: Vec::new(),
+        events: state.events,
+    })
+}
+
+fn build_path_index(files: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let mut index = HashMap::with_capacity(files.len());
+    for path in files {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            // Preserve first-match semantics matching `find_session_file` on sorted paths.
+            index.entry(stem.to_owned()).or_insert_with(|| path.clone());
+        }
+    }
+    index
+}
+
+struct ClaudeBatchAdapter {
+    base: ClaudeAdapter,
+    index: Mutex<Option<HashMap<String, PathBuf>>>,
+}
+
+impl SourceAdapter for ClaudeBatchAdapter {
+    fn source_name(&self) -> &'static str {
+        "claude"
+    }
+
+    fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
+        let files = self.base.collect_jsonl_files()?;
+        let index = build_path_index(&files);
+        let mut sessions = Vec::with_capacity(files.len());
+        for path in files {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            sessions.push(discover_file(&path, stem).map_err(|e| {
+                AdapterError::SourceIo(format!("discover Claude session failed: {e}"))
+            })?);
+        }
+        let mut guard = self
+            .index
+            .lock()
+            .map_err(|_| AdapterError::SourceIo("Claude batch index lock poisoned".to_owned()))?;
+        *guard = Some(index);
+        Ok(sessions)
+    }
+
+    fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
+        let path = {
+            let mut guard = self.index.lock().map_err(|_| {
+                AdapterError::SourceIo("Claude batch index lock poisoned".to_owned())
+            })?;
+            if guard.is_none() {
+                let files = self.base.collect_jsonl_files()?;
+                *guard = Some(build_path_index(&files));
+            }
+            guard
+                .as_ref()
+                .and_then(|map| map.get(native_id).cloned())
+                .ok_or_else(|| {
+                    AdapterError::NotFound(format!("Claude Code session not found: {native_id}"))
+                })?
+        };
+        load_session_from_path(native_id, path, self.base.rollout_limits)
+    }
+}
+
 impl SourceAdapter for ClaudeAdapter {
     fn source_name(&self) -> &'static str {
         "claude"
@@ -406,101 +590,13 @@ impl SourceAdapter for ClaudeAdapter {
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
         let path = self.find_session_file(native_id)?;
-        let raw_bytes = load_transcript(&path)?;
-        let records = raw_bytes
-            .split(|byte| *byte == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Map<String, Value>>(line).ok());
+        load_session_from_path(native_id, path, self.rollout_limits)
+    }
 
-        let mut events = Vec::new();
-        let mut models = Vec::new();
-        let mut cwd = None;
-        let mut branch = None;
-        let mut parent_session_id = None;
-        let mut created_at = String::new();
-        let mut updated_at = String::new();
-
-        for (idx, rec) in records.enumerate() {
-            if cwd.is_none()
-                && let Some(c) = rec
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            {
-                cwd = Some(PathBuf::from(c));
-            }
-            if branch.is_none()
-                && let Some(b) = rec
-                    .get("gitBranch")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            {
-                branch = Some(b.to_owned());
-            }
-            if parent_session_id.is_none()
-                && let Some(id) = rec
-                    .get("parentSessionId")
-                    .or_else(|| rec.get("parent_session_id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                parent_session_id = Some(format!("claude:{id}"));
-            }
-            let ts = rec.get("timestamp").and_then(Value::as_str).unwrap_or("");
-            if !ts.is_empty() {
-                if created_at.is_empty() {
-                    ts.clone_into(&mut created_at);
-                }
-                ts.clone_into(&mut updated_at);
-            }
-            push_record(&rec, idx, ts, &mut events, &mut models);
-        }
-
-        let repo_id = cwd
-            .as_deref()
-            .and_then(docket_pipeline::infer_repo_id_from_cwd);
-
-        let first_user_text = events
-            .iter()
-            .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
-            .map_or_else(String::new, |e| e.raw_content.clone());
-        let title = if first_user_text.is_empty() {
-            native_id.to_owned()
-        } else {
-            truncate_chars(first_user_text.trim(), 160)
-        };
-        let raw_filename =
-            SafeFilename::parse(format!("claude_{}.jsonl", safe_id_part(native_id)))?;
-        let raw_sha256 = sha256_digest(&raw_bytes)?;
-
-        Ok(SourceSession {
-            source: "claude".to_owned(),
-            native_id: native_id.to_owned(),
-            title,
-            cwd,
-            repo_id,
-            branch,
-            base_commit: None,
-            final_commit: None,
-            created_at,
-            updated_at,
-            models,
-            linked_native_ids: Vec::new(),
-            parent_session_id,
-            first_user_text,
-            outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
-            outcome: outcome_from_events(&events),
-            raw_artifact: RawArtifactPayload {
-                artifact_id: format!("claude:{native_id}"),
-                source: "claude".to_owned(),
-                storage_kind: "file".to_owned(),
-                source_path: path,
-                raw_filename,
-                raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
-                raw_sha256,
-            },
-            extra_raw_artifacts: Vec::new(),
-            events,
-        })
+    fn prepare_batch(&self) -> Result<Option<Box<dyn SourceAdapter>>, AdapterError> {
+        Ok(Some(Box::new(ClaudeBatchAdapter {
+            base: self.clone(),
+            index: Mutex::new(None),
+        })))
     }
 }

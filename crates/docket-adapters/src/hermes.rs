@@ -3,6 +3,7 @@ mod queries;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use docket_spec::{Actor, SafeFilename};
@@ -13,7 +14,9 @@ use self::queries::{
     discover_sessions, load_session_rows, resolve_cwd, resolve_repo_id, resolve_title,
 };
 use docket_pipeline::hash::{safe_id_part, sha256_digest, truncate_chars};
-use docket_pipeline::sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
+use docket_pipeline::sqlite_snapshot::{
+    DEFAULT_BACKUP_MAX_BYTES, SharedSqliteSnapshot, with_readonly_sqlite_snapshot,
+};
 use docket_pipeline::{
     AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, DiscoveredSession, RawArtifactData,
     RawArtifactPayload, SourceAdapter, SourceSession,
@@ -210,6 +213,99 @@ fn build_raw_artifact(
     })
 }
 
+fn build_hermes_session(
+    db_path: &Path,
+    loaded: LoadedHermes,
+    max_export_bytes: u64,
+) -> Result<SourceSession, AdapterError> {
+    let events = build_events(&loaded)?;
+    let raw_artifact = build_raw_artifact(db_path, &loaded, max_export_bytes)?;
+
+    let first_user_text = events
+        .iter()
+        .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
+        .map_or_else(String::new, |e| e.raw_content.clone());
+    let first_user_snippet =
+        (!first_user_text.trim().is_empty()).then(|| truncate_chars(first_user_text.trim(), 160));
+    let title = resolve_title(&loaded.session, first_user_snippet.as_deref());
+
+    let created_at = non_empty(Some(&loaded.session.started_at))
+        .or_else(|| events.iter().find_map(|e| non_empty(Some(e.ts.as_str()))))
+        .unwrap_or_default()
+        .to_owned();
+    let updated_at = non_empty(Some(&loaded.session.last_activity_at))
+        .or_else(|| non_empty(Some(&loaded.session.ended_at)))
+        .or_else(|| {
+            events
+                .iter()
+                .rev()
+                .find_map(|e| non_empty(Some(e.ts.as_str())))
+        })
+        .or_else(|| non_empty(Some(&created_at)))
+        .unwrap_or_default()
+        .to_owned();
+
+    let cwd = resolve_cwd(&loaded.session);
+    let repo_id = resolve_repo_id(&loaded.session);
+    let models = non_empty(loaded.session.model.as_deref())
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let parent_raw = non_empty(loaded.session.parent_session_id.as_deref());
+    let parent_session_id = parent_raw.map(|id| format!("{SOURCE}:{id}"));
+    let linked_native_ids = parent_raw
+        .map(|id| (SOURCE.to_owned(), id.to_owned()))
+        .into_iter()
+        .collect();
+    let (outcome, outcome_origin) = derive_outcome(loaded.session.end_reason.as_deref(), &events);
+
+    Ok(SourceSession {
+        source: SOURCE.to_owned(),
+        native_id: loaded.session.id,
+        title,
+        cwd,
+        repo_id,
+        branch: None,
+        base_commit: None,
+        final_commit: None,
+        created_at,
+        updated_at,
+        models,
+        linked_native_ids,
+        parent_session_id,
+        first_user_text,
+        outcome,
+        outcome_origin,
+        raw_artifact,
+        extra_raw_artifacts: Vec::new(),
+        events,
+    })
+}
+
+struct HermesBatchAdapter {
+    db_path: PathBuf,
+    max_export_bytes: u64,
+    snapshot: Arc<SharedSqliteSnapshot>,
+}
+
+impl SourceAdapter for HermesBatchAdapter {
+    fn source_name(&self) -> &'static str {
+        SOURCE
+    }
+
+    fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
+        self.snapshot
+            .with_conn(|conn| discover_sessions(conn, self.max_export_bytes))
+    }
+
+    fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
+        let loaded = self
+            .snapshot
+            .with_conn(|conn| load_session_rows(conn, native_id, self.max_export_bytes))?;
+        build_hermes_session(&self.db_path, loaded, self.max_export_bytes)
+    }
+}
+
 impl SourceAdapter for HermesAdapter {
     fn source_name(&self) -> &'static str {
         SOURCE
@@ -229,68 +325,16 @@ impl SourceAdapter for HermesAdapter {
         let loaded = with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
             load_session_rows(conn, native_id, max_export_bytes)
         })?;
-        let events = build_events(&loaded)?;
-        let raw_artifact = build_raw_artifact(&self.db_path, &loaded, max_export_bytes)?;
+        build_hermes_session(&self.db_path, loaded, max_export_bytes)
+    }
 
-        let first_user_text = events
-            .iter()
-            .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
-            .map_or_else(String::new, |e| e.raw_content.clone());
-        let first_user_snippet = (!first_user_text.trim().is_empty())
-            .then(|| truncate_chars(first_user_text.trim(), 160));
-        let title = resolve_title(&loaded.session, first_user_snippet.as_deref());
-
-        let created_at = non_empty(Some(&loaded.session.started_at))
-            .or_else(|| events.iter().find_map(|e| non_empty(Some(e.ts.as_str()))))
-            .unwrap_or_default()
-            .to_owned();
-        let updated_at = non_empty(Some(&loaded.session.last_activity_at))
-            .or_else(|| non_empty(Some(&loaded.session.ended_at)))
-            .or_else(|| {
-                events
-                    .iter()
-                    .rev()
-                    .find_map(|e| non_empty(Some(e.ts.as_str())))
-            })
-            .or_else(|| non_empty(Some(&created_at)))
-            .unwrap_or_default()
-            .to_owned();
-
-        let cwd = resolve_cwd(&loaded.session);
-        let repo_id = resolve_repo_id(&loaded.session);
-        let models = non_empty(loaded.session.model.as_deref())
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
-        let parent_raw = non_empty(loaded.session.parent_session_id.as_deref());
-        let parent_session_id = parent_raw.map(|id| format!("{SOURCE}:{id}"));
-        let linked_native_ids = parent_raw
-            .map(|id| (SOURCE.to_owned(), id.to_owned()))
-            .into_iter()
-            .collect();
-        let (outcome, outcome_origin) =
-            derive_outcome(loaded.session.end_reason.as_deref(), &events);
-
-        Ok(SourceSession {
-            source: SOURCE.to_owned(),
-            native_id: loaded.session.id,
-            title,
-            cwd,
-            repo_id,
-            branch: None,
-            base_commit: None,
-            final_commit: None,
-            created_at,
-            updated_at,
-            models,
-            linked_native_ids,
-            parent_session_id,
-            first_user_text,
-            outcome,
-            outcome_origin,
-            raw_artifact,
-            extra_raw_artifacts: Vec::new(),
-            events,
-        })
+    fn prepare_batch(&self) -> Result<Option<Box<dyn SourceAdapter>>, AdapterError> {
+        self.ensure_regular_db_path()?;
+        let snapshot = SharedSqliteSnapshot::open(&self.db_path, self.backup_max_bytes)?;
+        Ok(Some(Box::new(HermesBatchAdapter {
+            db_path: self.db_path.clone(),
+            max_export_bytes: self.effective_export_limit(),
+            snapshot: Arc::new(snapshot),
+        })))
     }
 }

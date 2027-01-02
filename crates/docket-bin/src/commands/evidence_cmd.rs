@@ -4,6 +4,8 @@ mod validate;
 
 pub(crate) use validate::checked_recent_links;
 
+use std::fs;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -18,7 +20,7 @@ use serde_json::json;
 use self::source::Source;
 use self::store::{Dataset, Record, Store};
 use super::{CommandResult, failure, invalid_argument, json_output};
-use crate::paths::{VaultPaths, read_regular_bytes};
+use crate::paths::{VaultPaths, open_regular_file};
 
 #[derive(Debug, Args)]
 pub struct EvidenceArgs {
@@ -58,10 +60,54 @@ pub(super) struct PrivateJsonlSource {
     file: Option<(PathBuf, blake3::Hash)>,
 }
 
-fn read_private_jsonl(path: &Path, label: &'static str) -> CommandResult<Vec<u8>> {
-    read_regular_bytes(path, label, true, 4 * 1024 * 1024)
+struct HashingReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    fn finalize(self) -> blake3::Hash {
+        self.hasher.finalize()
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+fn open_private_jsonl(path: &Path, label: &'static str) -> CommandResult<fs::File> {
+    open_regular_file(path, label, true)
         .map_err(invalid_argument)?
         .ok_or_else(|| invalid_argument(format!("{label} file is missing")))
+}
+
+fn hash_private_jsonl(path: &Path, label: &'static str) -> CommandResult<blake3::Hash> {
+    let mut file = open_private_jsonl(path, label)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(hasher.finalize()),
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(failure(format!("read {label} failed: {err}"))),
+        }
+    }
 }
 
 impl PrivateJsonlSource {
@@ -69,31 +115,30 @@ impl PrivateJsonlSource {
         Self { label, file: None }
     }
 
-    pub fn load<T>(
+    fn load<T>(
         path: Option<PathBuf>,
         label: &'static str,
-        parse: impl FnOnce(&str) -> Result<T, ExportError>,
+        parse: impl FnOnce(&mut BufReader<HashingReader<fs::File>>) -> Result<T, ExportError>,
     ) -> CommandResult<(Option<T>, Self)> {
         let Some(path) = path else {
             return Ok((None, Self::none(label)));
         };
-        let bytes = read_private_jsonl(&path, label)?;
-        let input = std::str::from_utf8(&bytes)
-            .map_err(|_| invalid_argument(format!("{label} must be UTF-8")))?;
-        let records = parse(input).map_err(invalid_argument)?;
+        let file = open_private_jsonl(&path, label)?;
+        let mut reader = BufReader::new(HashingReader::new(file));
+        let records = parse(&mut reader).map_err(invalid_argument)?;
+        let hash = reader.into_inner().finalize();
         Ok((
             Some(records),
             Self {
                 label,
-                file: Some((path, blake3::hash(&bytes))),
+                file: Some((path, hash)),
             },
         ))
     }
 
     pub fn unchanged(&self) -> bool {
         self.file.as_ref().is_none_or(|(path, hash)| {
-            read_private_jsonl(path, self.label)
-                .is_ok_and(|contents| blake3::hash(&contents) == *hash)
+            hash_private_jsonl(path, self.label).is_ok_and(|current| current == *hash)
         })
     }
 
@@ -111,14 +156,16 @@ pub(super) fn assessments(
     path: Option<PathBuf>,
 ) -> CommandResult<(AssessmentSet, PrivateJsonlSource)> {
     let (records, source) =
-        PrivateJsonlSource::load(path, "assessments", AssessmentSet::parse_jsonl)?;
+        PrivateJsonlSource::load(path, "assessments", |r| AssessmentSet::parse_reader(r))?;
     Ok((records.unwrap_or_default(), source))
 }
 
 pub(super) fn training_reviews(
     path: Option<PathBuf>,
 ) -> CommandResult<(Option<TrainingReviewSet>, PrivateJsonlSource)> {
-    PrivateJsonlSource::load(path, "training reviews", TrainingReviewSet::parse_jsonl)
+    PrivateJsonlSource::load(path, "training reviews", |r| {
+        TrainingReviewSet::parse_reader(r)
+    })
 }
 
 fn decision(set: &AssessmentSet, row: &EvidenceRevision) -> Assessment {

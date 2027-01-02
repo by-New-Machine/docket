@@ -319,3 +319,94 @@ fn rebuilt_vault_only_ratchet_never_writes_plaintext_bytes_to_sqlite() -> TestRe
     );
     Ok(())
 }
+
+#[test]
+fn record_rebuilt_cases_batch_handles_2000_cases_with_ratchet_fts_and_integrity() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("batch.sqlite");
+    let index = SqliteIndex::open(&db_path)?;
+
+    let nda_secret_marker = "batch-nda-never-on-disk-sentinel";
+    let mut all_cases: Vec<(Vec<RebuiltRevisionInput>, Option<RebuiltCasePolicy>)> =
+        Vec::with_capacity(2_048);
+
+    for i in 0..2_048_u32 {
+        let case_id = CaseId::parse(format!("2026-12-04_codex_{i:08x}"))?;
+        if i % 100 == 0 {
+            let rev1 = rebuilt_rev(
+                &case_id,
+                1,
+                DataRights::OwnOpen,
+                Sensitivity::Normal,
+                nda_secret_marker,
+                None,
+                Vec::new(),
+            )?;
+            let rev2 = rebuilt_rev(
+                &case_id,
+                2,
+                DataRights::ClientNda,
+                Sensitivity::Secret,
+                nda_secret_marker,
+                None,
+                Vec::new(),
+            )?;
+            all_cases.push((vec![rev1, rev2], None));
+        } else {
+            let rev1 = rebuilt_rev(
+                &case_id,
+                1,
+                DataRights::OwnOpen,
+                Sensitivity::Normal,
+                &format!("batch_case_{i}"),
+                Some(RebuiltVerification {
+                    snapshot_id: SnapshotId::parse("1234567890abcdef")?,
+                    verified_at: "2026-12-04T01:10:00Z".to_owned(),
+                }),
+                Vec::new(),
+            )?;
+            let floor = if i == 1 {
+                Some(RebuiltCasePolicy::new(
+                    Classification::new(DataRights::OwnPrivate, Sensitivity::Secret),
+                    false,
+                ))
+            } else {
+                None
+            };
+            all_cases.push((vec![rev1], floor));
+        }
+    }
+
+    for chunk in all_cases.chunks(256) {
+        let refs: Vec<(&[RebuiltRevisionInput], Option<RebuiltCasePolicy>)> = chunk
+            .iter()
+            .map(|(revs, floor)| (revs.as_slice(), *floor))
+            .collect();
+        let policies = index.record_rebuilt_cases_batch(&refs)?;
+        assert_eq!(policies.len(), chunk.len());
+    }
+
+    index.finalize_standalone()?;
+
+    let raw_bytes = fs::read(&db_path)?;
+    assert!(
+        !raw_bytes
+            .windows(nda_secret_marker.len())
+            .any(|w| w == nda_secret_marker.as_bytes())
+    );
+
+    let ro = SqliteIndex::open_readonly(&db_path)?;
+    assert!(ro.integrity_check()?);
+    let stats = ro.stats()?;
+    assert_eq!(stats.total_cases, 2_048);
+    // 21 NDA cases (0, 100, ..., 2000) + 1 local-floor secret case (i == 1) = 22 vault_only
+    assert_eq!(stats.vault_only_cases, 22);
+    assert_eq!(stats.searchable_cases, 2_048 - 22);
+    let hits = ro.search_fts(&SearchQuery {
+        query: "batch_case_2047".to_owned(),
+        ..SearchQuery::default()
+    })?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].case_id.as_str(), "2026-12-04_codex_000007ff");
+    Ok(())
+}

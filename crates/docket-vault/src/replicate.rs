@@ -1,9 +1,15 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use docket_spec::{CaseId, CaseManifest, RevisionNumber, SecondaryReplicationProof};
 use serde::{Deserialize, Serialize};
 
 use crate::revision::{RevisionObject, revision_objects};
 use crate::store::MAX_CIPHERTEXT_BYTES;
-use crate::{SanitizedKeyRing, VaultBackend, VaultError, VaultMeta};
+use crate::{BoxFuture, SanitizedKeyRing, VaultBackend, VaultError, VaultMeta};
+
+const REPLICATION_OBJECT_CONCURRENCY: usize = 4;
 
 /// Counts manifest paths. Aliases of the same domain and digest share one verified copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +114,119 @@ impl Ciphertext {
     }
 }
 
+struct TryJoin2<'a, A, B> {
+    left: Option<BoxFuture<'a, Result<A, VaultError>>>,
+    right: Option<BoxFuture<'a, Result<B, VaultError>>>,
+    left_val: Option<A>,
+    right_val: Option<B>,
+}
+
+impl<A: Unpin, B: Unpin> Future for TryJoin2<'_, A, B> {
+    type Output = Result<(A, B), VaultError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(fut) = this.left.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(val)) => {
+                    this.left = None;
+                    this.left_val = Some(val);
+                }
+                Poll::Ready(Err(err)) => {
+                    this.left = None;
+                    this.right = None;
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => {}
+            }
+        }
+        if let Some(fut) = this.right.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(val)) => {
+                    this.right = None;
+                    this.right_val = Some(val);
+                }
+                Poll::Ready(Err(err)) => {
+                    this.left = None;
+                    this.right = None;
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => {}
+            }
+        }
+        if this.left_val.is_some() && this.right_val.is_some() {
+            let (Some(a), Some(b)) = (this.left_val.take(), this.right_val.take()) else {
+                return Poll::Pending;
+            };
+            Poll::Ready(Ok((a, b)))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+fn try_join2<'a, A: Unpin, B: Unpin>(
+    left: BoxFuture<'a, Result<A, VaultError>>,
+    right: BoxFuture<'a, Result<B, VaultError>>,
+) -> TryJoin2<'a, A, B> {
+    TryJoin2 {
+        left: Some(left),
+        right: Some(right),
+        left_val: None,
+        right_val: None,
+    }
+}
+
+struct BoundedCopyAll<'a> {
+    pending: std::vec::IntoIter<BoxFuture<'a, Result<bool, VaultError>>>,
+    in_flight: Vec<BoxFuture<'a, Result<bool, VaultError>>>,
+    concurrency: usize,
+    replicated: usize,
+}
+
+impl Future for BoundedCopyAll<'_> {
+    type Output = Result<usize, VaultError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            while this.in_flight.len() < this.concurrency {
+                if let Some(fut) = this.pending.next() {
+                    this.in_flight.push(fut);
+                } else {
+                    break;
+                }
+            }
+            if this.in_flight.is_empty() {
+                return Poll::Ready(Ok(this.replicated));
+            }
+            let mut made_progress = false;
+            let mut idx = 0;
+            while idx < this.in_flight.len() {
+                match this.in_flight[idx].as_mut().poll(cx) {
+                    Poll::Ready(Ok(copied)) => {
+                        if copied {
+                            this.replicated += 1;
+                        }
+                        drop(this.in_flight.remove(idx));
+                        made_progress = true;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        this.in_flight.clear();
+                        return Poll::Ready(Err(err));
+                    }
+                    Poll::Pending => {
+                        idx += 1;
+                    }
+                }
+            }
+            if !made_progress {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
 async fn copy_object<P, S>(
     primary: &P,
     secondary: &S,
@@ -119,17 +238,37 @@ where
 {
     let domain = object.domain;
     let digest = object.digest;
-    let bytes = primary.get_object(domain, digest).await?;
+    let (bytes, existing_len) = try_join2(
+        primary.get_object(domain, digest),
+        secondary.head_object(domain, digest),
+    )
+    .await?;
     let expected = Ciphertext::identify(&bytes)?;
-    if secondary.head_object(domain, digest).await? == Some(expected.len) {
+    let bytes = if existing_len == Some(expected.len) {
+        // Drop the primary ciphertext before reading secondary so deduplication never holds
+        // two full ciphertext buffers in memory simultaneously.
+        drop(bytes);
         match secondary.get_object(domain, digest).await {
             Ok(existing) if expected.verify(&existing).is_ok() => return Ok(false),
-            Ok(_) | Err(VaultError::NotFound(_)) => {}
+            Ok(existing) => {
+                drop(existing);
+                let reloaded = primary.get_object(domain, digest).await?;
+                expected.verify(&reloaded)?;
+                reloaded
+            }
+            Err(VaultError::NotFound(_)) => {
+                let reloaded = primary.get_object(domain, digest).await?;
+                expected.verify(&reloaded)?;
+                reloaded
+            }
             Err(e) => return Err(e),
         }
-    }
+    } else {
+        bytes
+    };
     secondary.put_object(domain, digest, bytes).await?;
-    expected.verify(&secondary.get_object(domain, digest).await?)?;
+    let readback = secondary.get_object(domain, digest).await?;
+    expected.verify(&readback)?;
     Ok(true)
 }
 
@@ -168,12 +307,19 @@ where
     }
     let objects = revision_objects(&manifest)?;
     ensure_meta(secondary, &meta).await?;
-    let mut replicated_objects = 0;
-    for object in objects {
-        if copy_object(primary, secondary, object).await? {
-            replicated_objects += 1;
-        }
+    let jobs: Vec<BoxFuture<'_, Result<bool, VaultError>>> = objects
+        .into_iter()
+        .map(|object| -> BoxFuture<'_, Result<bool, VaultError>> {
+            Box::pin(copy_object(primary, secondary, object))
+        })
+        .collect();
+    let replicated_objects = BoundedCopyAll {
+        pending: jobs.into_iter(),
+        in_flight: Vec::with_capacity(REPLICATION_OBJECT_CONCURRENCY),
+        concurrency: REPLICATION_OBJECT_CONCURRENCY,
+        replicated: 0,
     }
+    .await?;
     secondary.put_ref(case_id, revision, encrypted).await?;
     expected_ref.verify(&secondary.get_ref(case_id, revision).await?)?;
     match primary.get_proof(case_id, revision).await {

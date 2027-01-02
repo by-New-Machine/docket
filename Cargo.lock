@@ -1228,6 +1228,7 @@ dependencies = [
  "blake3",
  "bytes",
  "docket-spec",
+ "futures-util",
  "opendal",
  "reqwest",
  "secrecy",

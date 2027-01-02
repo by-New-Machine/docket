@@ -1,9 +1,12 @@
 mod cas;
 mod gateway;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
@@ -15,6 +18,7 @@ use axum::{
     routing::{any, any_service, get},
 };
 use bytes::Bytes;
+use docket_spec::{CaseId, RevisionNumber};
 use docket_vault::{AgeSanitizedKeyRing, LocalFsVault, VaultError};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -33,23 +37,35 @@ use crate::{
 
 use gateway::Gateway;
 
-const MAX_CONCURRENCY: usize = 32;
+const MAX_CONCURRENCY: usize = 64;
+const BLOCKING_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_REPLICATIONS: usize = 2;
+const REPLICATION_LOCK_STRIPES: usize = 64;
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 type Shared = Arc<DaemonState>;
 
 #[derive(Clone, Debug)]
-struct BlockingPool(Arc<Semaphore>);
+struct BlockingPool {
+    permits: Arc<Semaphore>,
+    queue_timeout: Duration,
+}
 
 impl BlockingPool {
+    fn new(max_concurrency: usize, queue_timeout: Duration) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_concurrency)),
+            queue_timeout,
+        }
+    }
+
     async fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, DaemonError> {
-        let permit = self
-            .0
-            .clone()
-            .try_acquire_owned()
+        let permit = tokio::time::timeout(self.queue_timeout, self.permits.clone().acquire_owned())
+            .await
+            .map_err(|_| DaemonError::Unavailable)?
             .map_err(|_| DaemonError::Unavailable)?;
         // Dropping a request does not stop a running blocking job.
         Ok(tokio::task::spawn_blocking(move || {
@@ -66,9 +82,12 @@ pub struct DaemonState {
     store: OpaqueCasStore,
     auth: RouteAuth,
     token_mode: &'static str,
-    secondary: Option<Arc<Mutex<LocalFsVault>>>,
+    secondary: Option<LocalFsVault>,
+    replications: Arc<Semaphore>,
+    replication_locks: Arc<[Arc<Mutex<()>>]>,
     transfers: Arc<Semaphore>,
     jobs: BlockingPool,
+    chunk_idle_timeout: Duration,
     gateway: Option<Gateway>,
     sanitized_keys: Option<Arc<AgeSanitizedKeyRing>>,
     mcp_config: StreamableHttpServerConfig,
@@ -78,6 +97,9 @@ pub struct DaemonState {
 impl DaemonState {
     /// Validate credentials and open the configured stores and optional MCP gateway.
     pub fn from_config(cfg: &DaemonConfig) -> Result<Self, DaemonError> {
+        if cfg.chunk_idle_timeout.is_zero() {
+            return Err(DaemonError::Invalid);
+        }
         let auth = RouteAuth::new(cfg)?;
         let secondary_backend_id = secondary_id(&cfg.secondary_backend_id)?;
         let primary = resolve_config_path(&cfg.vault_dir)?;
@@ -116,7 +138,7 @@ impl DaemonState {
             .as_deref()
             .map(|dir| open_secondary(store.vault.root(), dir, secondary_backend_id))
             .transpose()?;
-        let jobs = BlockingPool(Arc::new(Semaphore::new(MAX_CONCURRENCY)));
+        let jobs = BlockingPool::new(MAX_CONCURRENCY, BLOCKING_QUEUE_TIMEOUT);
         let gateway = if auth.mcp_configured()
             && let Some(keys) = &sanitized_keys
             && checked_file(&index)?.is_some()
@@ -136,18 +158,33 @@ impl DaemonState {
         if !cfg.bind.ip().is_unspecified() {
             mcp_config.allowed_hosts.push(cfg.bind.ip().to_string());
         }
+        let replication_locks: Vec<Arc<Mutex<()>>> = (0..REPLICATION_LOCK_STRIPES)
+            .map(|_| Arc::new(Mutex::new(())))
+            .collect();
         Ok(Self {
             store,
             auth,
             token_mode: if cfg.scoped() { "scoped" } else { "legacy" },
-            secondary: secondary.map(|vault| Arc::new(Mutex::new(vault))),
+            secondary,
+            replications: Arc::new(Semaphore::new(MAX_CONCURRENT_REPLICATIONS)),
+            replication_locks: Arc::from(replication_locks),
             transfers: Arc::new(Semaphore::new(MAX_CONCURRENCY)),
             jobs,
+            chunk_idle_timeout: cfg.chunk_idle_timeout,
             gateway,
             sanitized_keys,
             mcp_config,
             draining: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub(crate) fn replication_lock(&self, id: &CaseId, rev: RevisionNumber) -> Arc<Mutex<()>> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(id.as_str().as_bytes());
+        hasher.update(&rev.get().to_le_bytes());
+        let bytes = hasher.finalize();
+        let stripe = usize::from(bytes.as_bytes()[0]) % self.replication_locks.len();
+        Arc::clone(&self.replication_locks[stripe])
     }
 
     async fn run<T: Send + 'static>(
@@ -285,12 +322,12 @@ mod tests {
 
     use tokio::{sync::oneshot, time::timeout};
 
-    use super::{Arc, BlockingPool, DaemonError, Semaphore};
+    use super::{BlockingPool, DaemonError};
 
     #[tokio::test]
     async fn cancellation_keeps_a_blocking_slot_until_the_job_finishes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let pool = BlockingPool(Arc::new(Semaphore::new(1)));
+        let pool = BlockingPool::new(1, Duration::from_millis(50));
         let jobs = pool.clone();
         let (started, ready) = oneshot::channel();
         let (release, wait) = mpsc::channel();
@@ -309,8 +346,33 @@ mod tests {
             Err(DaemonError::Unavailable)
         ));
         release.send(())?;
-        drop(timeout(Duration::from_secs(4), pool.0.acquire()).await??);
+        drop(timeout(Duration::from_secs(4), pool.permits.acquire()).await??);
         pool.run(|| ()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_wait_queue_admits_waiter_when_slot_frees_before_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = BlockingPool::new(1, Duration::from_secs(2));
+        let first = pool.clone();
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let holder = tokio::spawn(async move {
+            first
+                .run(move || {
+                    let _ = started.send(());
+                    let _ = wait.recv_timeout(Duration::from_secs(4));
+                })
+                .await
+        });
+        timeout(Duration::from_secs(2), ready).await??;
+        let second = pool.clone();
+        let waiter = tokio::spawn(async move { second.run(|| 42_u32).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        release.send(())?;
+        holder.await??;
+        assert_eq!(waiter.await??, 42);
         Ok(())
     }
 }

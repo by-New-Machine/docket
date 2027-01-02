@@ -27,6 +27,7 @@ remote-http = ["dep:reqwest", "dep:url"]
 age.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 opendal.workspace = true
 reqwest = { workspace = true, optional = true }
 secrecy.workspace = true

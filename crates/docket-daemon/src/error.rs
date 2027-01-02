@@ -19,6 +19,8 @@ pub enum DaemonError {
     Path,
     #[error("object exceeds size limit")]
     TooLarge,
+    #[error("request body read timed out")]
+    Timeout,
     #[error("service unavailable")]
     Unavailable,
     #[error("ciphertext verification failed")]
@@ -54,6 +56,7 @@ impl IntoResponse for DaemonError {
                 StatusCode::CONFLICT
             }
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Timeout => StatusCode::REQUEST_TIMEOUT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Io(e) if e.kind() == io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
             Self::Vault(VaultError::NotFound(_)) => StatusCode::NOT_FOUND,

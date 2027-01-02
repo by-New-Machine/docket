@@ -20,7 +20,7 @@ use docket_spec::{CaseId, DataRights};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use cards::authorized_cards;
+pub use cards::{authorized_cards, for_each_authorized_card};
 pub use catalog::{
     CanonicalModelRef, CardCostEstimate, CatalogRefreshOutcome, CatalogRefreshState,
     CostEfficiencyReport, ModelCatalog, ModelCatalogFile, ModelCostSummary, ModelEntry,
@@ -51,8 +51,8 @@ pub use trajectory::{
     extract_tool_calls,
 };
 pub use waste::{
-    CaseWasteSummary, SanitizedEventSource, ToolWasteSummary, WasteAccumulator, WasteConfig,
-    WasteReport, analyze_case_waste, analyze_waste,
+    CaseWasteSummary, DEFAULT_MAX_REPORTED_CASES, SanitizedEventSource, ToolWasteSummary,
+    WasteAccumulator, WasteConfig, WasteReport, analyze_case_waste, analyze_waste,
 };
 
 #[derive(Debug, Error)]

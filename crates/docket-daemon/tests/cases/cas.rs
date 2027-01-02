@@ -258,3 +258,144 @@ async fn concurrent_metadata_initialization_has_one_winner() -> Result {
     assert_eq!(stored.body, if a.status == 204 { first } else { second });
     Ok(())
 }
+
+async fn walk_ref_pages(
+    server: &Server,
+    limit: usize,
+) -> Result<(Vec<docket_vault::RefKey>, usize)> {
+    use docket_vault::{RefKey, RefPage};
+
+    let mut collected = Vec::new();
+    let mut after: Option<RefKey> = None;
+    let mut page_count = 0;
+    loop {
+        let uri = match &after {
+            Some(cursor) => format!(
+                "/v1/refs?limit={limit}&after={}%2F{}",
+                cursor.case_id.as_str(),
+                cursor.revision.get()
+            ),
+            None => format!("/v1/refs?limit={limit}"),
+        };
+        let resp = server.request("GET", &uri, b"").await?;
+        assert_eq!(resp.status, 200);
+        assert!(
+            resp.headers
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store")
+        );
+        let batch: RefPage = serde_json::from_slice(&resp.body)?;
+        page_count += 1;
+        collected.extend(batch.refs);
+        after = batch.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok((collected, page_count))
+}
+
+#[tokio::test]
+async fn paginated_refs_endpoint_preserves_legacy_array_and_supports_cursor_pagination() -> Result {
+    use docket_daemon::DaemonAuthMode;
+    use docket_vault::{RefKey, RefPage};
+
+    let tmp = TempDir::new()?;
+    let cfg = config(&tmp)?;
+    let server = Server::start(&cfg).await?;
+    let payload = b"age-encryption.org/v1\nref-body";
+    let case_c = "2026-12-03_t3_33333333";
+    for (case_id, rev) in [
+        (case_c, 1_u32),
+        (CASE, 10),
+        (CASE, 2),
+        (CASE, 1),
+        (crate::NDA, 1),
+    ] {
+        let put = server
+            .request("PUT", &format!("/v1/refs/{case_id}/{rev}"), payload)
+            .await?;
+        assert_eq!(put.status, 204);
+    }
+
+    // Legacy mode (no query params) returns a bare JSON array.
+    let legacy_resp = server.request("GET", "/v1/refs", b"").await?;
+    assert_eq!(legacy_resp.status, 200);
+    assert!(
+        legacy_resp
+            .headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+    let legacy: Vec<RefKey> = serde_json::from_slice(&legacy_resp.body)?;
+    assert_eq!(legacy.len(), 5);
+
+    let (collected, page_count) = walk_ref_pages(&server, 2).await?;
+    assert_eq!(page_count, 3);
+    assert_eq!(collected, legacy);
+
+    // case_id filter returns only that case's revisions in numeric order (1, 2, 10).
+    let first_resp = server
+        .request("GET", &format!("/v1/refs?case_id={CASE}&limit=2"), b"")
+        .await?;
+    assert_eq!(first_resp.status, 200);
+    let first_batch: RefPage = serde_json::from_slice(&first_resp.body)?;
+    assert_eq!(
+        first_batch
+            .refs
+            .iter()
+            .map(|k| k.revision.get())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let cursor = first_batch.next_cursor.ok_or("expected next_cursor")?;
+    let second_resp = server
+        .request(
+            "GET",
+            &format!(
+                "/v1/refs?case_id={CASE}&after={}%2F{}",
+                cursor.case_id.as_str(),
+                cursor.revision.get()
+            ),
+            b"",
+        )
+        .await?;
+    assert_eq!(second_resp.status, 200);
+    let second_batch: RefPage = serde_json::from_slice(&second_resp.body)?;
+    assert_eq!(
+        second_batch
+            .refs
+            .iter()
+            .map(|k| k.revision.get())
+            .collect::<Vec<_>>(),
+        vec![10]
+    );
+    assert!(second_batch.next_cursor.is_none());
+
+    for bad in [
+        "/v1/refs?after=not-a-cursor",
+        "/v1/refs?after=abc/0",
+        "/v1/refs?after=abc/01",
+        "/v1/refs?case_id=../escape",
+        "/v1/refs?unknown=1",
+    ] {
+        assert_eq!(server.request("GET", bad, b"").await?.status, 400, "{bad}");
+    }
+
+    let mut scoped_cfg = config(&tmp)?;
+    scoped_cfg.auth = DaemonAuthMode::Scoped {
+        write: Some(crate::TOKEN.into()),
+        mcp_read: Some("mcp-read-token-0123456789abcdef0123456789abcdef".into()),
+    };
+    let scoped = Server::start(&scoped_cfg).await?;
+    let forbidden = scoped
+        .send(
+            "GET",
+            "/v1/refs?limit=2",
+            "Authorization: Bearer mcp-read-token-0123456789abcdef0123456789abcdef\r\n",
+            b"",
+        )
+        .await?;
+    assert_eq!(forbidden.status, 403);
+    Ok(())
+}

@@ -105,7 +105,7 @@ impl SecondaryArgs {
         Ok(())
     }
 
-    fn open(&self, primary: &Backend) -> CommandResult<Backend> {
+    pub(super) fn open(&self, primary: &Backend) -> CommandResult<Backend> {
         let id = self.secondary_backend_id.trim();
         match self.target()? {
             SecondaryTarget::RemoteHttp { url, token } => http_backend(&url, &token, id),
@@ -167,6 +167,40 @@ fn replication_error(error: VaultError) -> (u8, String) {
     }
 }
 
+pub(super) async fn replicate_with_handles(
+    index: &SqliteIndex,
+    primary: &Backend,
+    secondary: &Backend,
+    keys: &AgeSanitizedKeyRing,
+    record: &IndexedRevisionRecord,
+    secondary_backend_id: &str,
+) -> CommandResult<ReplicationReport> {
+    if !record.state.is_replicable() {
+        return Err(failure(format!(
+            "refusing replication from revision state {}",
+            record.state.as_str()
+        )));
+    }
+    let key = ManifestKey {
+        keys,
+        digest: &record.manifest_sha256,
+    };
+    let outcome = replicate_revision_opaque(
+        primary,
+        secondary,
+        &key,
+        &record.case_id,
+        record.revision,
+        secondary_backend_id,
+    )
+    .await
+    .map_err(replication_error)?;
+    index
+        .complete_secondary_replication(&record.case_id, record.revision, &outcome.proof)
+        .map_err(failure)?;
+    Ok(outcome.report)
+}
+
 pub(super) async fn replicate(
     paths: &VaultPaths,
     index: &SqliteIndex,
@@ -181,24 +215,15 @@ pub(super) async fn replicate(
     }
     let (primary, keys) = open_primary(paths)?;
     let secondary = args.open(&primary)?;
-    let key = ManifestKey {
-        keys: &keys,
-        digest: &record.manifest_sha256,
-    };
-    let outcome = replicate_revision_opaque(
+    replicate_with_handles(
+        index,
         &primary,
         &secondary,
-        &key,
-        &record.case_id,
-        record.revision,
+        &keys,
+        record,
         &args.secondary_backend_id,
     )
     .await
-    .map_err(replication_error)?;
-    index
-        .complete_secondary_replication(&record.case_id, record.revision, &outcome.proof)
-        .map_err(failure)?;
-    Ok(outcome.report)
 }
 
 pub(super) async fn run(paths: &VaultPaths, args: &ReplicateArgs, as_json: bool) -> CommandResult {

@@ -1,5 +1,8 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
@@ -10,12 +13,85 @@ use docket_vault::cas::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, blake3_of, check_size, domain_for_staged_path,
     open_sanitized_object,
 };
-use docket_vault::{MAX_CIPHERTEXT_BYTES, SanitizedKeyRing, VaultBackend, VaultError};
+use docket_vault::{BoxFuture, MAX_CIPHERTEXT_BYTES, SanitizedKeyRing, VaultBackend, VaultError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::RawKeyRing;
 use crate::cas::open_raw_object;
+
+const MAX_OBJECT_CONCURRENCY: usize = 4;
+
+struct BoundedTryMap<'a, I, R, F> {
+    pending: I,
+    in_flight: Vec<BoxFuture<'a, Result<R, VaultError>>>,
+    make: F,
+    concurrency: usize,
+    results: Vec<R>,
+}
+
+impl<'a, I, R, F> BoundedTryMap<'a, I, R, F>
+where
+    I: Iterator,
+    F: FnMut(I::Item) -> BoxFuture<'a, Result<R, VaultError>>,
+{
+    fn new(pending: I, concurrency: usize, make: F) -> Self {
+        let cap = concurrency.max(1);
+        Self {
+            pending,
+            in_flight: Vec::with_capacity(cap),
+            make,
+            concurrency: cap,
+            results: Vec::new(),
+        }
+    }
+}
+
+impl<'a, I, R, F> Future for BoundedTryMap<'a, I, R, F>
+where
+    I: Iterator + Unpin,
+    F: FnMut(I::Item) -> BoxFuture<'a, Result<R, VaultError>> + Unpin,
+    R: Unpin,
+{
+    type Output = Result<Vec<R>, VaultError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            while this.in_flight.len() < this.concurrency {
+                if let Some(item) = this.pending.next() {
+                    this.in_flight.push((this.make)(item));
+                } else {
+                    break;
+                }
+            }
+            if this.in_flight.is_empty() {
+                return Poll::Ready(Ok(std::mem::take(&mut this.results)));
+            }
+            let mut made_progress = false;
+            let mut idx = 0;
+            while idx < this.in_flight.len() {
+                match this.in_flight[idx].as_mut().poll(cx) {
+                    Poll::Ready(Ok(val)) => {
+                        this.results.push(val);
+                        drop(this.in_flight.remove(idx));
+                        made_progress = true;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        this.in_flight.clear();
+                        return Poll::Ready(Err(err));
+                    }
+                    Poll::Pending => {
+                        idx += 1;
+                    }
+                }
+            }
+            if !made_progress {
+                return Poll::Pending;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RevisionObject<'a> {
@@ -202,12 +278,39 @@ async fn verify_uploaded_objects(
     keys: &Custody<'_>,
     objects: &[RevisionObject<'_>],
 ) -> Result<(), VaultError> {
-    for &object in objects {
-        let bytes = backend.get_object(object.domain, object.digest).await?;
-        let restored = keys.open(object, &bytes)?;
-        verify_sha256(object.sha256, &restored)?;
-    }
+    BoundedTryMap::new(objects.iter().copied(), MAX_OBJECT_CONCURRENCY, |object| {
+        Box::pin(async move {
+            let bytes = backend.get_object(object.domain, object.digest).await?;
+            let restored = keys.open(object, &bytes)?;
+            verify_sha256(object.sha256, &restored)?;
+            Ok(())
+        })
+    })
+    .await?;
     Ok(())
+}
+
+async fn upload_object_if_needed<'m, B, F>(
+    backend: &B,
+    keys: &Custody<'_>,
+    source: &F,
+    object: RevisionObject<'m>,
+) -> Result<Option<RevisionObject<'m>>, VaultError>
+where
+    B: VaultBackend,
+    F: StagedFileSource + ?Sized,
+{
+    if existing_object_is_valid(backend, keys, object).await? {
+        return Ok(None);
+    }
+    let plaintext = source.read_file(object.path)?;
+    verify_plaintext(&plaintext, object.digest, object.sha256)?;
+    let ciphertext = keys.seal(object.domain, &plaintext)?;
+    drop(plaintext);
+    backend
+        .put_object(object.domain, object.digest, ciphertext)
+        .await?;
+    Ok(Some(object))
 }
 
 async fn publish_and_verify_ref(
@@ -299,8 +402,8 @@ where
     .await
 }
 
-/// Validates and uploads each staged object one file at a time without holding the full revision
-/// in memory.
+/// Validates staged files one at a time, then uploads and verifies objects with bounded
+/// concurrency without holding the full revision in memory.
 pub async fn upload_and_verify_revision_from_source<B, S, R, F>(
     backend: &B,
     sanitized_keys: &S,
@@ -321,20 +424,15 @@ where
         raw: raw_keys,
     };
     let total_files = manifest.files_blake3().len();
-    let mut uploaded = Vec::new();
-    for object in revision_objects(manifest)? {
-        if existing_object_is_valid(backend, &keys, object).await? {
-            continue;
-        }
-        let plaintext = source.read_file(object.path)?;
-        verify_plaintext(&plaintext, object.digest, object.sha256)?;
-        let ciphertext = keys.seal(object.domain, &plaintext)?;
-        drop(plaintext);
-        backend
-            .put_object(object.domain, object.digest, ciphertext)
-            .await?;
-        uploaded.push(object);
-    }
+    let uploaded: Vec<RevisionObject<'_>> = BoundedTryMap::new(
+        revision_objects(manifest)?.into_iter(),
+        MAX_OBJECT_CONCURRENCY,
+        |object| Box::pin(upload_object_if_needed(backend, &keys, source, object)),
+    )
+    .await?
+    .into_iter()
+    .flatten()
+    .collect();
 
     verify_uploaded_objects(backend, &keys, &uploaded).await?;
     let snapshot_id =

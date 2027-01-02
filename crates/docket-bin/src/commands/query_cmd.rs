@@ -145,6 +145,7 @@ pub(super) async fn cmd_status(paths: &VaultPaths, as_json: bool) -> Result<Stri
                     .symlink_metadata()
                     .is_ok_and(|meta| meta.file_type().is_symlink());
                 let uninitialized_local = !paths.options.has_remote_url()
+                    && !paths.explicit_vault_dir
                     && !root_is_symlink
                     && paths
                         .root

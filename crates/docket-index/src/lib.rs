@@ -232,6 +232,46 @@ pub trait SearchableCardSource {
         case_id: &CaseId,
         allowed_rights: Option<&[DataRights]>,
     ) -> Result<Option<SearchableCardRecord>, IndexError>;
+
+    /// O(1) single-case lookup with optional repository filter enforced against the index.
+    ///
+    /// Default implementation delegates to [`Self::get_searchable_card`] when `repo_id` is
+    /// `None`, or filters [`Self::list_searchable_cards`] when `repo_id` is `Some`.
+    fn get_searchable_card_for_repo(
+        &self,
+        case_id: &CaseId,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Option<SearchableCardRecord>, IndexError> {
+        if repo_id.is_none() {
+            self.get_searchable_card(case_id, allowed_rights)
+        } else {
+            Ok(self
+                .list_searchable_cards(allowed_rights, repo_id)?
+                .into_iter()
+                .find(|record| &record.case_id == case_id))
+        }
+    }
+
+    /// Keyset-paginated scan of searchable cards ordered deterministically by `case_id ASC`.
+    ///
+    /// `limit` is clamped to `1..=5_000`.
+    fn list_searchable_cards_after(
+        &self,
+        after: Option<&CaseId>,
+        limit: usize,
+        allowed_rights: Option<&[DataRights]>,
+        repo_id: Option<&str>,
+    ) -> Result<Vec<SearchableCardRecord>, IndexError> {
+        let clamped = limit.clamp(1, 5_000);
+        let mut cards = self.list_searchable_cards(allowed_rights, repo_id)?;
+        cards.sort_unstable_by(|a, b| a.case_id.cmp(&b.case_id));
+        Ok(cards
+            .into_iter()
+            .filter(|record| after.is_none_or(|cursor| record.case_id > *cursor))
+            .take(clamped)
+            .collect())
+    }
 }
 
 pub trait IndexReader: Send + Sync {

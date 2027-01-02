@@ -1237,3 +1237,284 @@ async fn rmcp_search_cases_paginates_and_rejects_excessive_offset() -> TestResul
 
     client.close().await
 }
+
+#[tokio::test]
+async fn outline_and_events_pagination_skip_out_of_window_lines_without_json_parsing() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let vault = OpenDalVault::memory("mem")?;
+    let keys = AgeSanitizedKeyRing::generate();
+    let idx = SqliteIndex::open(&tmp.path().join("index.sqlite"))?;
+    let cache = SecureCache::new(tmp.path().join("cache"), DEFAULT_CACHE_MAX_BYTES)?;
+
+    let cid = CaseId::parse("2026-12-03_t3_77777777")?;
+    let rev1 = RevisionNumber::new(1)?;
+    let mut card = sample_card(&cid);
+    card.metrics.event_count = 5_000;
+
+    // Put valid EventSpan JSON only in the requested window [2_500..2_510), and non-JSON
+    // sentinel lines outside the window to prove outline view never parses out-of-page lines.
+    let mut ev = EventSpan {
+        case_id: cid.clone(),
+        seq: NonZeroU64::MIN,
+        span_id: "t3:1".to_owned(),
+        parent_span_id: None,
+        ts: "2026-12-03T09:00:00Z".to_owned(),
+        source: "t3".to_owned(),
+        actor: Actor::User,
+        event_type: EventType::Message,
+        tool_name: None,
+        exit_code: None,
+        tokens: None,
+        duration_ms: None,
+        content: String::new(),
+        blob_ref: None,
+        reasoning: None,
+    };
+    let mut bytes = Vec::with_capacity(5_000 * 80);
+    for i in 0..5_000_u64 {
+        if (2_500..2_510).contains(&i) {
+            ev.seq = NonZeroU64::new(i + 1).ok_or("nonzero")?;
+            ev.span_id = format!("t3:{}", i + 1);
+            ev.content = format!("Window event {i}");
+            serde_json::to_writer(&mut bytes, &ev)?;
+            bytes.extend_from_slice(b"\r\n");
+        } else {
+            bytes.extend_from_slice(b"{not-parsed-outside-page}\n \t\n");
+        }
+    }
+
+    let rel = SafeRelPath::parse("sanitized/events.jsonl")?;
+    let (digest, cipher) = seal_sanitized_object(&bytes, &keys)?;
+    vault
+        .put_object(KeyDomain::Sanitized, &digest, cipher)
+        .await?;
+    let sha = HexDigest64::parse("sha256", "a".repeat(64))?;
+    let manifest = build_test_manifest(
+        &card,
+        rev1,
+        DataRights::OwnOpen,
+        BTreeMap::from([(rel.clone(), sha.clone())]),
+        BTreeMap::from([(rel, digest)]),
+    )?;
+    idx.record_distilled_revision(&DistilledRevisionWrite {
+        manifest,
+        manifest_sha256: sha,
+        card,
+        sanitized_excerpt: "scale".to_owned(),
+        created_at: "2026-12-03T09:00:00Z".to_owned(),
+        updated_at: "2026-12-03T09:05:00Z".to_owned(),
+    })?;
+
+    let gw = AgentReadGateway::new(
+        GatewayDeps {
+            index: idx,
+            vault,
+            key_ring: keys,
+        },
+        cache,
+    );
+    let resp = gw
+        .read_case_unframed(&ReadCaseRequest {
+            case_id: cid,
+            revision: Some(rev1),
+            view: ReadView::Outline,
+            offset: 2_500,
+            limit: 10,
+            blob_ref: None,
+        })
+        .await?;
+    assert_eq!(
+        resp.page,
+        Some(UntrustedFramePage {
+            offset: 2_500,
+            returned: 10,
+            total: 5_000,
+            has_more: true,
+        })
+    );
+    let lines: Vec<&str> = resp.content.lines().collect();
+    assert_eq!(lines.len(), 10);
+    assert!(lines[0].contains("#2501 ") && lines[0].contains("Window event 2500"));
+    assert!(lines[9].contains("#2510 ") && lines[9].contains("Window event 2509"));
+    Ok(())
+}
+
+struct RatchetingVault {
+    inner: OpenDalVault,
+    index: Arc<SqliteIndex>,
+    case_id: CaseId,
+}
+
+impl docket_vault::SanitizedVaultReader for RatchetingVault {
+    fn backend_id(&self) -> &str {
+        self.inner.backend_id()
+    }
+
+    fn get_sanitized_object<'a>(
+        &'a self,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<bytes::Bytes, docket_vault::VaultError>> {
+        Box::pin(async move {
+            let _ = self.index.ratchet_classification(
+                &self.case_id,
+                Classification::new(DataRights::ClientNda, Sensitivity::Normal),
+            );
+            self.inner.get_sanitized_object(digest).await
+        })
+    }
+
+    fn head_sanitized_object<'a>(
+        &'a self,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Option<u64>, docket_vault::VaultError>> {
+        self.inner.head_sanitized_object(digest)
+    }
+
+    fn get_ref<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> docket_vault::BoxFuture<'a, Result<bytes::Bytes, docket_vault::VaultError>> {
+        self.inner.get_ref(case_id, revision)
+    }
+
+    fn get_proof<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> docket_vault::BoxFuture<'a, Result<bytes::Bytes, docket_vault::VaultError>> {
+        self.inner.get_proof(case_id, revision)
+    }
+
+    fn list_refs<'a>(
+        &'a self,
+        case_id: Option<&'a CaseId>,
+    ) -> docket_vault::BoxFuture<'a, Result<Vec<docket_vault::RefKey>, docket_vault::VaultError>>
+    {
+        self.inner.list_refs(case_id)
+    }
+
+    fn get_vault_meta(
+        &self,
+    ) -> docket_vault::BoxFuture<'_, Result<docket_vault::VaultMeta, docket_vault::VaultError>>
+    {
+        self.inner.get_vault_meta()
+    }
+
+    fn health_check(
+        &self,
+    ) -> docket_vault::BoxFuture<'_, Result<docket_vault::BackendHealth, docket_vault::VaultError>>
+    {
+        self.inner.health_check()
+    }
+}
+
+struct SharedIndexReader(Arc<SqliteIndex>);
+
+impl IndexReader for SharedIndexReader {
+    fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
+        self.0.search_fts(query)
+    }
+
+    fn search_events(
+        &self,
+        query: &docket_index::EventSearchQuery,
+    ) -> Result<Vec<docket_index::EventSearchHit>, IndexError> {
+        self.0.search_events(query)
+    }
+
+    fn get_case(&self, case_id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError> {
+        self.0.get_case(case_id)
+    }
+
+    fn get_revision(
+        &self,
+        case_id: &CaseId,
+        revision: Option<RevisionNumber>,
+    ) -> Result<Option<IndexedRevisionRecord>, IndexError> {
+        self.0.get_revision(case_id, revision)
+    }
+}
+
+#[tokio::test]
+async fn concurrent_vault_only_ratchet_during_fetch_refuses_cache_write_and_purges() -> TestResult {
+    let tmp = TempDir::new()?;
+    let vault = OpenDalVault::memory("mem")?;
+    let keys = AgeSanitizedKeyRing::generate();
+    let idx = Arc::new(SqliteIndex::open(&tmp.path().join("index.sqlite"))?);
+    let cache = SecureCache::new(tmp.path().join("cache"), DEFAULT_CACHE_MAX_BYTES)?;
+
+    let cid = CaseId::parse("2026-12-03_t3_33333333")?;
+    let rev1 = RevisionNumber::new(1)?;
+    let card = sample_card(&cid);
+    let card_bytes = serde_json::to_vec_pretty(&card)?;
+    let events_bytes = event_bytes(&card)?;
+    let card_rel = SafeRelPath::parse("distilled/card.json")?;
+    let events_rel = SafeRelPath::parse("sanitized/events.jsonl")?;
+    let sha_dummy = HexDigest64::parse("sha256", "a".repeat(64))?;
+
+    let (card_b3, card_cipher) = seal_sanitized_object(&card_bytes, &keys)?;
+    let (events_b3, events_cipher) = seal_sanitized_object(&events_bytes, &keys)?;
+    vault
+        .put_object(KeyDomain::Sanitized, &card_b3, card_cipher)
+        .await?;
+    vault
+        .put_object(KeyDomain::Sanitized, &events_b3, events_cipher)
+        .await?;
+
+    let manifest = build_test_manifest(
+        &card,
+        rev1,
+        DataRights::OwnOpen,
+        BTreeMap::from([
+            (card_rel.clone(), sha_dummy.clone()),
+            (events_rel.clone(), sha_dummy.clone()),
+        ]),
+        BTreeMap::from([(card_rel, card_b3), (events_rel.clone(), events_b3.clone())]),
+    )?;
+    idx.record_distilled_revision(&DistilledRevisionWrite {
+        manifest,
+        manifest_sha256: sha_dummy,
+        card,
+        sanitized_excerpt: "concurrent ratchet test".to_owned(),
+        created_at: "2026-12-03T09:00:00Z".to_owned(),
+        updated_at: "2026-12-03T09:05:00Z".to_owned(),
+    })?;
+
+    // Pre-seed another cached file under the same case to ensure the post-decrypt re-check
+    // purges the entire case directory and never writes the newly decrypted card.
+    cache.write_verified_atomic(
+        &cid,
+        rev1,
+        &events_rel,
+        &events_bytes,
+        Some(&events_b3),
+        None,
+    )?;
+    assert!(cache.root().join(cid.as_str()).exists());
+
+    let gw = AgentReadGateway::new(
+        GatewayDeps {
+            index: SharedIndexReader(Arc::clone(&idx)),
+            vault: RatchetingVault {
+                inner: vault,
+                index: Arc::clone(&idx),
+                case_id: cid.clone(),
+            },
+            key_ring: keys,
+        },
+        cache.clone(),
+    );
+
+    let result = gw.read_case(&card_request(&cid)).await;
+    assert!(
+        matches!(result, Err(GatewayError::AccessDenied(msg)) if msg.contains("vault_only")),
+        "expected vault_only AccessDenied, got {result:?}"
+    );
+    assert!(
+        !cache.root().join(cid.as_str()).exists(),
+        "plaintext must never be written to SecureCache and prior cached entries must be purged"
+    );
+    Ok(())
+}

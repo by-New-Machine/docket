@@ -3,23 +3,21 @@ mod parse;
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use bytes::Bytes;
-use docket_spec::{Actor, HexDigest64, OutcomeOrigin, SafeFilename};
+use docket_spec::{Actor, OutcomeOrigin, SafeFilename};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use self::entry::{PiHeader, parse_header_obj, read_line_bounded, valid_session_id};
 use self::parse::{discover_stream, parse_stream};
 use docket_pipeline::RolloutLimits;
 use docket_pipeline::hash::{safe_id_part, truncate_chars};
+use docket_pipeline::spool::SpoolReader;
 use docket_pipeline::{
-    AdapterError, DiscoveredSession, RawArtifactData, RawArtifactPayload, SourceAdapter,
-    SourceSession, open_regular_source_file, outcome_from_events,
+    AdapterError, DiscoveredSession, RawArtifactPayload, SourceAdapter, SourceSession,
+    open_regular_source_file, outcome_from_events,
 };
 
 const SOURCE: &str = "pi";
@@ -99,10 +97,10 @@ impl PiAdapter {
                 self.rollout_limits.max_raw_bytes
             )));
         }
-        let mut capture = Capture::new(file, len, self.rollout_limits);
+        let mut capture = SpoolReader::new(file, len, self.rollout_limits);
         let parsed = match parse_stream(&mut capture, self.rollout_limits) {
             Ok(parsed) => parsed,
-            Err(_) if capture.oversized => {
+            Err(_) if capture.is_oversized() => {
                 return Err(AdapterError::OversizedRecord(format!(
                     "Pi session exceeds {} byte limit",
                     self.rollout_limits.max_raw_bytes
@@ -110,7 +108,7 @@ impl PiAdapter {
             }
             Err(err) => return Err(err),
         };
-        capture.drain_remaining()?;
+        capture.drain_remaining("Pi session")?;
         let (raw_data, raw_sha256) = capture.finish()?;
 
         let first_user_text = parsed
@@ -251,140 +249,6 @@ fn discover_file(path: &Path, limits: RolloutLimits) -> Option<DiscoveredSession
         repo_id,
         updated_at: summary.updated_at,
     })
-}
-
-struct Capture {
-    file: File,
-    limits: RolloutLimits,
-    chunk_cap: usize,
-    chunked: bool,
-    chunks: Vec<Bytes>,
-    current: Vec<u8>,
-    total_bytes: u64,
-    hasher: Sha256,
-    oversized: bool,
-}
-
-impl Capture {
-    fn new(file: File, initial_len: u64, limits: RolloutLimits) -> Self {
-        let single_cap = usize::try_from(limits.single_object_bytes).unwrap_or(usize::MAX);
-        let chunk_cap = limits.chunk_bytes.max(1).min(single_cap.max(1));
-        let initial_cap = usize::try_from(initial_len)
-            .unwrap_or(chunk_cap)
-            .min(chunk_cap);
-        Self {
-            file,
-            limits,
-            chunk_cap,
-            chunked: false,
-            chunks: Vec::new(),
-            current: Vec::with_capacity(initial_cap),
-            total_bytes: 0,
-            hasher: Sha256::new(),
-            oversized: false,
-        }
-    }
-
-    fn switch_to_chunked(&mut self) {
-        self.chunked = true;
-        if self.current.len() < self.chunk_cap {
-            return;
-        }
-        let existing = std::mem::take(&mut self.current);
-        let mut rest = existing.as_slice();
-        while rest.len() >= self.chunk_cap {
-            let (head, tail) = rest.split_at(self.chunk_cap);
-            self.chunks.push(Bytes::copy_from_slice(head));
-            rest = tail;
-        }
-        self.current = Vec::with_capacity(self.chunk_cap);
-        self.current.extend_from_slice(rest);
-    }
-
-    fn push_chunked(&mut self, mut slice: &[u8]) {
-        while !slice.is_empty() {
-            let space = self.chunk_cap.saturating_sub(self.current.len());
-            let take = slice.len().min(space);
-            self.current.extend_from_slice(&slice[..take]);
-            slice = &slice[take..];
-            if self.current.len() == self.chunk_cap {
-                let cap = if slice.is_empty() { 0 } else { self.chunk_cap };
-                let finished = std::mem::replace(&mut self.current, Vec::with_capacity(cap));
-                self.chunks.push(Bytes::from(finished));
-            }
-        }
-    }
-
-    fn drain_remaining(&mut self) -> Result<(), AdapterError> {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match self.read(&mut buf) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if self.oversized || e.kind() == io::ErrorKind::FileTooLarge => {
-                    return Err(AdapterError::OversizedRecord(format!(
-                        "Pi session exceeds {} byte limit",
-                        self.limits.max_raw_bytes
-                    )));
-                }
-                Err(e) => {
-                    return Err(AdapterError::SourceIo(format!(
-                        "read Pi session failed: {e}"
-                    )));
-                }
-            }
-        }
-    }
-
-    fn finish(mut self) -> Result<(RawArtifactData, HexDigest64), AdapterError> {
-        let digest_bytes = self.hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for byte in digest_bytes {
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        let raw_sha256 = HexDigest64::parse("sha256", hex)?;
-        let raw_data = if self.chunked {
-            if !self.current.is_empty() {
-                self.chunks.push(Bytes::from(self.current));
-            }
-            RawArtifactData::Chunked(self.chunks)
-        } else {
-            RawArtifactData::Single(Bytes::from(self.current))
-        };
-        Ok((raw_data, raw_sha256))
-    }
-}
-
-impl Read for Capture {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(buf)?;
-        if n == 0 {
-            return Ok(0);
-        }
-        let next_total = self
-            .total_bytes
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if next_total > self.limits.max_raw_bytes {
-            self.oversized = true;
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "Pi session exceeds raw byte limit",
-            ));
-        }
-        self.total_bytes = next_total;
-        let data = &buf[..n];
-        self.hasher.update(data);
-        if !self.chunked && self.total_bytes > self.limits.single_object_bytes {
-            self.switch_to_chunked();
-        }
-        if self.chunked {
-            self.push_chunked(data);
-        } else {
-            self.current.extend_from_slice(data);
-        }
-        Ok(n)
-    }
 }
 
 impl SourceAdapter for PiAdapter {

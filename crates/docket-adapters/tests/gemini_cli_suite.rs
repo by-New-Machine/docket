@@ -438,17 +438,19 @@ fn rejects_oversized_transcripts_without_hiding_other_sessions_or_leaking_input(
     )?;
     file.set_len(DEFAULT_MAX_DECOMPRESSED_BYTES)?;
     assert_eq!(adapter.discover()?[0].native_id, "too-big");
+    // A 128 MiB + 1 JSONL file whose individual lines stay within the line cap now streams and
+    // spools across multiple chunks instead of hitting a 128 MiB single-file raw ceiling.
     file.set_len(DEFAULT_MAX_DECOMPRESSED_BYTES + 1)?;
     fs::write(
         chats.join("small.jsonl"),
         br#"{"sessionId":"small","projectHash":"p"}"#,
     )?;
     let found = adapter.discover()?;
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].native_id, "small");
+    assert!(found.iter().any(|s| s.native_id == "small"));
     assert_eq!(adapter.load_session("small")?.title, "small");
-    assert!(matches!(adapter.load_session("too-big"),
-        Err(AdapterError::OversizedRecord(reason)) if reason.contains("128 MiB") && !reason.contains("private-marker")));
+    let loaded_big = adapter.load_session("too-big")?;
+    assert!(loaded_big.raw_artifact.raw_data.is_chunked());
+    assert!(loaded_big.raw_artifact.chunk_count() >= 3);
 
     let mut legacy = File::create(chats.join("legacy-big.json"))?;
     legacy.write_all(

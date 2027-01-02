@@ -294,11 +294,11 @@ fn rollout_limits_support_chunked_artifacts_and_reject_oversized_or_malformed() 
             ..RolloutLimits::default()
         })
         .load_session("pi-chunk")?;
-    let RawArtifactData::Chunked(parts) = &chunked.raw_artifact.raw_data else {
-        return Err("expected chunked raw artifact".into());
+    let RawArtifactData::Spool(spool) = &chunked.raw_artifact.raw_data else {
+        return Err("expected spooled raw artifact".into());
     };
-    assert!(parts.len() >= 3);
-    let reassembled: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+    assert!(spool.len() >= 3);
+    let reassembled = spool.read_all_bytes()?;
     assert_eq!(reassembled, raw_disk);
     assert_eq!(chunked.raw_artifact.raw_sha256, sha256_digest(&raw_disk)?);
 
@@ -415,10 +415,10 @@ fn chunked_image_session_strips_base64_and_dense_unknown_payloads_from_retained_
     let loaded = PiAdapter::new(sessions.clone())
         .with_rollout_limits(limits)
         .load_session("pi-img")?;
-    let RawArtifactData::Chunked(parts) = &loaded.raw_artifact.raw_data else {
-        return Err("expected chunked raw artifact".into());
+    let RawArtifactData::Spool(spool) = &loaded.raw_artifact.raw_data else {
+        return Err("expected spooled raw artifact".into());
     };
-    let reassembled: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+    let reassembled = spool.read_all_bytes()?;
     assert_eq!(reassembled, raw_disk);
     assert_eq!(loaded.raw_artifact.raw_sha256, sha256_digest(&raw_disk)?);
     assert!(loaded.events[0].raw_content.contains("[image: image/png]"));
