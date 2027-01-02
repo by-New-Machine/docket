@@ -274,31 +274,48 @@ mod tests {
     fn stage_owner_survives_abrupt_exit_between_operations() -> io::Result<()> {
         const CHILD: &str = "TV_TEST_ABANDON_SYNTHETIC_STAGE";
         if env::var_os(CHILD).is_some() {
-            let dir = tempfile::tempdir_in(env::current_dir()?)?;
+            let stages = env::current_dir()?.join("stages");
+            let dir = tempfile::tempdir_in(&stages)?;
             let stage = Stage::start(dir, 1)?;
             fs::write(stage.path().join("input-0"), "synthetic")?;
-            fs::create_dir("created")?;
+            let stage_name = stage
+                .path()
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            fs::write("stage-name", stage_name)?;
             // Leave no Rust destructor to clean the snapshot when this test process exits.
             std::mem::forget(stage);
             return Ok(());
         }
         let parent = tempfile::tempdir()?;
-        let status = std::process::Command::new(env::current_exe()?)
+        let stages = parent.path().join("stages");
+        fs::create_dir(&stages)?;
+        // Keep stage dirs in a dedicated subdirectory and preserve LLVM_PROFILE_FILE so
+        // coverage-instrumented child binaries never write default*.profraw into the watched dir.
+        let mut command = std::process::Command::new(env::current_exe()?);
+        command
             .arg("stage_owner_survives_abrupt_exit_between_operations")
             .current_dir(parent.path())
             .env_clear()
-            .env(CHILD, "1")
-            .status()?;
+            .env(CHILD, "1");
+        if let Some(profile) = env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let status = command.status()?;
         assert!(status.success());
-        assert!(parent.path().join("created").is_dir());
+        let stage_name = fs::read_to_string(parent.path().join("stage-name"))?;
+        assert_ne!(stage_name, "");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while fs::read_dir(parent.path())?.count() > 1 {
+        while fs::read_dir(&stages)?.next().is_some() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "abandoned snapshot survived its owner"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(stages.is_dir());
+        assert!(!stages.join(&stage_name).try_exists()?);
         Ok(())
     }
 
