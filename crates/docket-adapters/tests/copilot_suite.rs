@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use docket_adapters::{
-    AdapterError, CopilotAdapter, RolloutLimits, SourceAdapter, StageOptions, link_sessions,
-    stage_case,
+use docket_adapters::CopilotAdapter;
+use docket_pipeline::{
+    AdapterError, RolloutLimits, SourceAdapter, StageOptions, link_sessions, stage_case,
 };
 use docket_redact::RedactionEngine;
 use docket_spec::{Actor, CheckBasis, EventType, LinkConfidence, RevisionNumber};

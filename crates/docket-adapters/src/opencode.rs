@@ -8,11 +8,11 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::hash::{safe_id_part, sha256_digest, sort_json_keys, truncate_chars};
-use crate::sqlite_snapshot::{
+use docket_pipeline::hash::{safe_id_part, sha256_digest, sort_json_keys, truncate_chars};
+use docket_pipeline::sqlite_snapshot::{
     DEFAULT_BACKUP_MAX_BYTES, TableColumns, with_readonly_sqlite_snapshot,
 };
-use crate::{
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
     SourceSession, numeric_exit_code, outcome_from_events,
 };
@@ -264,7 +264,7 @@ fn push_opencode_tool_events(
         None
     };
     let exit_code = explicit.or_else(|| terminal.then_some(i32::from(failed)));
-    let ambiguous = !crate::unique_keys::unambiguous(part.data.as_bytes());
+    let ambiguous = !docket_pipeline::unique_keys::unambiguous(part.data.as_bytes());
     let check_basis = if ambiguous {
         docket_spec::CheckBasis::Ambiguous
     } else if let Some(exit) = explicit
@@ -540,7 +540,9 @@ impl SourceAdapter for OpenCodeAdapter {
 
         let cwd =
             (!loaded.session.directory.is_empty()).then(|| PathBuf::from(loaded.session.directory));
-        let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+        let repo_id = cwd
+            .as_deref()
+            .and_then(docket_pipeline::infer_repo_id_from_cwd);
         let parent_id = loaded.session.parent_id;
         let parent_session_id = parent_id.as_deref().map(|id| format!("opencode:{id}"));
         let linked_native_ids = parent_id
@@ -571,7 +573,7 @@ impl SourceAdapter for OpenCodeAdapter {
                 storage_kind: "sqlite_export".to_owned(),
                 source_path: self.db_path.clone(),
                 raw_filename,
-                raw_data: crate::RawArtifactData::Single(raw_bytes),
+                raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
             extra_raw_artifacts: Vec::new(),

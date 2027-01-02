@@ -1,4 +1,4 @@
-use docket_adapters::AdapterError;
+use docket_pipeline::AdapterError;
 
 pub(super) fn isolation_unavailable<T>(result: &Result<T, AdapterError>) -> bool {
     if !matches!(result, Err(AdapterError::PluginSandboxUnavailable)) {

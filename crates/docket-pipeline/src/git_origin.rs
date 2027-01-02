@@ -414,7 +414,7 @@ fn normalized_origin(raw: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OriginLookup {
+pub enum OriginLookup {
     Found(String),
     Rejected,
     Absent,
@@ -559,7 +559,8 @@ pub fn canonicalize_deepest_ancestor(path: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn lookup_repo_id_from_cwd(cwd: &Path) -> OriginLookup {
+#[must_use]
+pub fn lookup_repo_id_from_cwd(cwd: &Path) -> OriginLookup {
     if !is_allowed_local_disk_path(cwd) {
         return OriginLookup::Absent;
     }

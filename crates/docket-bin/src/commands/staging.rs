@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use docket_adapters::hash::sha256_digest;
 use docket_index::directory::{MissingDirectory, checked_directory};
 use docket_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex, SqliteIndex};
+use docket_pipeline::hash::sha256_digest;
 use docket_spec::{
     ArtifactState, CaseId, CaseManifest, RevisionNumber, SafeRelPath, join_rel_components,
 };
@@ -278,7 +278,7 @@ fn sweep_tombstones(paths: &VaultPaths, record: &IndexedRevisionRecord) -> Comma
 pub(super) fn rollback(
     paths: &VaultPaths,
     index: &SqliteIndex,
-    staged: &docket_adapters::StagedCase,
+    staged: &docket_pipeline::StagedCase,
 ) -> CommandResult<()> {
     let manifest = &staged.manifest;
     // A post-commit checkpoint can fail after SQLite has accepted the revision.

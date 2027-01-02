@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use crate::{AdapterError, open_regular_source_file};
+use docket_pipeline::{AdapterError, open_regular_source_file};
 
 pub(super) const MAX_WORKSPACE_YAML_BYTES: u64 = 1024 * 1024;
 

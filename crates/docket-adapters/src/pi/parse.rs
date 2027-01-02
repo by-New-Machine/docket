@@ -10,9 +10,9 @@ use super::entry::{
     active_branch_indices, discovery_entry_memory_bytes, parse_discovery_record,
     parse_entry_record, parse_header_obj, parsed_entry_memory_bytes, read_line_bounded,
 };
-use crate::codex::RolloutLimits;
-use crate::hash::truncate_chars;
-use crate::{AdapterError, RawAdapterEvent};
+use docket_pipeline::RolloutLimits;
+use docket_pipeline::hash::truncate_chars;
+use docket_pipeline::{AdapterError, RawAdapterEvent};
 
 #[derive(Debug)]
 pub(super) struct ParsedSession {
@@ -60,7 +60,7 @@ pub(super) fn parse_stream(
             continue;
         }
 
-        let unambiguous = crate::unique_keys::unambiguous(&line);
+        let unambiguous = docket_pipeline::unique_keys::unambiguous(&line);
         let Value::Object(record) = serde_json::from_slice::<Value>(&line).map_err(|_| {
             AdapterError::MalformedRecord(format!("invalid Pi session JSONL at line {line_number}"))
         })?

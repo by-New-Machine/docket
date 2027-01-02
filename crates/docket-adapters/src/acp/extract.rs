@@ -1,8 +1,8 @@
 use docket_spec::{CheckBasis, EventType};
 use serde_json::{Map, Value};
 
-use crate::hash::truncate_chars;
-use crate::numeric_exit_code;
+use docket_pipeline::hash::truncate_chars;
+use docket_pipeline::numeric_exit_code;
 
 use super::discover::parse_timestamp_value;
 

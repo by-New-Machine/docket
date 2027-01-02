@@ -12,9 +12,9 @@ use self::events::{build_events, derive_outcome};
 use self::queries::{
     discover_sessions, load_session_rows, resolve_cwd, resolve_repo_id, resolve_title,
 };
-use crate::hash::{safe_id_part, sha256_digest, truncate_chars};
-use crate::sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
-use crate::{
+use docket_pipeline::hash::{safe_id_part, sha256_digest, truncate_chars};
+use docket_pipeline::sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
+use docket_pipeline::{
     AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, DiscoveredSession, RawArtifactData,
     RawArtifactPayload, SourceAdapter, SourceSession,
 };

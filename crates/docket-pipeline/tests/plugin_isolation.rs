@@ -5,10 +5,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use docket_adapters::{AdapterError, PluginAdapter, PluginSandboxConfig, SourceAdapter};
+use docket_pipeline::{AdapterError, PluginAdapter, PluginSandboxConfig, SourceAdapter};
 use tempfile::tempdir;
 
-#[path = "adapters_suite/plugin_support.rs"]
+#[path = "../../docket-adapters/tests/adapters_suite/plugin_support.rs"]
 mod plugin_support;
 use plugin_support::isolation_unavailable;
 
@@ -225,7 +225,7 @@ fn invalid_grants_are_rejected_before_launch() -> TestResult {
     symlink(&bin, dir.join("executable-link"))?;
     fs::hard_link(&file, dir.join("other"))?;
     File::create(dir.join("oversized"))?
-        .set_len(docket_adapters::DEFAULT_MAX_DECOMPRESSED_BYTES + 1)?;
+        .set_len(docket_pipeline::DEFAULT_MAX_DECOMPRESSED_BYTES + 1)?;
     for paths in [
         vec![dir.join("link")],
         vec![file],

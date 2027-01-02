@@ -5,7 +5,8 @@ use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
-pub(crate) fn unambiguous(json: &[u8]) -> bool {
+#[must_use]
+pub fn unambiguous(json: &[u8]) -> bool {
     serde_json::from_slice::<UniqueKeys>(json).is_ok()
 }
 

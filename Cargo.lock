@@ -1030,12 +1030,11 @@ dependencies = [
 name = "docket-adapters"
 version = "0.4.1"
 dependencies = [
- "blake3",
  "bytes",
  "chrono",
+ "docket-pipeline",
  "docket-redact",
  "docket-spec",
- "globset",
  "proptest",
  "regex",
  "rusqlite",
@@ -1044,7 +1043,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
  "url",
  "zstd",
 ]
@@ -1064,6 +1062,7 @@ dependencies = [
  "docket-gateway",
  "docket-improve",
  "docket-index",
+ "docket-pipeline",
  "docket-redact",
  "docket-spec",
  "docket-vault",
@@ -1173,6 +1172,27 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "docket-pipeline"
+version = "0.4.1"
+dependencies = [
+ "blake3",
+ "bytes",
+ "chrono",
+ "docket-redact",
+ "docket-spec",
+ "globset",
+ "proptest",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]

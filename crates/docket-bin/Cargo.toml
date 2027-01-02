@@ -31,6 +31,7 @@ tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 docket-adapters.workspace = true
+docket-pipeline.workspace = true
 docket-export.workspace = true
 docket-gateway.workspace = true
 docket-improve.workspace = true

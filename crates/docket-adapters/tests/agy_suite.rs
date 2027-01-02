@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use docket_adapters::{
-    AdapterError, AgyAdapter, RolloutLimits, SourceAdapter, StageOptions, T3Adapter, link_sessions,
-    stage_case,
+use docket_adapters::{AgyAdapter, T3Adapter};
+use docket_pipeline::{
+    AdapterError, RolloutLimits, SourceAdapter, StageOptions, link_sessions, stage_case,
 };
 use docket_redact::RedactionEngine;
 use docket_spec::{

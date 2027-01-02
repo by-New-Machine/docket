@@ -9,11 +9,11 @@ use rusqlite::{Connection, Row};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::hash::{safe_id_part, sha256_digest, sort_json_keys, truncate_chars};
-use crate::sqlite_snapshot::{
+use docket_pipeline::hash::{safe_id_part, sha256_digest, sort_json_keys, truncate_chars};
+use docket_pipeline::sqlite_snapshot::{
     DEFAULT_BACKUP_MAX_BYTES, TableColumns, with_readonly_sqlite_snapshot,
 };
-use crate::{
+use docket_pipeline::{
     AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, DiscoveredSession, RawArtifactPayload,
     SourceAdapter, SourceSession, outcome_from_events,
 };
@@ -49,7 +49,7 @@ impl ZedAdapter {
             source_path: self.db_path.clone(),
             raw_filename: SafeFilename::parse(format!("zed_{}.json", safe_id_part(id)))?,
             raw_sha256: sha256_digest(&raw_bytes)?,
-            raw_data: crate::RawArtifactData::Single(raw_bytes),
+            raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
         })
     }
 }
@@ -192,7 +192,7 @@ fn too_large() -> AdapterError {
 
 fn decompress(data: &[u8]) -> Result<Vec<u8>, AdapterError> {
     let decode_err = |e: std::io::Error| {
-        if crate::is_zstd_window_too_large(&e) {
+        if docket_pipeline::is_zstd_window_too_large(&e) {
             too_large()
         } else {
             malformed("invalid zstd stream")
@@ -304,7 +304,9 @@ impl SourceAdapter for ZedAdapter {
         });
         let metadata = &row.metadata;
         let cwd = metadata.cwd();
-        let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+        let repo_id = cwd
+            .as_deref()
+            .and_then(docket_pipeline::infer_repo_id_from_cwd);
         let parent_session_id = parent.map(|id| format!("{}:{id}", self.source_name()));
         Ok(SourceSession {
             source: self.source_name().to_owned(),

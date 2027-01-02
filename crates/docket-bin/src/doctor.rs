@@ -123,7 +123,7 @@ fn check_private_file_stat(name: &'static str, path: &Path, ok_suffix: &str) -> 
 fn check_local_sources(inputs: &SourcePaths) -> DoctorCheck {
     let mut sources = Vec::new();
     let mut ok = true;
-    let plugin_sandbox = docket_adapters::PluginSandboxConfig::default();
+    let plugin_sandbox = docket_pipeline::PluginSandboxConfig::default();
     let ordered_sources = [
         crate::commands::Source::T3,
         crate::commands::Source::Codex,

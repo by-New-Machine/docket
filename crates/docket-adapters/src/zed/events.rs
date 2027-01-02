@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use serde_json::Value;
 
 use super::{malformed, nonempty};
-use crate::{AdapterError, RawAdapterEvent};
+use docket_pipeline::{AdapterError, RawAdapterEvent};
 
 const REDACTED: &str = "[redacted_thinking]";
 

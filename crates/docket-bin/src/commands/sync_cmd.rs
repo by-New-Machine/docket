@@ -3,8 +3,8 @@ use std::io::{self, Write};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use clap::Args;
-use docket_adapters::{DiscoveredSession, LinkedCase, SourceAdapter, hash::sha256_hex_string};
 use docket_index::{IndexReader, SqliteIndex};
+use docket_pipeline::{DiscoveredSession, LinkedCase, SourceAdapter, hash::sha256_hex_string};
 use docket_spec::CaseId;
 use serde::Serialize;
 
@@ -180,10 +180,10 @@ fn same_payload(index: &SqliteIndex, linked: &LinkedCase) -> CommandResult<bool>
     let items = index
         .list_artifacts(&linked.case_id, case.latest_revision)
         .map_err(failure)?;
-    let expected: Vec<&docket_adapters::RawArtifactPayload> = linked
+    let expected: Vec<&docket_pipeline::RawArtifactPayload> = linked
         .sessions
         .iter()
-        .flat_map(docket_adapters::SourceSession::all_raw_artifacts)
+        .flat_map(docket_pipeline::SourceSession::all_raw_artifacts)
         .collect();
     Ok(artifact_multiset_matches(
         items
@@ -231,7 +231,7 @@ fn collect_session(
     let artifact_count = linked
         .sessions
         .iter()
-        .flat_map(docket_adapters::SourceSession::all_raw_artifacts)
+        .flat_map(docket_pipeline::SourceSession::all_raw_artifacts)
         .count();
     if (session.updated_at.is_empty() || session.source == "t3" || known.is_linked(&linked.case_id))
         && same_payload(index, &linked)?

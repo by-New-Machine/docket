@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/docket-spec",
   "crates/docket-redact",
+  "crates/docket-pipeline",
   "crates/docket-adapters",
   "crates/docket-vault",
   "crates/docket-index",
@@ -66,6 +67,7 @@ zstd = "0.14"
 
 docket-spec = { version = "0.4.1", path = "crates/docket-spec" }
 docket-redact = { version = "0.4.1", path = "crates/docket-redact" }
+docket-pipeline = { version = "0.4.1", path = "crates/docket-pipeline" }
 docket-adapters = { version = "0.4.1", path = "crates/docket-adapters" }
 docket-vault = { version = "0.4.1", path = "crates/docket-vault" }
 docket-index = { version = "0.4.1", path = "crates/docket-index" }

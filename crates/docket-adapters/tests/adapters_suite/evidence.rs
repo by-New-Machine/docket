@@ -1,7 +1,8 @@
 use super::{TestResult, sample_session, tool_event};
-use docket_adapters::{
-    CodexAdapter, OpenCodeAdapter, RawAdapterEvent, SourceAdapter, SourceSession, StageOptions,
-    StagedCase, T3Adapter, link_sessions, stage_case,
+use docket_adapters::{CodexAdapter, OpenCodeAdapter, T3Adapter};
+use docket_pipeline::{
+    RawAdapterEvent, SourceAdapter, SourceSession, StageOptions, StagedCase, link_sessions,
+    stage_case,
 };
 use docket_redact::RedactionEngine;
 use docket_spec::{Actor, EventType, LinkConfidence, RevisionNumber};
@@ -119,7 +120,7 @@ fn t3_offloaded_output_keeps_explicit_check_failure() -> TestResult {
     let checks = staged.card.evidence.ok_or("no observation")?.checks;
     assert_eq!((checks.passed, checks.failed, checks.retries), (1, 1, 1));
     assert_eq!(checks.last_result, Some(docket_spec::CheckResult::Failed));
-    let mut legacy = docket_adapters::CheckObserver::default();
+    let mut legacy = docket_pipeline::CheckObserver::default();
     for event in &staged.events {
         legacy.observe_legacy(event);
     }
@@ -622,7 +623,7 @@ fn listing_building_or_hiding_the_command_in_an_array_is_not_a_test() -> TestRes
 
 #[test]
 fn legacy_native_exit_values_have_no_reliable_origin() -> TestResult {
-    use docket_adapters::CheckObserver;
+    use docket_pipeline::CheckObserver;
     use docket_spec::OutcomeOrigin;
     let mut staged = stage(vec![call("c", "cargo test"), result("r", "c", 0)])?;
     for source in [

@@ -4,7 +4,7 @@ use docket_spec::{Actor, EventType};
 use serde_json::Value;
 
 use super::{SOURCE, non_blank, replay::Conversation};
-use crate::RawAdapterEvent;
+use docket_pipeline::RawAdapterEvent;
 
 fn field<'a>(object: &'a Value, key: &str) -> Option<&'a str> {
     object.get(key).and_then(non_blank)

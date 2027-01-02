@@ -10,9 +10,9 @@ use docket_spec::{OutcomeOrigin, SafeFilename};
 
 use self::events::{SessionMetaFromEvents, load_events_file, scan_events_meta};
 use self::workspace::WorkspaceMeta;
-use crate::hash::{safe_id_part, truncate_chars};
-use crate::jsonl_stream::{compare_timestamps, newer_timestamp, valid_native_id};
-use crate::{
+use docket_pipeline::hash::{safe_id_part, truncate_chars};
+use docket_pipeline::jsonl_stream::{compare_timestamps, newer_timestamp, valid_native_id};
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawArtifactPayload, RolloutLimits, SourceAdapter,
     SourceSession, has_unsafe_repo_path, normalize_repo_id, outcome_from_events,
 };
@@ -179,7 +179,10 @@ fn resolve_metadata(
         ws.and_then(|w| w.host_type.as_deref())
             .or(ev.host_type.as_deref()),
     )
-    .or_else(|| cwd.as_deref().and_then(crate::infer_repo_id_from_cwd));
+    .or_else(|| {
+        cwd.as_deref()
+            .and_then(docket_pipeline::infer_repo_id_from_cwd)
+    });
     let created_at = ev
         .created_at
         .as_deref()

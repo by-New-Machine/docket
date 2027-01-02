@@ -2,8 +2,9 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
-use docket_adapters::{
-    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, SourceAdapter, ZedAdapter, hash::sha256_digest,
+use docket_adapters::ZedAdapter;
+use docket_pipeline::{
+    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, SourceAdapter, hash::sha256_digest,
 };
 use docket_spec::{Actor, EventType};
 use proptest::prelude::*;

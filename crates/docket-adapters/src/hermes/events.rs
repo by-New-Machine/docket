@@ -4,7 +4,7 @@ use docket_spec::{Actor, CheckBasis, EventType, OutcomeOrigin};
 use serde_json::{Map, Value};
 
 use super::{HermesMessageRow, HermesSessionRow, LoadedHermes, SOURCE, non_empty};
-use crate::{
+use docket_pipeline::{
     AdapterError, DEFAULT_MAX_EXTRACTED_EVENTS_BYTES, RawAdapterEvent, numeric_exit_code,
     outcome_from_events,
 };
@@ -66,7 +66,7 @@ fn parse_tool_calls(raw: &str, msg_id: i64) -> Vec<ParsedToolCall> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let ambiguous = !crate::unique_keys::unambiguous(trimmed.as_bytes());
+    let ambiguous = !docket_pipeline::unique_keys::unambiguous(trimmed.as_bytes());
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
         return Vec::new();
     };
@@ -169,7 +169,7 @@ fn inspect_tool_result_content(content: &str) -> (EventType, Option<i32>, CheckB
     if trimmed.starts_with('{')
         && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
     {
-        if !crate::unique_keys::unambiguous(trimmed.as_bytes()) {
+        if !docket_pipeline::unique_keys::unambiguous(trimmed.as_bytes()) {
             return (EventType::ToolResult, None, CheckBasis::Ambiguous);
         }
         return inspect_tool_result_obj(&obj);

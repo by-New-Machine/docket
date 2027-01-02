@@ -1,7 +1,7 @@
 use super::{LoadCaseError, SourcePaths, T3Adapter, load_linked_case, merge_repo_policies};
 use docket_spec::{ArchivePolicy, DataRights, Sensitivity};
 
-fn linked_fixture() -> Result<docket_adapters::LinkedCase, String> {
+fn linked_fixture() -> Result<docket_pipeline::LinkedCase, String> {
     let inputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/t3-codex-basic/inputs");
     let source = T3Adapter::new(inputs.join("t3/statev2.sqlite"));
@@ -134,9 +134,9 @@ async fn ratchet_between_collection_staging_and_publication_preserves_vault_only
     use super::{record_staged, stage_case};
     use crate::commands::{export_cmd, revision::cmd_upload_and_verify};
     use crate::paths::{VaultPaths, ensure_vault_initialized};
-    use docket_adapters::StageOptions;
     use docket_export::ExportError;
     use docket_index::{EventSearchQuery, IndexReader, IndexWriter, SearchQuery, SqliteIndex};
+    use docket_pipeline::StageOptions;
     use docket_spec::{Classification, RevisionNumber};
 
     let temp = tempfile::TempDir::new()?;

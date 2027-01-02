@@ -1,6 +1,6 @@
 use bytes::Bytes;
-use docket_adapters::{CheckObserver, CompiledPolicyRules, with_readonly_sqlite_snapshot};
 use docket_index::{EvidenceRevision, ReadOnlySqliteIndex};
+use docket_pipeline::{CheckObserver, CompiledPolicyRules, with_readonly_sqlite_snapshot};
 use docket_spec::{
     ArchivePolicy, Blake3Digest, CaseCard, CaseEvidence, DataRights, EventSpan, OutcomeOrigin,
 };

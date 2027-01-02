@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::Path;
 
-use docket_adapters::{
-    AdapterError, PiAdapter, RawArtifactData, RolloutLimits, SourceAdapter, SourceSession,
-    StageOptions, StagedCase, hash::sha256_digest, link_sessions, stage_case,
+use docket_adapters::PiAdapter;
+use docket_pipeline::{
+    AdapterError, RawArtifactData, RolloutLimits, SourceAdapter, SourceSession, StageOptions,
+    StagedCase, hash::sha256_digest, link_sessions, stage_case,
 };
 use docket_redact::RedactionEngine;
 use docket_spec::{Actor, CheckBasis, CheckResult, EventType, LinkConfidence, RevisionNumber};

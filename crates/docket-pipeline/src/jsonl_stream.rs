@@ -22,7 +22,8 @@ fn is_windows_reserved_name(id: &str) -> bool {
         )
 }
 
-pub(crate) fn valid_native_id(id: &str) -> bool {
+#[must_use]
+pub fn valid_native_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 255
         && id.trim() == id
@@ -35,7 +36,8 @@ pub(crate) fn valid_native_id(id: &str) -> bool {
         && SafeFilename::parse(id).is_ok()
 }
 
-pub(crate) fn event_memory_bytes(event: &RawAdapterEvent) -> u64 {
+#[must_use]
+pub fn event_memory_bytes(event: &RawAdapterEvent) -> u64 {
     let heap = event
         .span_id
         .len()
@@ -48,7 +50,8 @@ pub(crate) fn event_memory_bytes(event: &RawAdapterEvent) -> u64 {
     std::mem::size_of::<RawAdapterEvent>().saturating_add(heap) as u64
 }
 
-pub(crate) fn newer_timestamp(primary: Option<&str>, fallback: Option<&str>) -> String {
+#[must_use]
+pub fn newer_timestamp(primary: Option<&str>, fallback: Option<&str>) -> String {
     let a = primary.map(str::trim).filter(|s| !s.is_empty());
     let b = fallback.map(str::trim).filter(|s| !s.is_empty());
     match (a, b) {
@@ -63,7 +66,8 @@ pub(crate) fn newer_timestamp(primary: Option<&str>, fallback: Option<&str>) -> 
     }
 }
 
-pub(crate) fn compare_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
+#[must_use]
+pub fn compare_timestamps(a: &str, b: &str) -> std::cmp::Ordering {
     match (parse_iso_epoch_ms(a), parse_iso_epoch_ms(b)) {
         (Some(ma), Some(mb)) => ma.cmp(&mb).then_with(|| a.cmp(b)),
         (Some(_), None) => std::cmp::Ordering::Greater,
@@ -277,7 +281,7 @@ fn stream_lines(
 }
 
 /// Streams a regular JSONL file line-by-line while capturing chunked raw bytes and SHA-256.
-pub(crate) fn load_jsonl_stream(
+pub fn load_jsonl_stream(
     path: &Path,
     limits: RolloutLimits,
     label: &str,
@@ -308,7 +312,7 @@ pub(crate) fn load_jsonl_stream(
 }
 
 /// Streams a regular JSONL file line-by-line without buffering raw bytes (for discovery).
-pub(crate) fn scan_jsonl_stream(
+pub fn scan_jsonl_stream(
     path: &Path,
     limits: RolloutLimits,
     label: &str,

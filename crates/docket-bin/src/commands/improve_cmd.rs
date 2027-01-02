@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
-use docket_adapters::CompiledPolicyRules;
 use docket_export::verified_evidence_manifest;
 use docket_improve::{
     CardProposalEngine, HoldoutConfig, ImproveError, ImproveFilter, ModelCatalog, ProposalEngine,
@@ -13,6 +12,7 @@ use docket_index::{
     EvidenceRevision, IndexError, IndexReader, ReadOnlySqliteIndex, SearchableCardRecord,
     SearchableCardSource, SqliteIndex,
 };
+use docket_pipeline::CompiledPolicyRules;
 use docket_spec::{
     ArchivePolicy, Blake3Digest, CaseCard, CaseId, Classification, DataRights, EventSpan,
     RevisionNumber, SafeRelPath,

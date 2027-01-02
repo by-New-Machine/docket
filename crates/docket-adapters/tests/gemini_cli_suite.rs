@@ -2,9 +2,10 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use docket_adapters::{
-    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, GeminiCliAdapter, SourceAdapter, SourceSession,
-    StageOptions, hash::sha256_digest, link_sessions, stage_case,
+use docket_adapters::GeminiCliAdapter;
+use docket_pipeline::{
+    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, SourceAdapter, SourceSession, StageOptions,
+    hash::sha256_digest, link_sessions, stage_case,
 };
 use docket_redact::RedactionEngine;
 use docket_spec::{Actor, EventType, LinkConfidence, RevisionNumber};

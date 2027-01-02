@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::T3ProjectRow;
-use crate::git_origin::{OriginLookup, lookup_repo_id_from_cwd};
+use docket_pipeline::git_origin::{OriginLookup, lookup_repo_id_from_cwd};
 
 pub(super) fn repo_id(project: T3ProjectRow) -> Option<String> {
     match lookup_repo_id_from_cwd(Path::new(&project.workspace_root)) {
