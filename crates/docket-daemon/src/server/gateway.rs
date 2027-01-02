@@ -376,6 +376,37 @@ impl ReloadingIndex {
         sweep_vault_only_cache(&self.cache, &index)
     }
 
+    #[cfg(unix)]
+    fn open_with_swap_retry(
+        &self,
+        stamp: &FileStamp,
+        generation: u64,
+        should_sweep: bool,
+    ) -> Result<PooledReader, IndexError> {
+        let mut generation = generation;
+        let mut should_sweep = should_sweep;
+        let fresh = match PooledReader::open(&self.path, stamp, generation) {
+            Ok(reader) => reader,
+            Err(err) => {
+                let next = FileStamp::read(&self.path)?;
+                if next.dev_ino() == stamp.dev_ino() {
+                    let _ = self.invalidate_pool(generation, stamp.dev_ino());
+                    let _ = self.sweep_current();
+                    return Err(err);
+                }
+                self.reject_old_journals()?;
+                generation = self.invalidate_pool(generation, next.dev_ino())?;
+                should_sweep = true;
+                PooledReader::open(&self.path, &next, generation)?
+            }
+        };
+        if should_sweep {
+            sweep_vault_only_cache(&self.cache, &fresh.index)?;
+            self.mark_swept(generation, fresh.stamp.clone())?;
+        }
+        Ok(fresh)
+    }
+
     fn read<T>(
         &self,
         query: impl Fn(&ReadOnlySqliteIndex) -> Result<T, IndexError>,
@@ -389,10 +420,10 @@ impl ReloadingIndex {
                 swept_stamp,
             } = self.checkout()?;
             let stamp = FileStamp::read(&self.path)?;
-            let needs_reopen = match lease.reader.as_ref() {
-                Some(reader) => reader.stamp != stamp,
-                None => true,
-            };
+            let needs_reopen = lease
+                .reader
+                .as_ref()
+                .is_none_or(|reader| reader.stamp != stamp);
             if needs_reopen {
                 let had_stale_reader = lease.reader.is_some();
                 let prev_dev_ino = lease
@@ -407,11 +438,7 @@ impl ReloadingIndex {
                 if had_stale_reader || stamp.dev_ino() != last_dev_ino {
                     generation = self.invalidate_pool(generation, stamp.dev_ino())?;
                 }
-                let fresh = PooledReader::open(&self.path, &stamp, generation)?;
-                if should_sweep {
-                    sweep_vault_only_cache(&self.cache, &fresh.index)?;
-                    self.mark_swept(generation, fresh.stamp.clone())?;
-                }
+                let fresh = self.open_with_swap_retry(&stamp, generation, should_sweep)?;
                 lease.reader = Some(fresh);
             } else if swept_stamp.as_ref() != Some(&stamp)
                 && let Some(reader) = lease.reader.as_ref()
