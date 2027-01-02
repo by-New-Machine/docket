@@ -196,6 +196,12 @@ pub trait SanitizedVaultReader: Send + Sync {
         revision: RevisionNumber,
     ) -> BoxFuture<'a, Result<Bytes, VaultError>>;
 
+    fn get_proof<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> BoxFuture<'a, Result<Bytes, VaultError>>;
+
     fn list_refs<'a>(
         &'a self,
         case_id: Option<&'a CaseId>,

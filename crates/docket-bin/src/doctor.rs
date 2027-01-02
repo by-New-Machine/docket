@@ -10,7 +10,7 @@ use docket_vault_raw::AgeRawKeyRing;
 use serde::Serialize;
 
 use crate::backend::Backend;
-use crate::commands::SourcePaths;
+use crate::commands::{SourcePaths, count_orphaned_staging_dirs};
 use crate::paths::VaultPaths;
 
 /// Outcome of a single health check.
@@ -380,6 +380,36 @@ fn check_policy(paths: &VaultPaths) -> Result<String, String> {
     Ok("valid policy.toml".into())
 }
 
+fn check_staging_orphans(paths: &VaultPaths, ready: bool) -> DoctorCheck {
+    if !ready {
+        return DoctorCheck::new(
+            "staging_orphans",
+            CheckStatus::Skip,
+            "skipped: staging_dir or sqlite_index check failed",
+        );
+    }
+    let idx = match SqliteIndex::open_readonly(&paths.index_db) {
+        Ok(idx) => idx,
+        Err(e) => return DoctorCheck::new("staging_orphans", CheckStatus::Fail, e.to_string()),
+    };
+    match count_orphaned_staging_dirs(paths, &idx) {
+        Ok(0) => DoctorCheck::new(
+            "staging_orphans",
+            CheckStatus::Pass,
+            "0 orphaned staging directories",
+        ),
+        Ok(n) => DoctorCheck::new(
+            "staging_orphans",
+            CheckStatus::Fail,
+            format!(
+                "{n} orphaned plaintext staging director{} absent from index.sqlite",
+                if n == 1 { "y" } else { "ies" }
+            ),
+        ),
+        Err(e) => DoctorCheck::new("staging_orphans", CheckStatus::Fail, e),
+    }
+}
+
 /// Check the archive and list available adapters without opening native sessions.
 pub async fn run_doctor(paths: &VaultPaths) -> DoctorReport {
     run_with_sources(paths, &SourcePaths::default()).await
@@ -398,10 +428,13 @@ pub(crate) async fn run_with_sources(paths: &VaultPaths, inputs: &SourcePaths) -
     let ready = home.ok && keys.ok && vault.ok && sanitized.ok && raw.ok;
     let index = check_private_file_stat("index_db_perms", &paths.index_db, "ok");
     let (sqlite, archive_classification) = check_sqlite_index(paths, index.ok && home.ok);
+    let staging_dir_check = check_dir_private("staging_dir", &paths.staging_dir);
+    let staging_orphans = check_staging_orphans(paths, staging_dir_check.ok && sqlite.ok);
     let checks = vec![
         home,
         keys,
-        check_dir_private("staging_dir", &paths.staging_dir),
+        staging_dir_check,
+        staging_orphans,
         vault,
         check_dir_private("cache_dir", &paths.cache_dir),
         index,

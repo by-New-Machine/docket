@@ -367,6 +367,64 @@ pub(super) fn staged_case_ids(paths: &VaultPaths) -> CommandResult<BTreeSet<Stri
     Ok(ids)
 }
 
+/// Counts staging entries under `staging/cases` that have no corresponding indexed revision.
+///
+/// Refuses symlinks or non-directory case entries so tampered staging trees fail closed.
+pub(crate) fn count_orphaned_staging_dirs(
+    paths: &VaultPaths,
+    index: &ReadOnlySqliteIndex,
+) -> Result<usize, String> {
+    let Some(cases_root) = directory(&paths.staging_dir.join("cases")).map_err(|(_, m)| m)? else {
+        return Ok(0);
+    };
+    let indexed: BTreeSet<(String, String)> = index
+        .list_all_revisions()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|row| {
+            (
+                row.case_id.as_str().to_ascii_lowercase(),
+                format!("rev-{}", row.revision.get()),
+            )
+        })
+        .collect();
+    let mut orphans = 0usize;
+    for case_entry in fs::read_dir(&cases_root).map_err(|e| e.to_string())? {
+        let case_entry = case_entry.map_err(|e| e.to_string())?;
+        let file_type = case_entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            return Err("refusing symlink or non-directory entry in staging/cases".to_owned());
+        }
+        let Some(case_dir) = directory(&case_entry.path()).map_err(|(_, m)| m)? else {
+            continue;
+        };
+        let case_key = case_entry
+            .file_name()
+            .to_str()
+            .map_or_default(str::to_ascii_lowercase);
+        let mut saw_child = false;
+        for rev_entry in fs::read_dir(&case_dir).map_err(|e| e.to_string())? {
+            saw_child = true;
+            let rev_entry = rev_entry.map_err(|e| e.to_string())?;
+            let rev_type = rev_entry.file_type().map_err(|e| e.to_string())?;
+            if rev_type.is_symlink() {
+                return Err("refusing symlink entry in staging/cases".to_owned());
+            }
+            let rev_key = rev_entry
+                .file_name()
+                .to_str()
+                .map_or_default(str::to_ascii_lowercase);
+            if !rev_type.is_dir() || !indexed.contains(&(case_key.clone(), rev_key)) {
+                orphans += 1;
+            }
+        }
+        if !saw_child {
+            orphans += 1;
+        }
+    }
+    Ok(orphans)
+}
+
 pub(super) fn purge(paths: &VaultPaths, case: Option<String>, as_json: bool) -> CommandResult {
     let id = case
         .map(CaseId::parse)

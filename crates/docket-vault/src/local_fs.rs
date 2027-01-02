@@ -428,6 +428,14 @@ impl SanitizedVaultReader for FsRoot {
         Box::pin(async move { Ok(self.read_entry(Entry::Ref(case_id, revision))?) })
     }
 
+    fn get_proof<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
+        Box::pin(async move { Ok(self.read_entry(Entry::Proof(case_id, revision))?) })
+    }
+
     fn list_refs<'a>(
         &'a self,
         case_id: Option<&'a CaseId>,

@@ -322,3 +322,25 @@ async fn racing_replications_keep_metadata_and_ref_from_the_same_vault() -> Test
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn replicates_primary_proof_with_readback_verification() -> TestResult {
+    let source = Seed::new().await?;
+    let id = source.manifest.case_id();
+    let rev = source.manifest.revision();
+    let proof = Bytes::from_static(
+        br#"{"case_id":"2026-12-03_t3_c7407531","revision":1,"snapshot_id":"0123456789abcdef","verified_files":3,"verified_at":"2026-12-03T12:00:00Z"}"#,
+    );
+    source.primary.put_proof(id, rev, proof.clone()).await?;
+
+    let secondary = Observed::new("replica")?;
+    let outcome = source.replicate(&secondary).await?;
+    assert_eq!(outcome.report.verified_objects, 3);
+    assert_eq!(secondary.store.get_proof(id, rev).await?, proof);
+
+    // Repeating replication reuses the already-verified proof on secondary.
+    let second = source.replicate(&secondary).await?;
+    assert_eq!(second.report.replicated_objects, 0);
+    assert_eq!(secondary.store.get_proof(id, rev).await?, proof);
+    Ok(())
+}

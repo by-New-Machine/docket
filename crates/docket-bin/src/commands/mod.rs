@@ -3,6 +3,7 @@ mod discover_cmd;
 mod evidence_cmd;
 mod export_cmd;
 mod improve_cmd;
+mod index_cmd;
 mod query_cmd;
 mod replicate_cmd;
 mod revision;
@@ -29,6 +30,7 @@ pub use self::discover_cmd::{DiscoverArgs, Source, SourcePaths};
 pub use self::evidence_cmd::{EvidenceArgs, EvidenceCommand};
 pub use self::export_cmd::{CliExportFormat, CliExportSplit, ExportArgs};
 pub use self::improve_cmd::{ImproveArgs, ImproveCommand};
+pub use self::index_cmd::{IndexArgs, IndexCommand};
 pub use self::query_cmd::{ReadArgs, SearchArgs};
 use self::query_cmd::{cmd_gc, cmd_list, cmd_read, cmd_search, cmd_status};
 pub use self::replicate_cmd::{ReplicateArgs, SecondaryArgs};
@@ -40,6 +42,7 @@ use crate::paths::{VaultPaths, initialize};
 use crate::tui::run_interactive_tui;
 pub(crate) use discover_cmd::adapter_error;
 pub(crate) use evidence_cmd::checked_recent_links;
+pub(crate) use staging::count_orphaned_staging_dirs;
 
 /// Archive coding sessions, verify encrypted backups and search sanitized cases.
 #[derive(Debug, Parser)]
@@ -166,6 +169,8 @@ pub enum Command {
         #[arg(long, value_name = "ID")]
         case_id: Option<String>,
     },
+    /// Rebuild the derived SQLite search index from encrypted CAS.
+    Index(IndexArgs),
     /// List recent cases, masking vault-only metadata by default.
     #[command(alias = "ls")]
     List {
@@ -346,6 +351,7 @@ async fn execute(paths: &VaultPaths, command: Command, as_json: bool) -> Command
         } => cmd_upload_and_verify(paths, &case_id, revision, purge_staging, as_json).await,
         Command::Scrub { case_id, revision } => cmd_scrub(paths, &case_id, revision, as_json).await,
         Command::PurgeStaging { case_id } => staging::purge(paths, case_id, as_json),
+        Command::Index(args) => index_cmd::run(paths, args, as_json).await,
         Command::Search(args) => cmd_search(paths, args, as_json),
         Command::Read(args) => cmd_read(paths, &args, as_json).await,
         Command::Export(args) => export_cmd::run(paths, args, as_json).await,

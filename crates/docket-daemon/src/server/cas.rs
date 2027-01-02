@@ -4,7 +4,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{any, get, post, put},
+    routing::{any, get, post},
 };
 use bytes::Bytes;
 use docket_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
@@ -33,7 +33,10 @@ pub(super) fn routes() -> Router<Shared> {
         )
         .route("/v1/refs/{case_id}/{revision}", get(get_ref).put(put_ref))
         .route("/v1/refs", get(list_refs))
-        .route("/v1/proofs/{case_id}/{revision}", put(put_proof))
+        .route(
+            "/v1/proofs/{case_id}/{revision}",
+            get(get_proof).put(put_proof),
+        )
         .route("/v1/replicate/{case_id}/{revision}", post(replicate))
         .route("/v1/{*unknown}", any(|| async { StatusCode::NOT_FOUND }))
         .route(
@@ -164,6 +167,14 @@ async fn put_ref(
 
 async fn list_refs(State(state): State<Shared>) -> Result<Json<Vec<RefKey>>, DaemonError> {
     state.run(OpaqueCasStore::list_refs).await.map(Json)
+}
+
+async fn get_proof(
+    State(state): State<Shared>,
+    Path((id, rev)): RevisionPath,
+) -> Result<Response, DaemonError> {
+    let bytes = state.run(move |s| s.get_proof(&id, rev)).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
 async fn put_proof(

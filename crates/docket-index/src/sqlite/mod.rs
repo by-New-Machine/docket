@@ -1,6 +1,7 @@
 mod evidence;
 mod fts;
 mod reader;
+mod rebuild;
 mod writer;
 
 use std::fs;
@@ -21,6 +22,9 @@ pub use evidence::EvidenceRevision;
 pub use reader::{
     ArchiveClassificationStats, IndexStats, IndexedArtifactRecord, IndexedRevisionSummary,
     LatestArtifactWatermark,
+};
+pub use rebuild::{
+    RebuiltCasePolicy, RebuiltRevisionInput, RebuiltVerification, build_sanitized_excerpt,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

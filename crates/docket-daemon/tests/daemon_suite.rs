@@ -299,7 +299,42 @@ async fn proofs_are_bounded_json_independent_of_the_object_limit() -> Result {
         fs::read(docket_spec::join_rel_components(&cfg.vault_dir, &file))?.len(),
         64 * 1024
     );
+    let fetched = server.request("GET", &path, b"").await?;
+    assert_eq!(fetched.status, 200);
+    assert_eq!(fetched.body.len(), 64 * 1024);
+    assert!(
+        fetched
+            .headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+    let missing = server
+        .request("GET", &format!("/v1/proofs/{CASE}/2"), b"")
+        .await?;
+    assert_eq!(missing.status, 404);
+    let unauth = server.send("GET", &path, "", b"").await?;
+    assert_eq!(unauth.status, 401);
     assert_eq!(server.request("PUT", &path, b"{}").await?.status, 204);
+    let updated = server.request("GET", &path, b"").await?;
+    assert_eq!(updated.status, 200);
+    assert_eq!(updated.body, b"{}");
+
+    // Scoped MCP read token must be forbidden from GET /v1/proofs.
+    let mut scoped_cfg = config(&tmp)?;
+    scoped_cfg.auth = docket_daemon::DaemonAuthMode::Scoped {
+        write: Some(TOKEN.into()),
+        mcp_read: Some("mcp-read-token-0123456789abcdef0123456789abcdef".into()),
+    };
+    let scoped_server = Server::start(&scoped_cfg).await?;
+    let forbidden = scoped_server
+        .send(
+            "GET",
+            &path,
+            "Authorization: Bearer mcp-read-token-0123456789abcdef0123456789abcdef\r\n",
+            b"",
+        )
+        .await?;
+    assert_eq!(forbidden.status, 403);
     Ok(())
 }
 

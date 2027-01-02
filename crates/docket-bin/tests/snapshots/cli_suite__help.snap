@@ -15,6 +15,7 @@ Commands:
   scrub              Check both key domains against a stored manifest
   replicate          Copy verified ciphertext to a separate vault and check it
   purge-staging      Remove verified staging copies while keeping native sessions
+  index              Rebuild the derived SQLite search index from encrypted CAS
   list               List recent cases, masking vault-only metadata by default
   search             Search sanitized cases in the local full-text index
   read               Read a framed card, outline, event page or text blob

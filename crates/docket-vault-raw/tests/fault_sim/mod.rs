@@ -123,6 +123,13 @@ impl<B: VaultBackend> SanitizedVaultReader for FaultInjectingVault<B> {
             Ok(damage(self.store.get_ref(id, rev).await?, fault))
         })
     }
+    fn get_proof<'a>(
+        &'a self,
+        id: &'a CaseId,
+        rev: RevisionNumber,
+    ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
+        self.store.get_proof(id, rev)
+    }
     fn list_refs<'a>(
         &'a self,
         case: Option<&'a CaseId>,

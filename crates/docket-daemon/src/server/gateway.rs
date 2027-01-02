@@ -168,7 +168,7 @@ impl ReloadingIndex {
 
     fn read<T>(
         &self,
-        query: impl FnOnce(&ReadOnlySqliteIndex) -> Result<T, IndexError>,
+        query: impl Fn(&ReadOnlySqliteIndex) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
         #[cfg(unix)]
         {
@@ -184,8 +184,20 @@ impl ReloadingIndex {
                 *current = Snapshot::open(&self.path, &stamp)?;
             }
             let value = query(&current.index)?;
+            if current.stamp.verify(&self.path).is_ok() {
+                return Ok(value);
+            }
+            // Retry once only if the index was cleanly replaced by a standalone snapshot
+            // (new inode with zero non-empty WAL/journal sidecars).
+            let next = FileStamp::read(&self.path)?;
+            if next.dev_ino() == current.stamp.dev_ino() {
+                return Err(IndexError::Storage("index changed during read".into()));
+            }
+            self.reject_old_journals()?;
+            *current = Snapshot::open(&self.path, &next)?;
+            let retried = query(&current.index)?;
             current.stamp.verify(&self.path)?;
-            Ok(value)
+            Ok(retried)
         }
         #[cfg(not(unix))]
         {
@@ -193,13 +205,26 @@ impl ReloadingIndex {
                 .guard
                 .lock()
                 .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
-            let stamp = FileStamp::read(&self.path)?;
-            let index = ReadOnlySqliteIndex::open(&self.path)?;
-            stamp.verify(&self.path)?;
-            let value = query(&index)?;
-            drop(index);
-            stamp.verify(&self.path)?;
-            Ok(value)
+            for attempt in 0..2 {
+                let stamp = FileStamp::read(&self.path)?;
+                let index = ReadOnlySqliteIndex::open(&self.path)?;
+                if stamp.verify(&self.path).is_err() {
+                    if attempt == 0 && FileStamp::read(&self.path)?.wal.is_none() {
+                        continue;
+                    }
+                    return Err(IndexError::Storage("index changed during read".into()));
+                }
+                let value = query(&index)?;
+                drop(index);
+                if stamp.verify(&self.path).is_ok() {
+                    return Ok(value);
+                }
+                if attempt == 0 && FileStamp::read(&self.path)?.wal.is_none() {
+                    continue;
+                }
+                return Err(IndexError::Storage("index changed during read".into()));
+            }
+            Err(IndexError::Storage("index changed during read".into()))
         }
     }
 
@@ -330,11 +355,30 @@ impl ServerHandler for Gateway {
         let runtime = Handle::current();
         self.jobs
             .run(move || {
-                let path = &gateway.reader.index().path;
+                let index = gateway.reader.index();
+                let path = &index.path;
                 let stamp = FileStamp::read(path).map_err(|_| read_error())?;
-                let result = runtime.block_on(gateway.server().call_tool(request, context))?;
-                stamp.verify(path).map_err(|_| read_error())?;
-                Ok(result)
+                let result = runtime
+                    .block_on(gateway.server().call_tool(request.clone(), context.clone()))?;
+                if stamp.verify(path).is_ok() {
+                    return Ok(result);
+                }
+                let next = FileStamp::read(path).map_err(|_| read_error())?;
+                #[cfg(unix)]
+                {
+                    if next.dev_ino() == stamp.dev_ino() || index.reject_old_journals().is_err() {
+                        return Err(read_error());
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if next.wal.is_some() {
+                        return Err(read_error());
+                    }
+                }
+                let retried = runtime.block_on(gateway.server().call_tool(request, context))?;
+                next.verify(path).map_err(|_| read_error())?;
+                Ok(retried)
             })
             .await
             .map_err(|_| read_error())?
@@ -409,6 +453,49 @@ mod tests {
         let wal = sidecar_path(&index, "-wal");
         std::os::unix::fs::symlink(&target, &wal)?;
         assert!(FileStamp::read(&index).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reloading_index_retries_once_on_clean_standalone_inode_swap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::ReloadingIndex;
+        use docket_index::SqliteIndex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = TempDir::new()?;
+        let index_path = dir.path().join("index.sqlite");
+        let replacement = dir.path().join("replacement.sqlite");
+        SqliteIndex::open(&index_path)?.finalize_standalone()?;
+        SqliteIndex::open(&replacement)?.finalize_standalone()?;
+
+        let reloading = ReloadingIndex::new(&index_path)?;
+        let calls = AtomicUsize::new(0);
+        let stats = reloading.read(|idx| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                fs::rename(&replacement, &index_path)?;
+            }
+            idx.stats()
+        })?;
+        assert_eq!(stats.total_cases, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // A dirty non-empty WAL sidecar accompanying an inode swap must still fail closed.
+        let replacement2 = dir.path().join("replacement2.sqlite");
+        SqliteIndex::open(&replacement2)?.finalize_standalone()?;
+        let calls2 = AtomicUsize::new(0);
+        let err = reloading.read(|idx| {
+            let n = calls2.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                fs::rename(&replacement2, &index_path)?;
+                fs::write(sidecar_path(&index_path, "-wal"), b"dirty-wal-frame")?;
+            }
+            idx.stats()
+        });
+        assert!(err.is_err());
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

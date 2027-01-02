@@ -490,13 +490,7 @@ fn record_staged(
         &docket_spec::SafeRelPath::parse("manifest.json").map_err(failure)?,
     )?;
     let manifest_sha256 = sha256_digest(&manifest_bytes).map_err(|e| (1, e.to_string()))?;
-    let excerpt = staged
-        .events
-        .iter()
-        .take(12)
-        .map(|e| e.content.chars().take(240).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let excerpt = docket_index::build_sanitized_excerpt(&staged.events);
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let primary = linked
         .sessions

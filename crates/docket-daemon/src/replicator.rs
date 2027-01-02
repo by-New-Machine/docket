@@ -76,7 +76,7 @@ pub(crate) async fn replicate(
         {
             return Err(DaemonError::Verification);
         }
-        for directory in ["objects", "refs"] {
+        for directory in ["objects", "refs", "proofs"] {
             if let Ok(meta) = secondary.root().join(directory).symlink_metadata()
                 && !meta.is_dir()
             {

@@ -47,6 +47,10 @@ impl SanitizedVaultReader for Backend {
         self.0.get_ref(id, rev)
     }
 
+    fn get_proof<'a>(&'a self, id: &'a CaseId, rev: RevisionNumber) -> Request<'a, Bytes> {
+        self.0.get_proof(id, rev)
+    }
+
     fn list_refs<'a>(&'a self, id: Option<&'a CaseId>) -> Request<'a, Vec<RefKey>> {
         self.0.list_refs(id)
     }
