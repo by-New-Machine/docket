@@ -9,7 +9,7 @@ use crate::revision::{RevisionObject, revision_objects};
 use crate::store::MAX_CIPHERTEXT_BYTES;
 use crate::{BoxFuture, SanitizedKeyRing, VaultBackend, VaultError, VaultMeta};
 
-const REPLICATION_OBJECT_CONCURRENCY: usize = 8;
+const REPLICATION_OBJECT_CONCURRENCY: usize = 4;
 
 /// Counts manifest paths. Aliases of the same domain and digest share one verified copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,15 +244,31 @@ where
     )
     .await?;
     let expected = Ciphertext::identify(&bytes)?;
-    if existing_len == Some(expected.len) {
+    let bytes = if existing_len == Some(expected.len) {
+        // Drop the primary ciphertext before reading secondary so deduplication never holds
+        // two full ciphertext buffers in memory simultaneously.
+        drop(bytes);
         match secondary.get_object(domain, digest).await {
             Ok(existing) if expected.verify(&existing).is_ok() => return Ok(false),
-            Ok(_) | Err(VaultError::NotFound(_)) => {}
+            Ok(existing) => {
+                drop(existing);
+                let reloaded = primary.get_object(domain, digest).await?;
+                expected.verify(&reloaded)?;
+                reloaded
+            }
+            Err(VaultError::NotFound(_)) => {
+                let reloaded = primary.get_object(domain, digest).await?;
+                expected.verify(&reloaded)?;
+                reloaded
+            }
             Err(e) => return Err(e),
         }
-    }
+    } else {
+        bytes
+    };
     secondary.put_object(domain, digest, bytes).await?;
-    expected.verify(&secondary.get_object(domain, digest).await?)?;
+    let readback = secondary.get_object(domain, digest).await?;
+    expected.verify(&readback)?;
     Ok(true)
 }
 

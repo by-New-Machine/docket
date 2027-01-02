@@ -360,3 +360,91 @@ fn identity_loader_rejects_symlinks_and_oversized_files_and_fs_existing_does_not
     assert!(!missing_vault.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn memory_vault_list_refs_page_matches_list_refs_across_prefix_inversions() -> TestResult {
+    let mem = OpenDalVault::memory("mem-prefix-pagination")?;
+    let case_ids = [
+        "2026",
+        "2026-01",
+        "2026-01-01_a",
+        "2026-01-01_a-1",
+        "2026-01-01_a.1",
+        "2026-01.b",
+        "2026-01_b",
+        "2026.01",
+    ];
+    let revisions = [1_u32, 2, 10];
+    let payload = Bytes::from_static(b"age-encryption.org/v1\nref");
+
+    for raw_id in case_ids {
+        let case_id = CaseId::parse(raw_id)?;
+        for rev in revisions {
+            mem.put_ref(&case_id, RevisionNumber::new(rev)?, payload.clone())
+                .await?;
+        }
+    }
+
+    let expected = mem.list_refs(None).await?;
+    assert_eq!(expected.len(), case_ids.len() * revisions.len());
+    assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // Zero limit always returns an empty page with no cursor.
+    let zero_page = mem.list_refs_page(None, None, 0).await?;
+    assert_eq!(zero_page.refs, Vec::new());
+    assert!(zero_page.next_cursor.is_none());
+
+    for page_size in [1_usize, 2, 3, 5, 7, 25, 100] {
+        let mut walked = Vec::new();
+        let mut cursor = None;
+        let mut steps = 0_usize;
+        loop {
+            steps += 1;
+            assert!(
+                steps <= expected.len() + 1,
+                "pagination did not terminate for page_size={page_size}"
+            );
+            let page = mem.list_refs_page(None, cursor.as_ref(), page_size).await?;
+            assert!(page.refs.len() <= page_size);
+            if let Some(prev) = cursor.as_ref() {
+                assert!(page.refs.iter().all(|key| key > prev));
+            }
+            if page.next_cursor.is_some() {
+                assert_eq!(page.refs.len(), page_size);
+                assert_eq!(page.next_cursor.as_ref(), page.refs.last());
+            }
+            walked.extend(page.refs);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            walked, expected,
+            "mismatch for page_size={page_size} across tricky prefix case IDs"
+        );
+    }
+
+    // Also verify single-case filtered pagination across numeric revision ordering (1, 2, 10).
+    for target in ["2026-01", "2026-01-01_a"] {
+        let case_id = CaseId::parse(target)?;
+        let expected_case = mem.list_refs(Some(&case_id)).await?;
+        assert_eq!(expected_case.len(), 3);
+        for page_size in [1_usize, 2, 3] {
+            let mut walked = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = mem
+                    .list_refs_page(Some(&case_id), cursor.as_ref(), page_size)
+                    .await?;
+                walked.extend(page.refs);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(walked, expected_case);
+        }
+    }
+    Ok(())
+}

@@ -41,12 +41,14 @@ impl StagedVaultFile {
         self.staged.as_file_mut()
     }
 
-    /// Splits into `(path_guard, file)` so callers converting `File` to an async handle can bind
-    /// `path_guard` before the file (ensuring the file closes before unlink on drop).
+    /// Splits into `(file, path_guard)` matching [`Self::from_parts`] and Rust's tuple drop order:
+    /// `.0` (`File`) closes before `.1` (`StagedVaultPath`) unlinks when stored in a tuple.
+    /// Callers binding them to separate local variables should declare `path_guard` before `file`
+    /// so reverse-order local drops still close the file before unlinking.
     #[must_use]
-    pub fn into_parts(self) -> (StagedVaultPath, File) {
+    pub fn into_parts(self) -> (File, StagedVaultPath) {
         let (file, path) = self.staged.into_parts();
-        (StagedVaultPath { path }, file)
+        (file, StagedVaultPath { path })
     }
 
     #[must_use]
@@ -543,7 +545,7 @@ impl FsRoot {
         Ok(())
     }
 
-    fn list_case_ids(&self) -> io::Result<Vec<CaseId>> {
+    fn list_case_ids(&self, min_case: Option<&CaseId>) -> io::Result<Vec<CaseId>> {
         let _lock = self.lock_dir_shared(Path::new("refs"))?;
         let dir = self.directory(Path::new("refs"), false)?;
         let mut ids = Vec::new();
@@ -556,6 +558,9 @@ impl FsRoot {
                 .file_name()
                 .into_string()
                 .map_err(|_| io::Error::other("invalid case directory"))?;
+            if min_case.is_some_and(|min| name.as_str() < min.as_str()) {
+                continue;
+            }
             let id =
                 CaseId::parse(name).map_err(|_| io::Error::other("invalid case identifier"))?;
             ids.push(id);
@@ -575,7 +580,7 @@ impl FsRoot {
         if let Some(id) = case {
             self.list_case(id, &mut refs)?;
         } else {
-            for id in self.list_case_ids()? {
+            for id in self.list_case_ids(None)? {
                 self.list_case(&id, &mut refs)?;
             }
         }
@@ -601,7 +606,7 @@ impl FsRoot {
             };
             return Ok(paginate_refs(refs, after, limit));
         }
-        let mut ids = match self.list_case_ids() {
+        let mut ids = match self.list_case_ids(after.map(|cursor| &cursor.case_id)) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return Ok(RefPage {
                     refs: Vec::new(),
@@ -613,9 +618,6 @@ impl FsRoot {
         ids.sort_unstable();
         let mut page = Vec::new();
         for id in ids {
-            if after.is_some_and(|cursor| id < cursor.case_id) {
-                continue;
-            }
             let mut case_refs = Vec::new();
             match self.list_case(&id, &mut case_refs) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,

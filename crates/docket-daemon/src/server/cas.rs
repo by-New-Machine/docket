@@ -147,11 +147,12 @@ async fn stream_ciphertext_to_temp(
     let mut header_buf = [0_u8; AGE_HEADER.len()];
     let mut header_len = 0_usize;
     let mut total_len = 0_usize;
-    // Tuple order `(StagedVaultPath, File)` ensures the file closes before unlink on drop.
-    let mut staged: Option<(StagedVaultPath, tokio::fs::File)> = None;
+    // Tuple order `(File, StagedVaultPath)` ensures the file closes before unlink on drop.
+    let mut staged: Option<(tokio::fs::File, StagedVaultPath)> = None;
+    let mut deadline = tokio::time::Instant::now() + state.chunk_idle_timeout;
 
     loop {
-        let next = tokio::time::timeout(state.chunk_idle_timeout, stream.next())
+        let next = tokio::time::timeout_at(deadline, stream.next())
             .await
             .map_err(|_| DaemonError::Timeout)?;
         let Some(chunk) = next else {
@@ -159,8 +160,12 @@ async fn stream_ciphertext_to_temp(
         };
         let chunk = chunk.map_err(|_| DaemonError::Invalid)?;
         if chunk.is_empty() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DaemonError::Timeout);
+            }
             continue;
         }
+        deadline = tokio::time::Instant::now() + state.chunk_idle_timeout;
         let next_total = total_len
             .checked_add(chunk.len())
             .ok_or(DaemonError::TooLarge)?;
@@ -180,14 +185,14 @@ async fn stream_ciphertext_to_temp(
         }
         total_len = next_total;
         if header_len == AGE_HEADER.len() && total_len > AGE_HEADER.len() {
-            let (_, file) = if let Some(pair) = staged.as_mut() {
+            let (file, _) = if let Some(pair) = staged.as_mut() {
                 pair
             } else {
                 let created = state.run(OpaqueCasStore::create_staging_file).await?;
-                let (path, std_file) = created.into_parts();
+                let (std_file, path) = created.into_parts();
                 let mut async_file = tokio::fs::File::from_std(std_file);
                 async_file.write_all(&header_buf).await?;
-                staged.insert((path, async_file))
+                staged.insert((async_file, path))
             };
             if !remaining.is_empty() {
                 file.write_all(remaining).await?;
@@ -195,11 +200,12 @@ async fn stream_ciphertext_to_temp(
         }
     }
 
-    let Some((staged_path, mut async_file)) = staged else {
+    let Some(mut pair) = staged else {
         return Err(DaemonError::Invalid);
     };
-    async_file.flush().await?;
-    let std_file = async_file.into_std().await;
+    pair.0.flush().await?;
+    let staged_path = pair.1;
+    let std_file = pair.0.into_std().await;
     Ok(StagedVaultFile::from_parts(std_file, staged_path))
 }
 
@@ -305,10 +311,19 @@ async fn replicate(
         return Err(DaemonError::Unavailable);
     };
     // Serialize duplicate requests for the same (case_id, revision) while letting unrelated
-    // cases replicate concurrently against the shard-locked LocalFsVault.
-    let _rev_lock = state.replication_lock(&id, rev).lock_owned().await;
+    // cases replicate concurrently up to MAX_CONCURRENT_REPLICATIONS without starving BlockingPool.
+    let rev_lock = state.replication_lock(&id, rev).lock_owned().await;
+    let rep_permit = tokio::time::timeout(
+        super::BLOCKING_QUEUE_TIMEOUT,
+        state.replications.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| DaemonError::Unavailable)?
+    .map_err(|_| DaemonError::Unavailable)?;
     let ReplicationOutcome { report, proof } = state
         .run(move |store| {
+            let _rev_lock = rev_lock;
+            let _rep_permit = rep_permit;
             tokio::runtime::Handle::current()
                 .block_on(replicator::replicate(store, &secondary, &keys, &id, rev))
         })

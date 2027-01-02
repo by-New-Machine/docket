@@ -530,8 +530,8 @@ async fn parallel_object_replication_copies_concurrently_and_dedups_incrementall
     assert_eq!(first.report.verified_objects, 20);
     let peak = secondary.peak_in_flight.load(Ordering::SeqCst);
     assert!(
-        (2..=8).contains(&peak),
-        "expected bounded parallelism 2..=8, got {peak}"
+        (2..=4).contains(&peak),
+        "expected bounded parallelism 2..=4, got {peak}"
     );
 
     // Incremental second run skips all 20 writes.

@@ -25,8 +25,8 @@ Harden the entire ingestion, CAS transport, SQLite indexing, gateway, and CLI pi
   - Bound `SecureCache` eviction scans and stream authorized cards via `docket_improve::for_each_authorized_card`.
 - **Streaming CAS transport, paginated refs, sharded locks & pooled MCP readers (`docket-vault`, `docket-daemon`):**
   - Stream `PUT /v1/objects/...` and `PUT /v1/refs/...` directly to staged temp files while validating the `age-encryption.org/v1\n` header, enforcing `max_object_bytes` (256 MiB) and `chunk_idle_timeout` (default `30s`) to prevent slow-body exhaustion.
-  - Add `SanitizedVaultReader::list_refs_page` and paginated `GET /v1/refs?limit=&after=&case_id=` (default `1,000`, max `10,000`, backward-compatible unpaginated array when no query parameters are passed).
-  - Replace global `LocalFsVault` write locks with sharded locking, parallelize opaque object replication, and pool up to `MAX_READER_CONNS = 16` read-only SQLite connections in `docketd`'s `ReloadingIndex` while preserving generation-checked atomic inode swaps.
+  - Add `SanitizedVaultReader::list_refs_page` and paginated `GET /v1/refs?limit=&after=&case_id=` (default `1,000`, `limit` clamped to `1..=10_000`, backward-compatible unpaginated array when no query parameters are passed).
+  - Replace global `LocalFsVault` write locks with sharded locking, raise daemon concurrency limits to `MAX_CONCURRENCY = 64` (with `BLOCKING_QUEUE_TIMEOUT = 5s`), bound server-side `/v1/replicate` to `MAX_CONCURRENT_REPLICATIONS = 2` with `REPLICATION_OBJECT_CONCURRENCY = 4` objects per replication, and pool up to `MAX_READER_CONNS = 16` read-only SQLite connections in `docketd`'s `ReloadingIndex` while preserving generation-checked atomic inode swaps.
 - **O(1)-RAM CLI orchestration & bounded concurrency (`docket-bin`):**
   - Delegate `Backend::list_refs_page`, stream `docket index rebuild` page-by-page (`1,000` refs/page), verify up to 8 cases concurrently, flush `256` cases per SQLite transaction via `record_rebuilt_cases_batch`, and purge `vault_only` `SecureCache` entries post-publish via keyset `list_cases_after`.
   - Use `adapter.prepare_batch()`, keyset-paginated watermarks, `list_revisions_for_case`, and bounded-concurrency (`<= 4`) backup upload/replication in `docket sync`.
@@ -37,7 +37,7 @@ Harden the entire ingestion, CAS transport, SQLite indexing, gateway, and CLI pi
 
 - **Replacing SQLite with an external database (Postgres/Meilisearch/ClickHouse):** Violates Docket's local-first single-binary architecture and adds operational overhead unnecessary at 100k–1M cases when keyset pagination, batched transactions, and read connection pooling suffice.
 - **Breaking `GET /v1/refs` response format for legacy clients:** Returning `{ refs, next_cursor }` unconditionally would break older clients calling bare `GET /v1/refs`; gating pagination on query parameters preserves full backward compatibility.
-- **Unbounded concurrency for CAS upload/rebuild/improve:** Unbounded `join_all` over hundreds of cases would spike memory (decrypted blobs) and exhaust file descriptors or `docketd`'s `MAX_CONCURRENCY = 32` limit; fixed small concurrency caps (`4` for backup, `8` for rebuild and improve) saturate local/NVMe and HTTP I/O cleanly within bounded RAM.
+- **Unbounded concurrency for CAS upload/rebuild/improve:** Unbounded `join_all` over hundreds of cases would spike memory (decrypted blobs) and exhaust file descriptors or `docketd`'s `MAX_CONCURRENCY = 64` limit (`MAX_CONCURRENT_REPLICATIONS = 2` for `/v1/replicate`); fixed small concurrency caps (`4` for backup and `REPLICATION_OBJECT_CONCURRENCY`, `8` for rebuild and improve) saturate local/NVMe and HTTP I/O cleanly within bounded RAM.
 
 ## Consequences
 

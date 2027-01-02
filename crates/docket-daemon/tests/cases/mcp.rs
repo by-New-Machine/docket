@@ -369,10 +369,14 @@ async fn concurrent_64_mixed_cas_and_mcp_requests_and_atomic_index_swap() -> Res
     let cfg = config(&tmp)?;
     seed(&cfg)?;
 
-    let replacement = cfg.vault_home.join("standalone-swap.sqlite");
     SqliteIndex::open(&cfg.index_db)?.finalize_standalone()?;
-    fs::copy(&cfg.index_db, &replacement)?;
-    SqliteIndex::open(&replacement)?.finalize_standalone()?;
+    #[cfg(unix)]
+    let replacement = {
+        let path = cfg.vault_home.join("standalone-swap.sqlite");
+        fs::copy(&cfg.index_db, &path)?;
+        SqliteIndex::open(&path)?.finalize_standalone()?;
+        path
+    };
 
     let server = Arc::new(Server::start(&cfg).await?);
     let headers = Arc::new(mcp_session(&server).await?);
@@ -403,7 +407,8 @@ async fn concurrent_64_mixed_cas_and_mcp_requests_and_atomic_index_swap() -> Res
         joined??;
     }
 
-    // Swap `index.sqlite` atomically mid-flight during 16 concurrent MCP reads.
+    // Run 16 concurrent MCP reads; on Unix also swap `index.sqlite` atomically mid-flight
+    // (Windows SQLite VFS opens reader handles without `FILE_SHARE_DELETE`).
     let swap_barrier = Arc::new(Barrier::new(17));
     let mut mcp_tasks = JoinSet::new();
     for i in 0..16_u32 {
@@ -433,6 +438,7 @@ async fn concurrent_64_mixed_cas_and_mcp_requests_and_atomic_index_swap() -> Res
         });
     }
     swap_barrier.wait().await;
+    #[cfg(unix)]
     fs::rename(&replacement, &cfg.index_db)?;
     while let Some(joined) = mcp_tasks.join_next().await {
         joined??;

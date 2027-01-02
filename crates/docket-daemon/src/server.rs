@@ -39,6 +39,7 @@ use gateway::Gateway;
 
 const MAX_CONCURRENCY: usize = 64;
 const BLOCKING_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_REPLICATIONS: usize = 2;
 const REPLICATION_LOCK_STRIPES: usize = 64;
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -82,6 +83,7 @@ pub struct DaemonState {
     auth: RouteAuth,
     token_mode: &'static str,
     secondary: Option<LocalFsVault>,
+    replications: Arc<Semaphore>,
     replication_locks: Arc<[Arc<Mutex<()>>]>,
     transfers: Arc<Semaphore>,
     jobs: BlockingPool,
@@ -164,6 +166,7 @@ impl DaemonState {
             auth,
             token_mode: if cfg.scoped() { "scoped" } else { "legacy" },
             secondary,
+            replications: Arc::new(Semaphore::new(MAX_CONCURRENT_REPLICATIONS)),
             replication_locks: Arc::from(replication_locks),
             transfers: Arc::new(Semaphore::new(MAX_CONCURRENCY)),
             jobs,
