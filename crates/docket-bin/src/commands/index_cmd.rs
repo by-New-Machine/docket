@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use docket_index::directory::{MissingDirectory, checked_directory};
 use docket_index::{
@@ -13,14 +16,15 @@ use docket_index::{
 };
 use docket_pipeline::hash::{blake3_digest, sha256_digest};
 use docket_spec::{
-    CaseCard, CaseId, CaseManifest, EventSpan, RevisionNumber, SafeRelPath, SnapshotId,
+    Blake3Digest, CaseCard, CaseId, CaseManifest, EventSpan, HexDigest64, KeyDomain,
+    RevisionNumber, SafeRelPath, SnapshotId,
 };
 use docket_vault::{
-    AgeSanitizedKeyRing, DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedKeyRing, SanitizedVaultReader,
-    VaultError, open_sanitized_object,
+    AgeSanitizedKeyRing, DEFAULT_MAX_DECOMPRESSED_BYTES, MAX_CIPHERTEXT_BYTES, SanitizedKeyRing,
+    SanitizedVaultReader, VaultBackend, VaultError, open_sanitized_object,
 };
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
+use tempfile::{Builder as TempDirBuilder, NamedTempFile};
 
 use super::revision::{validate_manifest_binding, verified_meta};
 use super::{CommandResult, failure, invalid_argument, json_output, open_primary};
@@ -72,6 +76,33 @@ struct StoredProof {
     verified_at: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SidecarStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: SystemTime,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IndexFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: SystemTime,
+    wal: Option<SidecarStamp>,
+    journal: Option<SidecarStamp>,
+}
+
+struct WatchedIndex {
+    path: PathBuf,
+    stamp: Option<IndexFileStamp>,
+}
+
 pub(super) async fn run(paths: &VaultPaths, args: IndexArgs, as_json: bool) -> CommandResult {
     match args.command {
         IndexCommand::Rebuild {
@@ -106,33 +137,149 @@ pub(super) async fn run(paths: &VaultPaths, args: IndexArgs, as_json: bool) -> C
     }
 }
 
-fn load_existing_policies(
-    paths: &VaultPaths,
-    fresh: bool,
-) -> CommandResult<BTreeMap<CaseId, RebuiltCasePolicy>> {
-    if fresh {
-        return Ok(BTreeMap::new());
-    }
-    match paths.index_db.symlink_metadata() {
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+fn sidecar_path(target: &Path, suffix: &str) -> PathBuf {
+    let mut raw = target.as_os_str().to_owned();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+fn capture_sidecar_stamp(target: &Path, suffix: &str) -> CommandResult<Option<SidecarStamp>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let sidecar = sidecar_path(target, suffix);
+    let meta = match fs::symlink_metadata(&sidecar) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(failure(
-                "existing index.sqlite must be a regular non-symlink file",
-            ));
+            return Err(failure(format!(
+                "refusing non-regular SQLite sidecar: {}",
+                sidecar.display()
+            )));
+        }
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(failure(err)),
+    };
+    if meta.len() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(SidecarStamp {
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().map_err(failure)?,
+    }))
+}
+
+fn capture_index_stamp(path: &Path) -> CommandResult<Option<IndexFileStamp>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let _ = capture_sidecar_stamp(path, "-shm")?;
+    let wal = capture_sidecar_stamp(path, "-wal")?;
+    let journal = capture_sidecar_stamp(path, "-journal")?;
+    let meta = match path.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if wal.is_some() || journal.is_some() {
+                return Err(failure(format!(
+                    "unexpected SQLite journal sidecar without database: {}",
+                    path.display()
+                )));
+            }
+            return Ok(None);
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(failure(format!(
+                "existing index must be a regular non-symlink file: {}",
+                path.display()
+            )));
         }
         Err(err) => return Err(failure(err)),
-        Ok(_) => {}
-    }
-    let existing = SqliteIndex::open_readonly(&paths.index_db).map_err(|err| {
+        Ok(meta) => meta,
+    };
+    Ok(Some(IndexFileStamp {
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().map_err(failure)?,
+        wal,
+        journal,
+    }))
+}
+
+fn merge_policies_from_file(
+    path: &Path,
+    policies: &mut BTreeMap<CaseId, RebuiltCasePolicy>,
+) -> CommandResult<()> {
+    let existing = SqliteIndex::open_readonly(path).map_err(|err| {
         failure(format!(
-            "failed to read existing index.sqlite policies (pass --fresh to discard local ratchets): {err}"
+            "failed to read existing index policies at {} (pass --fresh to discard local ratchets): {err}",
+            path.display()
         ))
     })?;
-    existing.list_case_policies().map_err(|err| {
+    let loaded = existing.list_case_policies().map_err(|err| {
         failure(format!(
-            "failed to load existing index.sqlite policies (pass --fresh to discard local ratchets): {err}"
+            "failed to load existing index policies at {} (pass --fresh to discard local ratchets): {err}",
+            path.display()
         ))
-    })
+    })?;
+    for (case_id, policy) in loaded {
+        policies
+            .entry(case_id)
+            .and_modify(|curr| *curr = curr.ratchet(policy))
+            .or_insert(policy);
+    }
+    Ok(())
+}
+
+fn load_existing_policies(
+    paths: &VaultPaths,
+    resolved_target: &Path,
+    fresh: bool,
+) -> CommandResult<(BTreeMap<CaseId, RebuiltCasePolicy>, Vec<WatchedIndex>)> {
+    let target_stamp = capture_index_stamp(resolved_target)?;
+    if target_stamp.as_ref().is_some_and(|s| s.journal.is_some()) {
+        return Err(failure(
+            "refusing rebuild over target index with active rollback journal",
+        ));
+    }
+    let mut watched = vec![WatchedIndex {
+        path: resolved_target.to_path_buf(),
+        stamp: target_stamp,
+    }];
+    if fresh {
+        return Ok((BTreeMap::new(), watched));
+    }
+
+    let mut policies = BTreeMap::new();
+    let home_same_as_target = paths
+        .index_db
+        .parent()
+        .and_then(|p| checked_directory(p, MissingDirectory::Allow).ok())
+        .zip(paths.index_db.file_name())
+        .map(|(dir, name)| dir.join(name))
+        .is_some_and(|canonical_home| canonical_home == resolved_target);
+
+    if !home_same_as_target {
+        let home_stamp = capture_index_stamp(&paths.index_db)?;
+        if home_stamp.as_ref().is_some_and(|s| s.journal.is_some()) {
+            return Err(failure(
+                "refusing rebuild while vault home index has an active rollback journal",
+            ));
+        }
+        if home_stamp.is_some() {
+            merge_policies_from_file(&paths.index_db, &mut policies)?;
+        }
+        watched.push(WatchedIndex {
+            path: paths.index_db.clone(),
+            stamp: home_stamp,
+        });
+    }
+    if watched[0].stamp.is_some() {
+        merge_policies_from_file(resolved_target, &mut policies)?;
+    }
+    Ok((policies, watched))
 }
 
 async fn read_verified_sanitized(
@@ -140,7 +287,7 @@ async fn read_verified_sanitized(
     keys: &AgeSanitizedKeyRing,
     manifest: &CaseManifest,
     rel_str: &str,
-) -> CommandResult<Vec<u8>> {
+) -> CommandResult<(Vec<u8>, Blake3Digest, HexDigest64)> {
     let rel = SafeRelPath::parse(rel_str).map_err(failure)?;
     let expected_b3 = manifest
         .files_blake3()
@@ -169,7 +316,56 @@ async fn read_verified_sanitized(
             actual_sha.as_str()
         )));
     }
-    Ok(plaintext.to_vec())
+    Ok((
+        plaintext.to_vec(),
+        expected_b3.clone(),
+        expected_sha.clone(),
+    ))
+}
+
+async fn verify_remaining_sanitized_objects(
+    vault: &Backend,
+    keys: &AgeSanitizedKeyRing,
+    manifest: &CaseManifest,
+    already_verified: &mut BTreeSet<(Blake3Digest, HexDigest64)>,
+) -> CommandResult<()> {
+    for (rel, expected_b3) in manifest.files_blake3() {
+        if !rel.is_agent_readable_layer() {
+            continue;
+        }
+        let expected_sha = manifest
+            .files_sha256()
+            .get(rel)
+            .ok_or_else(|| failure(format!("manifest missing {} sha256 digest", rel.as_str())))?;
+        let key = (expected_b3.clone(), expected_sha.clone());
+        if already_verified.contains(&key) {
+            continue;
+        }
+        let (bytes, b3, sha) = read_verified_sanitized(vault, keys, manifest, rel.as_str()).await?;
+        drop(bytes);
+        already_verified.insert((b3, sha));
+    }
+    Ok(())
+}
+
+async fn raw_objects_present(vault: &Backend, manifest: &CaseManifest) -> CommandResult<bool> {
+    let mut checked = BTreeSet::new();
+    for (rel, digest) in manifest.files_blake3() {
+        if rel.is_agent_readable_layer() || !checked.insert(digest) {
+            continue;
+        }
+        match vault.head_object(KeyDomain::Raw, digest).await {
+            Ok(Some(len)) if (1..=MAX_CIPHERTEXT_BYTES).contains(&len) => {}
+            Ok(None | Some(_)) | Err(VaultError::NotFound(_)) => return Ok(false),
+            Err(err) => {
+                return Err(failure(format!(
+                    "check raw object {} failed: {err}",
+                    digest.as_str()
+                )));
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn parse_events(case_id: &CaseId, bytes: &[u8]) -> CommandResult<Vec<EventSpan>> {
@@ -248,17 +444,22 @@ fn derive_timestamps(
     events: &[EventSpan],
     verified: Option<&RebuiltVerification>,
 ) -> (String, String) {
-    let mut min_ts: Option<&str> = None;
-    let mut max_ts: Option<&str> = None;
+    let mut min_ts: Option<(DateTime<Utc>, &str)> = None;
+    let mut max_ts: Option<(DateTime<Utc>, &str)> = None;
     for event in events {
         let ts = event.ts.trim();
-        if ts.is_empty() {
+        let Ok(parsed) = DateTime::parse_from_rfc3339(ts) else {
             continue;
+        };
+        let instant = parsed.to_utc();
+        if min_ts.is_none_or(|(best, _)| instant < best) {
+            min_ts = Some((instant, ts));
         }
-        min_ts = Some(min_ts.map_or(ts, |curr| curr.min(ts)));
-        max_ts = Some(max_ts.map_or(ts, |curr| curr.max(ts)));
+        if max_ts.is_none_or(|(best, _)| instant > best) {
+            max_ts = Some((instant, ts));
+        }
     }
-    if let (Some(first), Some(last)) = (min_ts, max_ts) {
+    if let (Some((_, first)), Some((_, last))) = (min_ts, max_ts) {
         (first.to_owned(), last.to_owned())
     } else {
         let fallback = fallback_timestamp(case_id, verified);
@@ -291,7 +492,10 @@ async fn load_rebuilt_revision(
     })?;
     validate_manifest_binding(&manifest, case_id, revision)?;
 
-    let card_bytes = read_verified_sanitized(vault, keys, &manifest, "distilled/card.json").await?;
+    let mut verified_sanitized = BTreeSet::new();
+    let (card_bytes, card_b3, card_sha) =
+        read_verified_sanitized(vault, keys, &manifest, "distilled/card.json").await?;
+    verified_sanitized.insert((card_b3, card_sha));
     let card: CaseCard = serde_json::from_slice(&card_bytes).map_err(|_| {
         failure(format!(
             "invalid card JSON for {case_id} rev-{}",
@@ -302,17 +506,24 @@ async fn load_rebuilt_revision(
         return Err(failure("card case_id does not match manifest case_id"));
     }
 
-    let events_bytes =
+    let (events_bytes, ev_b3, ev_sha) =
         read_verified_sanitized(vault, keys, &manifest, "sanitized/events.jsonl").await?;
+    verified_sanitized.insert((ev_b3, ev_sha));
     let events = parse_events(case_id, &events_bytes)?;
-    let verified = verify_proof(
-        vault,
-        case_id,
-        revision,
-        &expected_snapshot_id,
-        manifest.files_blake3().len(),
-    )
-    .await?;
+    verify_remaining_sanitized_objects(vault, keys, &manifest, &mut verified_sanitized).await?;
+
+    let verified = if raw_objects_present(vault, &manifest).await? {
+        verify_proof(
+            vault,
+            case_id,
+            revision,
+            &expected_snapshot_id,
+            manifest.files_blake3().len(),
+        )
+        .await?
+    } else {
+        None
+    };
     let (created_at, updated_at) = derive_timestamps(case_id, &events, verified.as_ref());
     let sanitized_excerpt = build_sanitized_excerpt(&events);
     let indexed_events = if is_latest {
@@ -343,10 +554,10 @@ fn validate_target(
     target: &Path,
     require_private_parent: bool,
 ) -> CommandResult<(PathBuf, PathBuf)> {
-    let parent_raw = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| invalid_argument("rebuild target must have a parent directory"))?;
+    let parent_raw = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let parent = checked_directory(parent_raw, MissingDirectory::Reject).map_err(failure)?;
     let name = target
         .file_name()
@@ -382,9 +593,7 @@ fn validate_target(
 }
 
 fn remove_stale_sidecar(target: &Path, suffix: &str) -> CommandResult<()> {
-    let mut raw = target.as_os_str().to_owned();
-    raw.push(suffix);
-    let sidecar = PathBuf::from(raw);
+    let sidecar = sidecar_path(target, suffix);
     match fs::symlink_metadata(&sidecar) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(failure(format!(
             "refusing non-regular SQLite sidecar: {}",
@@ -409,34 +618,69 @@ fn same_entry(opened: &File, path: &Path) -> bool {
     }
 }
 
+fn acquire_publication_locks(
+    parent: &Path,
+    watched: &[WatchedIndex],
+) -> CommandResult<Vec<PublicationLock>> {
+    let mut dirs = BTreeSet::new();
+    dirs.insert(parent.to_path_buf());
+    for entry in watched {
+        if let Some(dir) = entry.path.parent().filter(|p| !p.as_os_str().is_empty())
+            && dir.try_exists().map_err(failure)?
+        {
+            dirs.insert(checked_directory(dir, MissingDirectory::Reject).map_err(failure)?);
+        }
+    }
+    let mut locks = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        locks.push(PublicationLock::acquire(&dir).map_err(failure)?);
+    }
+    Ok(locks)
+}
+
 fn publish_rebuilt_snapshot(
     parent: &Path,
     target: &Path,
     temp: NamedTempFile,
+    watched: &[WatchedIndex],
     apply: bool,
 ) -> CommandResult<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600)).map_err(failure)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(failure)?;
     }
     temp.as_file().sync_all().map_err(failure)?;
     #[cfg(unix)]
     let directory = File::open(parent).map_err(failure)?;
-    let _guard = PublicationLock::acquire(parent).map_err(failure)?;
-    let existing = open_regular_file(target, "index.sqlite", apply).map_err(failure)?;
+    let _locks = acquire_publication_locks(parent, watched)?;
+    let label = if apply {
+        "index.sqlite"
+    } else {
+        "rebuild target"
+    };
+    let existing = open_regular_file(target, label, apply).map_err(failure)?;
     if let Some(ref file) = existing {
         file.try_lock()
             .map_err(|_| failure("target index is in use; retry after active operations finish"))?;
+    }
+    for entry in watched {
+        if capture_index_stamp(&entry.path)? != entry.stamp {
+            return Err(failure("index changed during rebuild; retry"));
+        }
+    }
+    if capture_sidecar_stamp(target, "-journal")?.is_some() {
+        return Err(failure(
+            "refusing rebuild over target index with active rollback journal",
+        ));
     }
     #[cfg(unix)]
     if !same_entry(&directory, parent) || !same_entry(temp.as_file(), temp.path()) {
         let mut temp = temp;
         temp.disable_cleanup(true);
         return Err(failure("rebuilt snapshot changed before publication"));
-    }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        remove_stale_sidecar(target, suffix)?;
     }
     let replace = existing.is_some();
     #[cfg(windows)]
@@ -446,6 +690,11 @@ fn publish_rebuilt_snapshot(
     } else {
         temp.persist_noclobber(target)
             .map_err(|e| failure(e.error))?;
+    }
+    // Clean up stale sidecars only after the standalone DELETE-mode snapshot is in place so a
+    // crash or persist error can never strip live WAL frames from the prior database.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        remove_stale_sidecar(target, suffix)?;
     }
     #[cfg(unix)]
     directory.sync_all().map_err(failure)?;
@@ -463,7 +712,7 @@ async fn rebuild(
     let (parent, resolved_target) = validate_target(target, apply)?;
     let (vault, san_keys) = open_primary(paths)?;
     let _meta = verified_meta(&vault, &san_keys).await?;
-    let existing_policies = load_existing_policies(paths, fresh)?;
+    let (existing_policies, watched) = load_existing_policies(paths, &resolved_target, fresh)?;
 
     let refs = vault.list_refs(None).await.map_err(failure)?;
     let mut by_case: BTreeMap<CaseId, Vec<RevisionNumber>> = BTreeMap::new();
@@ -471,7 +720,17 @@ async fn rebuild(
         by_case.entry(key.case_id).or_default().push(key.revision);
     }
 
-    let temp = NamedTempFile::new_in(&parent).map_err(failure)?;
+    // Build the WAL-backed temporary database inside a private 0700 directory on the target
+    // filesystem so SQLite sidecars cannot be pre-created or read in shared directories.
+    let mut work_dir_builder = TempDirBuilder::new();
+    work_dir_builder.prefix(".docket-rebuild-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        work_dir_builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let work_dir = work_dir_builder.tempdir_in(&parent).map_err(failure)?;
+    let temp = NamedTempFile::new_in(work_dir.path()).map_err(failure)?;
     let index = SqliteIndex::open(temp.path()).map_err(failure)?;
     let total_cases = by_case.len();
     let mut total_revisions = 0usize;
@@ -520,7 +779,8 @@ async fn rebuild(
     }
 
     index.finalize_standalone().map_err(failure)?;
-    publish_rebuilt_snapshot(&parent, &resolved_target, temp, apply)?;
+    publish_rebuilt_snapshot(&parent, &resolved_target, temp, &watched, apply)?;
+    drop(work_dir);
 
     if apply && !vault_only_cases.is_empty() && paths.cache_dir.try_exists().map_err(failure)? {
         let cache =

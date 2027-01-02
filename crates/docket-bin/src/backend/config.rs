@@ -41,6 +41,12 @@ impl std::fmt::Debug for VaultOptions {
     }
 }
 
+impl VaultOptions {
+    pub(crate) fn has_remote_url(&self) -> bool {
+        self.url.is_some()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 enum Config {

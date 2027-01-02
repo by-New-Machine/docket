@@ -233,9 +233,7 @@ fn collect_session(
         .iter()
         .flat_map(docket_pipeline::SourceSession::all_raw_artifacts)
         .count();
-    if (session.updated_at.is_empty() || session.source == "t3" || known.is_linked(&linked.case_id))
-        && same_payload(index, &linked)?
-    {
+    if same_payload(index, &linked)? {
         return Ok(CollectOutcome::Skipped(linked.case_id));
     }
     match collect_linked(paths, index, &linked, None, None) {

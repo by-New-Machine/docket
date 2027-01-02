@@ -38,7 +38,7 @@ fn checked_sidecar(path: &Path, suffix: &str) -> Result<Option<std::fs::Metadata
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct WalStamp {
+struct SidecarStamp {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -47,18 +47,18 @@ struct WalStamp {
     modified: SystemTime,
 }
 
-fn wal_stamp(path: &Path) -> Result<Option<WalStamp>, IndexError> {
+fn sidecar_stamp(path: &Path, suffix: &str) -> Result<Option<SidecarStamp>, IndexError> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    let Some(meta) = checked_sidecar(path, "-wal")? else {
+    let Some(meta) = checked_sidecar(path, suffix)? else {
         return Ok(None);
     };
-    // An empty 0-byte WAL has zero committed frames; SQLite creates and removes it on read-only
-    // open/close without mutating the database.
+    // An empty 0-byte journal has zero committed frames; SQLite creates and removes it on
+    // read-only open/close without mutating the database.
     if meta.len() == 0 {
         return Ok(None);
     }
-    Ok(Some(WalStamp {
+    Ok(Some(SidecarStamp {
         #[cfg(unix)]
         device: meta.dev(),
         #[cfg(unix)]
@@ -76,7 +76,8 @@ struct FileStamp {
     inode: u64,
     len: u64,
     modified: SystemTime,
-    wal: Option<WalStamp>,
+    wal: Option<SidecarStamp>,
+    journal: Option<SidecarStamp>,
 }
 
 impl FileStamp {
@@ -87,7 +88,8 @@ impl FileStamp {
             .map_err(|_| IndexError::Storage("invalid index path".into()))?
             .ok_or_else(|| IndexError::Storage("index missing".into()))?;
         let _ = checked_sidecar(path, "-shm")?;
-        let wal = wal_stamp(path)?;
+        let wal = sidecar_stamp(path, "-wal")?;
+        let journal = sidecar_stamp(path, "-journal")?;
         Ok(Self {
             #[cfg(unix)]
             device: meta.dev(),
@@ -96,7 +98,13 @@ impl FileStamp {
             len: meta.len(),
             modified: meta.modified()?,
             wal,
+            journal,
         })
+    }
+
+    #[cfg(not(unix))]
+    fn has_active_journal(&self) -> bool {
+        self.wal.is_some() || self.journal.is_some()
     }
 
     #[cfg(unix)]
@@ -209,7 +217,7 @@ impl ReloadingIndex {
                 let stamp = FileStamp::read(&self.path)?;
                 let index = ReadOnlySqliteIndex::open(&self.path)?;
                 if stamp.verify(&self.path).is_err() {
-                    if attempt == 0 && FileStamp::read(&self.path)?.wal.is_none() {
+                    if attempt == 0 && !FileStamp::read(&self.path)?.has_active_journal() {
                         continue;
                     }
                     return Err(IndexError::Storage("index changed during read".into()));
@@ -219,7 +227,7 @@ impl ReloadingIndex {
                 if stamp.verify(&self.path).is_ok() {
                     return Ok(value);
                 }
-                if attempt == 0 && FileStamp::read(&self.path)?.wal.is_none() {
+                if attempt == 0 && !FileStamp::read(&self.path)?.has_active_journal() {
                     continue;
                 }
                 return Err(IndexError::Storage("index changed during read".into()));
@@ -372,7 +380,7 @@ impl ServerHandler for Gateway {
                 }
                 #[cfg(not(unix))]
                 {
-                    if next.wal.is_some() {
+                    if next.has_active_journal() {
                         return Err(read_error());
                     }
                 }
@@ -452,6 +460,11 @@ mod tests {
 
         let wal = sidecar_path(&index, "-wal");
         std::os::unix::fs::symlink(&target, &wal)?;
+        assert!(FileStamp::read(&index).is_err());
+        fs::remove_file(&wal)?;
+
+        let journal = sidecar_path(&index, "-journal");
+        std::os::unix::fs::symlink(&target, &journal)?;
         assert!(FileStamp::read(&index).is_err());
         Ok(())
     }

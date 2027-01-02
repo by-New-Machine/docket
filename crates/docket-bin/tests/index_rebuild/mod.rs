@@ -316,3 +316,127 @@ fn doctor_flags_orphaned_staging_dirs_without_leaking_case_ids() -> TestResult {
     assert!(clean.status.success());
     Ok(())
 }
+
+fn find_first_object(
+    root: &std::path::Path,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    for prefix in fs::read_dir(root)? {
+        let prefix = prefix?;
+        if prefix.file_type()?.is_dir() {
+            for entry in fs::read_dir(prefix.path())? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    return Ok(entry.path());
+                }
+            }
+        }
+    }
+    Err("no CAS object found".into())
+}
+
+#[test]
+fn rebuild_fails_on_missing_sanitized_blob_and_downgrades_missing_raw_object() -> TestResult {
+    let cli = CliFixture::new()?;
+    let big_payload = "x".repeat(9_000);
+    write_claude_revision(&cli, "blob-case", &big_payload, "own-open")?;
+    let list = cli.json(&["list", "--limit", "5"])?;
+    let case_id = list[0]["case_id"]
+        .as_str()
+        .ok_or("missing case_id")?
+        .to_owned();
+    let uploaded = cli.json(&["upload-and-verify", &case_id])?;
+    assert!(
+        uploaded["verified_objects"].as_u64().unwrap_or(0) >= 4,
+        "expected raw + card + events + offloaded blob: {uploaded}"
+    );
+
+    // Removing a raw object must downgrade rebuild verification to UploadedPrimary.
+    let raw_obj = find_first_object(&cli.path("home/vault/objects/raw"))?;
+    let raw_backup = cli.path("raw-backup.age");
+    fs::rename(&raw_obj, &raw_backup)?;
+    fs::remove_file(cli.path("home/index.sqlite"))?;
+
+    let downgraded = cli.json(&["index", "rebuild", "--apply"])?;
+    assert_eq!(downgraded["verified_revisions"], 0);
+    assert_eq!(downgraded["unverified_revisions"], 1);
+    fs::rename(&raw_backup, &raw_obj)?;
+
+    // Removing an offloaded sanitized blob must fail rebuild closed.
+    let manifest_bytes =
+        fs::read(cli.path(&format!("home/staging/cases/{case_id}/rev-1/manifest.json")))?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+    let blob_b3 = manifest["files_blake3"]
+        .as_object()
+        .and_then(|map| {
+            map.iter()
+                .find(|(k, _)| k.starts_with("sanitized/blobs/"))
+                .and_then(|(_, v)| v.as_str())
+        })
+        .ok_or("missing offloaded blob digest")?;
+    let blob_obj = cli.path(&format!(
+        "home/vault/objects/sanitized/{}/{blob_b3}.zst.age",
+        &blob_b3[..2]
+    ));
+    assert!(blob_obj.is_file());
+    fs::remove_file(&blob_obj)?;
+    fs::remove_file(cli.path("home/index.sqlite"))?;
+
+    let err = cli.run(&["index", "rebuild", "--apply"], 1)?;
+    assert!(err.contains("sanitized/blobs/"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn rebuild_output_preserves_target_ratchet_allows_bare_path_and_sync_stays_idempotent() -> TestResult
+{
+    let cli = CliFixture::new()?;
+    write_claude_revision(&cli, "standalone-sync", "steady content", "own-open")?;
+    let list = cli.json(&["list", "--limit", "5"])?;
+    let case_id = list[0]["case_id"]
+        .as_str()
+        .ok_or("missing case_id")?
+        .to_owned();
+    cli.run(&["upload-and-verify", &case_id], 0)?;
+
+    // Bare relative --output filename works.
+    let out = cli.json(&["index", "rebuild", "--output", "standalone.sqlite"])?;
+    assert_eq!(out["cases"], 1);
+    assert!(cli.path("standalone.sqlite").is_file());
+
+    // Locally ratchet standalone.sqlite, delete home/index.sqlite, and rebuild onto standalone.sqlite.
+    let conn = Connection::open(cli.path("standalone.sqlite"))?;
+    conn.execute(
+        "UPDATE cases SET data_rights = 'client_nda', sensitivity = 'secret', allow_export = 0 WHERE case_id = ?1",
+        [&case_id],
+    )?;
+    drop(conn);
+    fs::remove_file(cli.path("home/index.sqlite"))?;
+
+    let preserved = cli.json(&["index", "rebuild", "--output", "standalone.sqlite"])?;
+    assert_eq!(preserved["preserved_local_ratchets"], 1);
+    assert_eq!(preserved["vault_only_cases"], 1);
+
+    // Rebuild home index and confirm incremental sync skips the unchanged standalone session.
+    cli.json(&["index", "rebuild", "--apply", "--fresh"])?;
+    let sync = cli.json(&["sync", "--source", "claude", "--claude-dir", "claude"])?;
+    assert_eq!(sync["collected"], 0, "{sync}");
+    assert_eq!(sync["skipped"], 1, "{sync}");
+
+    // Active non-empty rollback journal must fail closed without touching target.
+    let journal = cli.path("home/index.sqlite-journal");
+    fs::write(&journal, b"active-journal")?;
+    let j_err = cli.run(&["index", "rebuild", "--apply", "--fresh"], 1)?;
+    assert!(j_err.contains("rollback journal"), "{j_err}");
+    fs::remove_file(&journal)?;
+
+    // Symlinked vault_dir must fail `status --json` instead of returning vault_meta: null.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_vault = cli.path("moved-vault");
+        fs::rename(cli.path("home/vault"), &real_vault)?;
+        symlink(&real_vault, cli.path("home/vault"))?;
+        cli.run(&["--json", "status"], 1)?;
+    }
+    Ok(())
+}

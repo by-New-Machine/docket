@@ -139,7 +139,28 @@ pub(super) async fn cmd_status(paths: &VaultPaths, as_json: bool) -> Result<Stri
                 Err(err) => return Err(failure(format!("failed to read vault metadata: {err}"))),
             },
             Err((2, msg)) => return Err(invalid_argument(msg)),
-            Err(_) => None,
+            Err((code, msg)) => {
+                let root_is_symlink = paths
+                    .root
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                let uninitialized_local = !paths.options.has_remote_url()
+                    && !root_is_symlink
+                    && paths
+                        .root
+                        .join("config.toml")
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && paths
+                        .vault_dir
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if uninitialized_local {
+                    None
+                } else {
+                    return Err((code, msg));
+                }
+            }
         };
         let payload = json!({
             "vault_home": paths.root.display().to_string(),
