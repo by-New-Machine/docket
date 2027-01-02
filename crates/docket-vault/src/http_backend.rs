@@ -10,9 +10,17 @@ use url::Url;
 
 use crate::cas::domain_dir;
 use crate::store::{Entry, MAX_CIPHERTEXT_BYTES, MAX_META_BYTES, Store};
-use crate::{BackendHealth, RefKey, VaultError};
+use crate::{BackendHealth, RefKey, RefPage, VaultError, paginate_refs};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+const HTTP_REFS_PAGE_LIMIT: usize = 1_000;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RefsWireResponse {
+    Page(RefPage),
+    Legacy(Vec<RefKey>),
+}
 
 #[derive(Clone)]
 pub struct HttpVaultBackend {
@@ -134,10 +142,11 @@ impl HttpVaultBackend {
         self
     }
 
-    async fn request(
+    async fn request_with_query(
         &self,
         method: Method,
         route: &str,
+        query: &[(&str, String)],
         body: Option<(&'static str, Bytes)>,
     ) -> Result<Response, VaultError> {
         let mut url = self.base.clone();
@@ -145,6 +154,9 @@ impl HttpVaultBackend {
             .map_err(|()| VaultError::Backend("invalid vault URL".into()))?
             .pop_if_empty()
             .extend(route.split('/'));
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
         let mut request = self
             .client
             .request(method, url)
@@ -156,12 +168,60 @@ impl HttpVaultBackend {
         check_status(request.send().await.map_err(|e| transport_error(&e))?)
     }
 
+    async fn request(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<(&'static str, Bytes)>,
+    ) -> Result<Response, VaultError> {
+        self.request_with_query(method, route, &[], body).await
+    }
+
     async fn get(&self, route: &str, limit: u64) -> Result<(StatusCode, Bytes), VaultError> {
-        let response = self.request(Method::GET, route, None).await?;
+        self.get_with_query(route, &[], limit).await
+    }
+
+    async fn get_with_query(
+        &self,
+        route: &str,
+        query: &[(&str, String)],
+        limit: u64,
+    ) -> Result<(StatusCode, Bytes), VaultError> {
+        let response = self
+            .request_with_query(Method::GET, route, query, None)
+            .await?;
         let status = response.status();
         let mut bytes = Vec::new();
         bounded_body(response, limit, |chunk| bytes.extend_from_slice(chunk)).await?;
         Ok((status, bytes.into()))
+    }
+
+    async fn fetch_refs_wire(
+        &self,
+        case: Option<&CaseId>,
+        after: Option<&RefKey>,
+        limit: usize,
+    ) -> Result<Option<RefsWireResponse>, VaultError> {
+        let mut query = Vec::with_capacity(3);
+        query.push(("limit", limit.to_string()));
+        if let Some(cursor) = after {
+            query.push((
+                "after",
+                format!("{}/{}", cursor.case_id.as_str(), cursor.revision.get()),
+            ));
+        }
+        if let Some(id) = case {
+            query.push(("case_id", id.as_str().to_owned()));
+        }
+        let (status, bytes) = self
+            .get_with_query("v1/refs", &query, MAX_CIPHERTEXT_BYTES)
+            .await?;
+        if status == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let parsed: RefsWireResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| VaultError::Backend("invalid remote vault ref list".into()))?;
+        Ok(Some(parsed))
     }
 }
 
@@ -213,16 +273,77 @@ impl Store for HttpVaultBackend {
     }
 
     async fn refs(&self, case: Option<&CaseId>) -> Result<Vec<RefKey>, VaultError> {
-        let (status, bytes) = self.get("v1/refs", MAX_CIPHERTEXT_BYTES).await?;
-        if status == StatusCode::NO_CONTENT {
-            return Ok(Vec::new());
+        let mut all = Vec::new();
+        let mut after: Option<RefKey> = None;
+        loop {
+            let Some(wire) = self
+                .fetch_refs_wire(case, after.as_ref(), HTTP_REFS_PAGE_LIMIT)
+                .await?
+            else {
+                break;
+            };
+            match wire {
+                RefsWireResponse::Legacy(mut refs) => {
+                    if let Some(id) = case {
+                        refs.retain(|key| &key.case_id == id);
+                    }
+                    all.extend(refs);
+                    break;
+                }
+                RefsWireResponse::Page(mut page) => {
+                    if let Some(id) = case {
+                        page.refs.retain(|key| &key.case_id == id);
+                    }
+                    all.extend(page.refs);
+                    match page.next_cursor {
+                        Some(cursor) => {
+                            if after.as_ref().is_some_and(|prev| cursor <= *prev) {
+                                return Err(VaultError::Backend(
+                                    "remote vault ref pagination did not advance".into(),
+                                ));
+                            }
+                            after = Some(cursor);
+                        }
+                        None => break,
+                    }
+                }
+            }
         }
-        let mut refs: Vec<RefKey> = serde_json::from_slice(&bytes)
-            .map_err(|_| VaultError::Backend("invalid remote vault ref list".into()))?;
-        if let Some(id) = case {
-            refs.retain(|key| &key.case_id == id);
+        Ok(all)
+    }
+
+    async fn refs_page(
+        &self,
+        case: Option<&CaseId>,
+        after: Option<&RefKey>,
+        limit: usize,
+    ) -> Result<RefPage, VaultError> {
+        if limit == 0 {
+            return Ok(RefPage {
+                refs: Vec::new(),
+                next_cursor: None,
+            });
         }
-        Ok(refs)
+        let Some(wire) = self.fetch_refs_wire(case, after, limit).await? else {
+            return Ok(RefPage {
+                refs: Vec::new(),
+                next_cursor: None,
+            });
+        };
+        match wire {
+            RefsWireResponse::Page(mut page) => {
+                if let Some(id) = case {
+                    page.refs.retain(|key| &key.case_id == id);
+                }
+                Ok(page)
+            }
+            RefsWireResponse::Legacy(mut refs) => {
+                if let Some(id) = case {
+                    refs.retain(|key| &key.case_id == id);
+                }
+                Ok(paginate_refs(refs, after, limit))
+            }
+        }
     }
 
     async fn health(&self) -> Result<BackendHealth, VaultError> {

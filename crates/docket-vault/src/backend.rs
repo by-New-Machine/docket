@@ -11,7 +11,9 @@ use opendal::{ErrorKind, Operator};
 
 use crate::local_fs::LocalFsVault;
 use crate::store::{Entry, Store, VAULT_META_PATH, vault_meta_bytes};
-use crate::{BackendHealth, RefKey, VaultError, VaultMeta, object_rel_path};
+use crate::{
+    BackendHealth, RefKey, RefPage, VaultError, VaultMeta, object_rel_path, paginate_refs,
+};
 
 const DEFAULT_CONCURRENCY: usize = 8;
 
@@ -239,6 +241,53 @@ impl Store for OpenDalVault {
             .into_iter()
             .filter_map(|e| parse_ref_key_from_path(e.path()))
             .collect())
+    }
+
+    async fn refs_page(
+        &self,
+        case: Option<&CaseId>,
+        after: Option<&RefKey>,
+        limit: usize,
+    ) -> Result<RefPage, VaultError> {
+        if limit == 0 {
+            return Ok(RefPage {
+                refs: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let op = match &self.storage {
+            Storage::Local(vault) => return vault.refs_page(case, after, limit).await,
+            Storage::Operator(op) => op,
+        };
+        let prefix = match case {
+            Some(id) => format!("refs/{}/", id.as_str()),
+            None => "refs/".to_owned(),
+        };
+        let mut req = op.list_with(&prefix).recursive(true);
+        if case.is_none()
+            && let Some(cursor) = after
+            && op.info().capability().list_with_start_after()
+        {
+            // Omit trailing '/' so case IDs sharing `cursor.case_id` as a prefix (e.g. `-2`,
+            // where '-' < '/') are never skipped.
+            let start = format!("refs/{}", cursor.case_id.as_str());
+            req = req.start_after(&start);
+        }
+        let entries = match req.await {
+            Ok(list) => list,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(RefPage {
+                    refs: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+            Err(e) => return Err(map_opendal_err(&e, &prefix)),
+        };
+        let refs = entries
+            .into_iter()
+            .filter_map(|e| parse_ref_key_from_path(e.path()))
+            .collect();
+        Ok(paginate_refs(refs, after, limit))
     }
 
     async fn health(&self) -> Result<BackendHealth, VaultError> {

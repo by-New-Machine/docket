@@ -214,7 +214,7 @@ async fn refs_are_typed_sorted_filtered_and_proofs_are_json() -> TestResult {
     ]);
     let (entries, _) = server
         .exchange(
-            "GET /namespace/v1/refs",
+            &format!("GET /namespace/v1/refs?limit=1000&case_id={ID}"),
             &ok(&serde_json::to_vec(&refs)?),
             vault.list_refs(Some(&id)),
         )
@@ -290,7 +290,11 @@ async fn caps_reject_large_lengths_and_streamed_bodies_and_timeout_is_enforced()
     let vault = &server.vault;
     let huge = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 268435457\r\n\r\n";
     let (result, _) = server
-        .exchange("GET /namespace/v1/refs", huge, vault.list_refs(None))
+        .exchange(
+            "GET /namespace/v1/refs?limit=1000",
+            huge,
+            vault.list_refs(None),
+        )
         .await?;
     assert!(result.err().is_some_and(|e| e.to_string().contains("cap")));
     let mut response =
@@ -378,7 +382,7 @@ async fn successful_no_content_responses_need_no_json_body() -> TestResult {
     assert!(health?.reachable);
     let (refs, _) = server
         .exchange(
-            "GET /namespace/v1/refs",
+            "GET /namespace/v1/refs?limit=1000",
             NO_CONTENT,
             server.vault.list_refs(None),
         )
@@ -386,7 +390,7 @@ async fn successful_no_content_responses_need_no_json_body() -> TestResult {
     assert_eq!(refs?, Vec::new());
     let (malformed, _) = server
         .exchange(
-            "GET /namespace/v1/refs",
+            "GET /namespace/v1/refs?limit=1000",
             &ok(b""),
             server.vault.list_refs(None),
         )
@@ -400,5 +404,108 @@ async fn successful_no_content_responses_need_no_json_body() -> TestResult {
         )
         .await?;
     assert!(malformed.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn paginated_refs_traverses_multiple_pages_and_rejects_stalled_cursors() -> TestResult {
+    use docket_vault::{RefKey, RefPage};
+
+    let server = Server::start().await?;
+    let vault = &server.vault;
+    let id_a = CaseId::parse(ID)?;
+    let id_b = CaseId::parse("2026-12-03_t3_10483c2f")?;
+    let k1 = RefKey {
+        case_id: id_a.clone(),
+        revision: RevisionNumber::new(1)?,
+    };
+    let k2 = RefKey {
+        case_id: id_a.clone(),
+        revision: RevisionNumber::new(2)?,
+    };
+    let k3 = RefKey {
+        case_id: id_b.clone(),
+        revision: RevisionNumber::new(1)?,
+    };
+
+    let page1 = RefPage {
+        refs: vec![k1.clone(), k2.clone()],
+        next_cursor: Some(k2.clone()),
+    };
+    let page2 = RefPage {
+        refs: vec![k3.clone()],
+        next_cursor: None,
+    };
+
+    let (all, mock_res) = timeout(Duration::from_secs(5), async {
+        let client = vault.list_refs(None);
+        let mock = async {
+            server
+                .respond(
+                    "GET /namespace/v1/refs?limit=1000",
+                    &ok(&serde_json::to_vec(&page1)?),
+                )
+                .await?;
+            server
+                .respond(
+                    &format!("GET /namespace/v1/refs?limit=1000&after={ID}%2F2"),
+                    &ok(&serde_json::to_vec(&page2)?),
+                )
+                .await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::join!(client, mock)
+    })
+    .await
+    .map_err(|_| "timed out waiting for multi-page refs")?;
+    mock_res?;
+    assert_eq!(all?, vec![k1.clone(), k2.clone(), k3.clone()]);
+
+    let (single_page, _) = server
+        .exchange(
+            &format!("GET /namespace/v1/refs?limit=1&after={ID}%2F1&case_id={ID}"),
+            &ok(&serde_json::to_vec(&RefPage {
+                refs: vec![k2.clone()],
+                next_cursor: None,
+            })?),
+            vault.list_refs_page(Some(&id_a), Some(&k1), 1),
+        )
+        .await?;
+    assert_eq!(
+        single_page?,
+        RefPage {
+            refs: vec![k2.clone()],
+            next_cursor: None,
+        }
+    );
+
+    // Non-advancing cursor must abort instead of looping forever.
+    let stalled = RefPage {
+        refs: vec![k2.clone()],
+        next_cursor: Some(k2.clone()),
+    };
+    let (loop_err, mock_res) = timeout(Duration::from_secs(5), async {
+        let client = vault.list_refs(None);
+        let mock = async {
+            server
+                .respond(
+                    "GET /namespace/v1/refs?limit=1000",
+                    &ok(&serde_json::to_vec(&stalled)?),
+                )
+                .await?;
+            server
+                .respond(
+                    &format!("GET /namespace/v1/refs?limit=1000&after={ID}%2F2"),
+                    &ok(&serde_json::to_vec(&stalled)?),
+                )
+                .await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::join!(client, mock)
+    })
+    .await
+    .map_err(|_| "timed out waiting for stalled cursor rejection")?;
+    mock_res?;
+    assert!(matches!(loop_err, Err(VaultError::Backend(_))));
     Ok(())
 }

@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::SystemTime,
 };
 
@@ -120,35 +120,89 @@ impl FileStamp {
     }
 }
 
+const MAX_READER_CONNS: usize = 16;
+
 #[cfg(unix)]
 #[derive(Debug)]
-struct Snapshot {
+struct PooledReader {
+    generation: u64,
     stamp: FileStamp,
     index: ReadOnlySqliteIndex,
 }
 
 #[cfg(unix)]
-impl Snapshot {
-    fn open(path: &Path, stamp: &FileStamp) -> Result<Self, IndexError> {
+impl PooledReader {
+    fn open(path: &Path, stamp: &FileStamp, generation: u64) -> Result<Self, IndexError> {
         let index = ReadOnlySqliteIndex::open(path)?;
         let opened = FileStamp::read(path)?;
         if opened != *stamp {
             return Err(IndexError::Storage("index changed during read".into()));
         }
         Ok(Self {
+            generation,
             stamp: opened,
             index,
         })
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+struct PoolState {
+    generation: u64,
+    last_dev_ino: (u64, u64),
+    in_use: usize,
+    idle: Vec<PooledReader>,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct PoolState {
+    in_use: usize,
+}
+
 #[derive(Debug)]
 struct ReloadingIndex {
     path: PathBuf,
-    #[cfg(unix)]
-    snapshot: Mutex<Snapshot>,
-    #[cfg(not(unix))]
-    guard: Mutex<()>,
+    pool: Mutex<PoolState>,
+    available: Condvar,
+}
+
+#[cfg(unix)]
+struct ReaderLease<'a> {
+    owner: &'a ReloadingIndex,
+    reader: Option<PooledReader>,
+}
+
+#[cfg(unix)]
+impl Drop for ReaderLease<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.owner.pool.lock() {
+            state.in_use = state.in_use.saturating_sub(1);
+            if let Some(reader) = self.reader.take()
+                && reader.generation == state.generation
+                && state.idle.len() < MAX_READER_CONNS
+            {
+                state.idle.push(reader);
+            }
+            self.owner.available.notify_one();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SlotLease<'a> {
+    owner: &'a ReloadingIndex,
+}
+
+#[cfg(not(unix))]
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.owner.pool.lock() {
+            state.in_use = state.in_use.saturating_sub(1);
+            self.owner.available.notify_one();
+        }
+    }
 }
 
 impl ReloadingIndex {
@@ -156,10 +210,17 @@ impl ReloadingIndex {
         let stamp = FileStamp::read(path)?;
         #[cfg(unix)]
         {
-            let snapshot = Snapshot::open(path, &stamp)?;
+            let initial = PooledReader::open(path, &stamp, 0)?;
+            let last_dev_ino = initial.stamp.dev_ino();
             Ok(Self {
                 path: path.into(),
-                snapshot: Mutex::new(snapshot),
+                pool: Mutex::new(PoolState {
+                    generation: 0,
+                    last_dev_ino,
+                    in_use: 0,
+                    idle: vec![initial],
+                }),
+                available: Condvar::new(),
             })
         }
         #[cfg(not(unix))]
@@ -169,9 +230,71 @@ impl ReloadingIndex {
             drop(index);
             Ok(Self {
                 path: path.into(),
-                guard: Mutex::new(()),
+                pool: Mutex::new(PoolState { in_use: 0 }),
+                available: Condvar::new(),
             })
         }
+    }
+
+    #[cfg(unix)]
+    fn checkout(&self) -> Result<(ReaderLease<'_>, u64, (u64, u64)), IndexError> {
+        let mut state = self
+            .pool
+            .lock()
+            .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+        while state.in_use >= MAX_READER_CONNS {
+            state = self
+                .available
+                .wait(state)
+                .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+        }
+        state.in_use += 1;
+        let reader = state.idle.pop();
+        let generation = state.generation;
+        let last_dev_ino = state.last_dev_ino;
+        drop(state);
+        Ok((
+            ReaderLease {
+                owner: self,
+                reader,
+            },
+            generation,
+            last_dev_ino,
+        ))
+    }
+
+    #[cfg(unix)]
+    fn invalidate_pool(
+        &self,
+        expected_gen: u64,
+        new_dev_ino: (u64, u64),
+    ) -> Result<u64, IndexError> {
+        let mut state = self
+            .pool
+            .lock()
+            .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+        if state.generation == expected_gen || state.last_dev_ino != new_dev_ino {
+            state.generation = state.generation.wrapping_add(1);
+            state.last_dev_ino = new_dev_ino;
+            state.idle.clear();
+        }
+        Ok(state.generation)
+    }
+
+    #[cfg(not(unix))]
+    fn acquire_slot(&self) -> Result<SlotLease<'_>, IndexError> {
+        let mut state = self
+            .pool
+            .lock()
+            .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+        while state.in_use >= MAX_READER_CONNS {
+            state = self
+                .available
+                .wait(state)
+                .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+        }
+        state.in_use += 1;
+        Ok(SlotLease { owner: self })
     }
 
     fn read<T>(
@@ -180,39 +303,55 @@ impl ReloadingIndex {
     ) -> Result<T, IndexError> {
         #[cfg(unix)]
         {
-            let mut current = self
-                .snapshot
-                .lock()
-                .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+            let (mut lease, mut generation, last_dev_ino) = self.checkout()?;
             let stamp = FileStamp::read(&self.path)?;
-            if stamp != current.stamp {
-                if stamp.dev_ino() != current.stamp.dev_ino() {
+            let needs_reopen = match lease.reader.as_ref() {
+                Some(reader) => reader.stamp != stamp,
+                None => true,
+            };
+            if needs_reopen {
+                let had_stale_reader = lease.reader.is_some();
+                let prev_dev_ino = lease
+                    .reader
+                    .as_ref()
+                    .map_or(last_dev_ino, |r| r.stamp.dev_ino());
+                if stamp.dev_ino() != prev_dev_ino {
                     self.reject_old_journals()?;
                 }
-                *current = Snapshot::open(&self.path, &stamp)?;
+                lease.reader = None;
+                if had_stale_reader || stamp.dev_ino() != last_dev_ino {
+                    generation = self.invalidate_pool(generation, stamp.dev_ino())?;
+                }
+                lease.reader = Some(PooledReader::open(&self.path, &stamp, generation)?);
             }
-            let value = query(&current.index)?;
-            if current.stamp.verify(&self.path).is_ok() {
+            let Some(reader) = lease.reader.as_ref() else {
+                return Err(IndexError::Storage("index reader missing".into()));
+            };
+            let value = query(&reader.index)?;
+            if reader.stamp.verify(&self.path).is_ok() {
                 return Ok(value);
             }
             // Retry once only if the index was cleanly replaced by a standalone snapshot
             // (new inode with zero non-empty WAL/journal sidecars).
+            let current_dev_ino = reader.stamp.dev_ino();
+            let current_gen = reader.generation;
             let next = FileStamp::read(&self.path)?;
-            if next.dev_ino() == current.stamp.dev_ino() {
+            lease.reader = None;
+            if next.dev_ino() == current_dev_ino {
+                let _ = self.invalidate_pool(current_gen, current_dev_ino);
                 return Err(IndexError::Storage("index changed during read".into()));
             }
             self.reject_old_journals()?;
-            *current = Snapshot::open(&self.path, &next)?;
-            let retried = query(&current.index)?;
-            current.stamp.verify(&self.path)?;
+            let next_gen = self.invalidate_pool(current_gen, next.dev_ino())?;
+            let fresh = PooledReader::open(&self.path, &next, next_gen)?;
+            let retried = query(&fresh.index)?;
+            fresh.stamp.verify(&self.path)?;
+            lease.reader = Some(fresh);
             Ok(retried)
         }
         #[cfg(not(unix))]
         {
-            let _lock = self
-                .guard
-                .lock()
-                .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+            let _slot = self.acquire_slot()?;
             for attempt in 0..2 {
                 let stamp = FileStamp::read(&self.path)?;
                 let index = ReadOnlySqliteIndex::open(&self.path)?;

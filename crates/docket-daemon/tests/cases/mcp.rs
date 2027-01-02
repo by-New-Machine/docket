@@ -300,3 +300,142 @@ async fn mcp_reloads_clean_wal_snapshot_when_wal_sidecar_is_removed() -> Result 
     assert!(search.get("result").is_some());
     Ok(())
 }
+
+async fn run_mixed_op(
+    server: &Server,
+    headers: &str,
+    shared_path: &str,
+    shared_payload: &[u8],
+    i: u32,
+) -> std::result::Result<(), String> {
+    match i % 4 {
+        0 => {
+            let body = format!("age-encryption.org/v1\nconcurrent-put-payload-{i:02}").into_bytes();
+            let digest = docket_vault::blake3_of(&body).map_err(|e| e.to_string())?;
+            let path = format!("/v1/objects/sanitized/{digest}");
+            let put = server
+                .request("PUT", &path, &body)
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(put.status, 204, "PUT {i} failed with {}", put.status);
+            let get = server
+                .request("GET", &path, b"")
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(get.status, 200);
+            assert_eq!(get.body, body);
+        }
+        1 => {
+            let get = server
+                .request("GET", shared_path, b"")
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(get.status, 200, "GET {i} failed with {}", get.status);
+            assert_eq!(get.body, shared_payload);
+        }
+        2 => {
+            let refs = server
+                .request("GET", "/v1/refs?limit=5", b"")
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(refs.status, 200, "refs {i} failed with {}", refs.status);
+            let page = refs.json().map_err(|e| e.to_string())?;
+            assert!(page["refs"].as_array().is_some_and(|a| a.len() == 2));
+        }
+        _ => {
+            let tool = if i % 8 == 3 {
+                json!({"name":"search_cases","arguments":{"query":"provenance"}})
+            } else {
+                json!({"name":"read_case","arguments":{"case_id":CASE,"view":"card"}})
+            };
+            let res = rpc(server, headers, 100 + i, "tools/call", tool)
+                .await
+                .map_err(|e| e.to_string())?;
+            assert!(res.get("error").is_none(), "MCP {i} failed: {res}");
+            let text = res["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or_else(|| "missing MCP text".to_owned())?;
+            assert!(text.contains(CASE));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_64_mixed_cas_and_mcp_requests_and_atomic_index_swap() -> Result {
+    use tokio::task::JoinSet;
+
+    let tmp = TempDir::new()?;
+    let cfg = config(&tmp)?;
+    seed(&cfg)?;
+
+    let replacement = cfg.vault_home.join("standalone-swap.sqlite");
+    SqliteIndex::open(&cfg.index_db)?.finalize_standalone()?;
+    fs::copy(&cfg.index_db, &replacement)?;
+    SqliteIndex::open(&replacement)?.finalize_standalone()?;
+
+    let server = Arc::new(Server::start(&cfg).await?);
+    let headers = Arc::new(mcp_session(&server).await?);
+
+    let shared_payload = Arc::new(b"age-encryption.org/v1\nconcurrent-shared-payload".to_vec());
+    let shared_digest = docket_vault::blake3_of(b"shared-read-object")?;
+    let shared_path = Arc::new(format!("/v1/objects/sanitized/{shared_digest}"));
+    assert_eq!(
+        server
+            .request("PUT", &shared_path, &shared_payload)
+            .await?
+            .status,
+        204
+    );
+
+    // Fire 64 simultaneous mixed requests (16 PUT, 16 GET, 16 paginated refs, 16 MCP calls).
+    let mut tasks = JoinSet::new();
+    for i in 0..64_u32 {
+        let server = Arc::clone(&server);
+        let headers = Arc::clone(&headers);
+        let shared_path = Arc::clone(&shared_path);
+        let shared_payload = Arc::clone(&shared_payload);
+        tasks.spawn(async move {
+            run_mixed_op(&server, &headers, &shared_path, &shared_payload, i).await
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        joined??;
+    }
+
+    // Swap `index.sqlite` atomically mid-flight during 16 concurrent MCP reads.
+    let swap_barrier = Arc::new(Barrier::new(17));
+    let mut mcp_tasks = JoinSet::new();
+    for i in 0..16_u32 {
+        let server = Arc::clone(&server);
+        let headers = Arc::clone(&headers);
+        let barrier = Arc::clone(&swap_barrier);
+        mcp_tasks.spawn(async move {
+            barrier.wait().await;
+            let res = rpc(
+                &server,
+                &headers,
+                200 + i,
+                "tools/call",
+                json!({"name":"search_cases","arguments":{"query":"provenance"}}),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            assert!(
+                res.get("error").is_none(),
+                "concurrent MCP read {i} failed during standalone swap: {res}"
+            );
+            let text = res["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or_else(|| "missing MCP swap text".to_owned())?;
+            assert!(text.contains(CASE));
+            Ok::<(), String>(())
+        });
+    }
+    swap_barrier.wait().await;
+    fs::rename(&replacement, &cfg.index_db)?;
+    while let Some(joined) = mcp_tasks.join_next().await {
+        joined??;
+    }
+    Ok(())
+}

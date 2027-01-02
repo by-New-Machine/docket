@@ -3,7 +3,8 @@ use std::{fs::File, io::Read, path::Path};
 use bytes::Bytes;
 use docket_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 use docket_vault::{
-    LocalFsVault, RefKey, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
+    LocalFsVault, RefKey, RefPage, SanitizedVaultReader, StagedVaultFile, VaultBackend, VaultError,
+    VaultMeta,
 };
 use futures_util::FutureExt;
 
@@ -123,12 +124,54 @@ impl OpaqueCasStore {
         Ok(length)
     }
 
+    pub(crate) fn create_staging_file(&self) -> Result<StagedVaultFile, DaemonError> {
+        Ok(self.vault.create_staging_file()?)
+    }
+
+    pub(crate) fn publish_object_file(
+        &self,
+        domain: KeyDomain,
+        digest: &Blake3Digest,
+        staged: StagedVaultFile,
+    ) -> Result<(), DaemonError> {
+        let len = staged.as_file().metadata()?.len();
+        check_size(len, self.max_object_bytes)?;
+        if len <= AGE_HEADER.len() as u64 {
+            return Err(DaemonError::Invalid);
+        }
+        Ok(self.vault.persist_object_file(domain, digest, staged)?)
+    }
+
+    pub(crate) fn publish_ref_file(
+        &self,
+        id: &CaseId,
+        rev: RevisionNumber,
+        staged: StagedVaultFile,
+    ) -> Result<(), DaemonError> {
+        let len = staged.as_file().metadata()?.len();
+        check_size(len, self.max_object_bytes)?;
+        if len <= AGE_HEADER.len() as u64 {
+            return Err(DaemonError::Invalid);
+        }
+        Ok(self.vault.persist_ref_file(id, rev, staged)?)
+    }
+
     pub(crate) fn open_object(
         &self,
         domain: KeyDomain,
         digest: &Blake3Digest,
     ) -> Result<(File, u64), DaemonError> {
         let (file, size) = self.vault.open_object_file(domain, digest)?;
+        check_size(size, self.max_object_bytes)?;
+        Ok((file, size))
+    }
+
+    pub(crate) fn open_ref(
+        &self,
+        id: &CaseId,
+        rev: RevisionNumber,
+    ) -> Result<(File, u64), DaemonError> {
+        let (file, size) = self.vault.open_ref_file(id, rev)?;
         check_size(size, self.max_object_bytes)?;
         Ok((file, size))
     }
@@ -189,5 +232,15 @@ impl OpaqueCasStore {
     /// List canonical case and revision keys in sorted order.
     pub fn list_refs(&self) -> Result<Vec<RefKey>, DaemonError> {
         local(self.vault.list_refs(None))
+    }
+
+    /// List one sorted page of canonical case and revision keys.
+    pub fn list_refs_page(
+        &self,
+        case_id: Option<&CaseId>,
+        after: Option<&RefKey>,
+        limit: usize,
+    ) -> Result<RefPage, DaemonError> {
+        local(self.vault.list_refs_page(case_id, after, limit))
     }
 }

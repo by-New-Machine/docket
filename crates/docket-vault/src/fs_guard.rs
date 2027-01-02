@@ -282,6 +282,12 @@ fn resolve_root(root: &Path, create: bool, access: RootAccess) -> io::Result<Pat
     Err(io::Error::other("missing vault ancestor"))
 }
 
+fn entry_parent(rel: &str) -> io::Result<&Path> {
+    Path::new(rel)
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid vault path"))
+}
+
 impl FsRoot {
     pub(crate) fn open(root: &Path, create: bool) -> Result<Self, VaultError> {
         Self::open_with_access(root, create, RootAccess::Managed)
@@ -346,34 +352,58 @@ impl FsRoot {
         }
     }
 
+    /// Sharded directory locking invariant:
+    /// - On Unix, locks are taken via `flock(2)` on the target entry's parent directory fd:
+    ///   - `objects/{raw,sanitized}/<prefix2>` (512 independent object buckets)
+    ///   - `refs/<case_id>` and `proofs/<case_id>` (per-case buckets)
+    ///   - `refs` (briefly during top-level case directory enumeration, never nested with child dirs)
+    ///   - vault root `""` for `vault.meta.json`
+    /// - Because `NamedTempFile::persist_noclobber` temporarily creates a hard link (`nlink == 2`)
+    ///   before unlinking the staged file in `.tmp/`, writers hold an exclusive lock on the target
+    ///   parent directory ONLY during the final identity re-check and persist syscall (never while
+    ///   streaming or fsyncing `.tmp/`), while readers/head/list hold a shared lock on that same
+    ///   parent directory. Unrelated buckets never contend, and readonly readers on `0o500`
+    ///   directories create zero lock files.
+    /// - After acquiring the lock, the directory path is re-verified against the locked fd's
+    ///   `(dev, ino)` to defeat concurrent directory swaps.
+    /// - On non-Unix platforms (where directory fds cannot be locked), falls back to the vault
+    ///   root lock file.
     #[cfg(unix)]
-    fn open_lock_handle(&self) -> io::Result<File> {
-        let expected = directory_metadata(&self.path, false)?;
-        let handle = File::open(&self.path)?;
+    fn open_dir_lock_handle(&self, rel_dir: &Path) -> io::Result<File> {
+        let dir_path = self.directory(rel_dir, false)?;
+        let expected = directory_metadata(&dir_path, false)?;
+        let handle = File::open(&dir_path)?;
         check_identity(&expected, &handle)?;
-        check_identity(&expected, &self.directory)?;
+        if rel_dir.as_os_str().is_empty() {
+            check_identity(&expected, &self.directory)?;
+        }
         if self.is_readonly() {
             check_private_mode(&handle.metadata()?)?;
         }
         Ok(handle)
     }
 
-    pub(crate) fn lock_shared(&self) -> io::Result<VaultLock> {
+    pub(crate) fn lock_dir_shared(&self, rel_dir: &Path) -> io::Result<VaultLock> {
         #[cfg(unix)]
         {
-            let handle = self.open_lock_handle()?;
+            let handle = self.open_dir_lock_handle(rel_dir)?;
             loop {
                 match handle.lock_shared() {
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     result => {
                         result?;
-                        return Ok(handle);
+                        break;
                     }
                 }
             }
+            let current_path = self.directory(rel_dir, false)?;
+            let current = directory_metadata(&current_path, false)?;
+            check_identity(&current, &handle)?;
+            Ok(handle)
         }
         #[cfg(not(unix))]
         {
+            let _ = rel_dir;
             directory_metadata(&self.path, false)?;
             let access = if self.is_readonly() {
                 LockAccess::Readonly
@@ -388,31 +418,44 @@ impl FsRoot {
         }
     }
 
-    pub(crate) fn lock_exclusive(&self) -> io::Result<VaultLock> {
+    pub(crate) fn lock_dir_exclusive(&self, rel_dir: &Path) -> io::Result<VaultLock> {
         if self.is_readonly() {
             return Err(io::Error::other("expected writable vault"));
         }
         #[cfg(unix)]
         {
-            let handle = self.open_lock_handle()?;
+            let handle = self.open_dir_lock_handle(rel_dir)?;
             loop {
                 match handle.lock() {
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     result => {
                         result?;
-                        return Ok(handle);
+                        break;
                     }
                 }
             }
+            let current_path = self.directory(rel_dir, false)?;
+            let current = directory_metadata(&current_path, false)?;
+            check_identity(&current, &handle)?;
+            Ok(handle)
         }
         #[cfg(not(unix))]
         {
+            let _ = rel_dir;
             directory_metadata(&self.path, false)?;
             let file = open_lock_file(&self.path, LockAccess::Exclusive)?
                 .ok_or_else(|| io::Error::other("missing vault lock file"))?;
             file.lock()?;
             Ok(VaultLock { _file: Some(file) })
         }
+    }
+
+    pub(crate) fn lock_entry_shared(&self, rel: &str) -> io::Result<VaultLock> {
+        self.lock_dir_shared(entry_parent(rel)?)
+    }
+
+    pub(crate) fn lock_entry_exclusive(&self, rel: &str) -> io::Result<VaultLock> {
+        self.lock_dir_exclusive(entry_parent(rel)?)
     }
 
     pub(crate) fn directory(&self, rel: &Path, create: bool) -> io::Result<PathBuf> {

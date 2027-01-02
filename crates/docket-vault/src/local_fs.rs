@@ -1,10 +1,10 @@
 use std::fs::{self, File, Metadata};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use bytes::Bytes;
 use docket_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 use crate::fs_guard::{FsRoot, check_identity, file_metadata, open_regular_readonly};
 #[cfg(unix)]
@@ -13,9 +13,59 @@ use crate::store::{
     Entry, MAX_CIPHERTEXT_BYTES, MAX_META_BYTES, Store, VAULT_META_PATH, parse_meta,
 };
 use crate::{
-    BackendHealth, BoxFuture, RefKey, SanitizedVaultReader, VaultError, VaultMeta, object_rel_path,
-    proof_rel_path,
+    BackendHealth, BoxFuture, RefKey, RefPage, SanitizedVaultReader, VaultError, VaultMeta,
+    object_rel_path, paginate_refs, proof_rel_path, ref_rel_path,
 };
+
+/// Path guard for a staged file inside `<vault>/.tmp/` that auto-removes the temp file on drop.
+#[derive(Debug)]
+pub struct StagedVaultPath {
+    path: TempPath,
+}
+
+/// A private (`0600`) staged file inside `<vault>/.tmp/` for streaming writes to [`LocalFsVault`].
+/// Automatically removes the temp file on drop unless published via
+/// [`LocalFsVault::persist_object_file`] or [`LocalFsVault::persist_ref_file`].
+#[derive(Debug)]
+pub struct StagedVaultFile {
+    staged: NamedTempFile,
+}
+
+impl StagedVaultFile {
+    #[must_use]
+    pub fn as_file(&self) -> &File {
+        self.staged.as_file()
+    }
+
+    pub fn as_file_mut(&mut self) -> &mut File {
+        self.staged.as_file_mut()
+    }
+
+    /// Splits into `(path_guard, file)` so callers converting `File` to an async handle can bind
+    /// `path_guard` before the file (ensuring the file closes before unlink on drop).
+    #[must_use]
+    pub fn into_parts(self) -> (StagedVaultPath, File) {
+        let (file, path) = self.staged.into_parts();
+        (StagedVaultPath { path }, file)
+    }
+
+    #[must_use]
+    pub fn from_parts(file: File, path: StagedVaultPath) -> Self {
+        Self {
+            staged: NamedTempFile::from_parts(file, path.path),
+        }
+    }
+}
+
+impl Write for StagedVaultFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.staged.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.staged.flush()
+    }
+}
 
 #[cfg(windows)]
 fn persist_file(
@@ -111,26 +161,67 @@ impl LocalFsVault {
         self
     }
 
-    /// Opens a verified private object file under the vault shared lock.
+    fn open_verified_file(&self, rel: &str) -> Result<(File, u64), VaultError> {
+        let _lock = self.root.lock_entry_shared(rel)?;
+        let (file, meta) = self.root.open_entry(rel)?;
+        Ok((file, meta.len()))
+    }
+
+    /// Opens a verified private object file under the object bucket's shared lock.
     pub fn open_object_file(
         &self,
         domain: KeyDomain,
         digest: &Blake3Digest,
     ) -> Result<(File, u64), VaultError> {
-        let _lock = self.root.lock_shared()?;
-        let (file, meta) = self.root.open_entry(&object_rel_path(domain, digest))?;
-        Ok((file, meta.len()))
+        self.open_verified_file(&object_rel_path(domain, digest))
     }
 
-    /// Opens a verified private proof file under the vault shared lock.
+    /// Opens a verified private ref file under the case's shared lock.
+    pub fn open_ref_file(
+        &self,
+        id: &CaseId,
+        rev: RevisionNumber,
+    ) -> Result<(File, u64), VaultError> {
+        self.open_verified_file(&ref_rel_path(id, rev))
+    }
+
+    /// Opens a verified private proof file under the case's shared lock.
     pub fn open_proof_file(
         &self,
         id: &CaseId,
         rev: RevisionNumber,
     ) -> Result<(File, u64), VaultError> {
-        let _lock = self.root.lock_shared()?;
-        let (file, meta) = self.root.open_entry(&proof_rel_path(id, rev))?;
-        Ok((file, meta.len()))
+        self.open_verified_file(&proof_rel_path(id, rev))
+    }
+
+    /// Creates a private (`0600`) temp file inside `<vault>/.tmp/` for streaming uploads.
+    pub fn create_staging_file(&self) -> Result<StagedVaultFile, VaultError> {
+        let tmp = self.root.directory(Path::new(".tmp"), true)?;
+        let staged = NamedTempFile::new_in(&tmp)?;
+        self.root.directory(Path::new(".tmp"), false)?;
+        #[cfg(unix)]
+        private_file(staged.as_file())?;
+        Ok(StagedVaultFile { staged })
+    }
+
+    /// Publishes a streamed temp file as an immutable/replaceable object without buffering in RAM.
+    pub fn persist_object_file(
+        &self,
+        domain: KeyDomain,
+        digest: &Blake3Digest,
+        staged: StagedVaultFile,
+    ) -> Result<(), VaultError> {
+        self.persist_staged(Entry::Object(domain, digest), staged)
+    }
+
+    /// Publishes a streamed temp file as an immutable/replaceable ref without buffering in RAM.
+    pub fn persist_ref_file(
+        &self,
+        id: &CaseId,
+        rev: RevisionNumber,
+        staged: StagedVaultFile,
+    ) -> Result<(), VaultError> {
+        self.persist_staged(Entry::Ref(id, rev), staged)
     }
 
     pub(crate) fn write_legacy_entry(
@@ -164,7 +255,7 @@ impl LocalFsVault {
         staged.as_file().sync_all()?;
 
         let installed = {
-            let _lock = self.root.lock_exclusive()?;
+            let _lock = self.root.lock_entry_exclusive(rel)?;
             self.root.directory(Path::new(".tmp"), false)?;
             let temp_meta = file_metadata(staged.path())?
                 .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
@@ -201,7 +292,7 @@ impl LocalFsVault {
     }
 
     fn matches_bytes(&self, rel: &str, data: &[u8]) -> io::Result<bool> {
-        let _lock = self.root.lock_shared()?;
+        let _lock = self.root.lock_entry_shared(rel)?;
         let (mut file, meta) = self.root.open_entry(rel)?;
         if meta.len() != data.len() as u64 {
             return Ok(false);
@@ -216,6 +307,37 @@ impl LocalFsVault {
         }
         check_identity(&meta, &file)?;
         Ok(file.metadata()?.len() == meta.len())
+    }
+
+    fn matches_staged_file(&self, rel: &str, staged: &mut NamedTempFile) -> io::Result<bool> {
+        const COMPARE_CHUNK_BYTES: usize = 64 * 1024;
+        let _lock = self.root.lock_entry_shared(rel)?;
+        let (mut existing, existing_meta) = self.root.open_entry(rel)?;
+        let temp_meta =
+            file_metadata(staged.path())?.ok_or_else(|| io::Error::other("missing staged file"))?;
+        check_identity(&temp_meta, staged.as_file())?;
+        if existing_meta.len() != temp_meta.len() {
+            return Ok(false);
+        }
+        let staged_file = staged.as_file_mut();
+        staged_file.seek(SeekFrom::Start(0))?;
+        let mut existing_buf = vec![0_u8; COMPARE_CHUNK_BYTES];
+        let mut staged_buf = vec![0_u8; COMPARE_CHUNK_BYTES];
+        let mut remaining = existing_meta.len();
+        while remaining > 0 {
+            let to_read = usize::try_from(remaining.min(COMPARE_CHUNK_BYTES as u64))
+                .map_err(io::Error::other)?;
+            existing.read_exact(&mut existing_buf[..to_read])?;
+            staged_file.read_exact(&mut staged_buf[..to_read])?;
+            if existing_buf[..to_read] != staged_buf[..to_read] {
+                return Ok(false);
+            }
+            remaining -= to_read as u64;
+        }
+        check_identity(&existing_meta, &existing)?;
+        check_identity(&temp_meta, staged_file)?;
+        Ok(existing.metadata()?.len() == existing_meta.len()
+            && staged_file.metadata()?.len() == temp_meta.len())
     }
 
     fn check_existing(&self, entry: Entry<'_>, data: &[u8]) -> Result<(), VaultError> {
@@ -233,6 +355,65 @@ impl LocalFsVault {
         self.sync_parent(&rel)
     }
 
+    fn check_existing_staged(
+        &self,
+        entry: Entry<'_>,
+        mut staged: NamedTempFile,
+    ) -> Result<(), VaultError> {
+        let rel = entry.path();
+        if !self.matches_staged_file(&rel, &mut staged)? {
+            return Err(VaultError::Conflict(format!(
+                "{rel} already contains different data"
+            )));
+        }
+        self.sync_parent(&rel)
+    }
+
+    fn persist_staged(&self, entry: Entry<'_>, staged: StagedVaultFile) -> Result<(), VaultError> {
+        let staged = staged.staged;
+        let expected_tmp = self.root.directory(Path::new(".tmp"), false)?;
+        if staged.path().parent() != Some(expected_tmp.as_path()) {
+            return Err(VaultError::Backend(
+                "staged file outside vault staging directory".into(),
+            ));
+        }
+        #[cfg(unix)]
+        private_file(staged.as_file())?;
+        staged.as_file().sync_all()?;
+        let pre_meta = file_metadata(staged.path())?
+            .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
+        check_identity(&pre_meta, staged.as_file())?;
+        if pre_meta.len() == 0 || pre_meta.len() > entry.limit() {
+            return Err(VaultError::Backend("invalid vault entry size".into()));
+        }
+
+        let rel = entry.path();
+        let path = self.root.entry(&rel, true)?;
+        let immutable = self.noclobber && matches!(entry, Entry::Object(..) | Entry::Ref(..));
+        let installed = {
+            let _lock = self.root.lock_entry_exclusive(&rel)?;
+            self.root.directory(Path::new(".tmp"), false)?;
+            let temp_meta = file_metadata(staged.path())?
+                .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
+            check_identity(&temp_meta, staged.as_file())?;
+            if temp_meta.len() != pre_meta.len() {
+                return Err(VaultError::Backend(
+                    "staged file changed during publish".into(),
+                ));
+            }
+            self.root.entry(&rel, false)?;
+            file_metadata(&path)?;
+            persist_file(staged, &path, matches!(entry, Entry::Meta) || immutable)
+        };
+        match installed {
+            Ok(_) => self.sync_parent(&rel),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                self.check_existing_staged(entry, e.file)
+            }
+            Err(e) => Err(VaultError::from(e.error)),
+        }
+    }
+
     fn persist(&self, entry: Entry<'_>, data: &[u8]) -> Result<(), VaultError> {
         if data.is_empty() || data.len() as u64 > entry.limit() {
             return Err(VaultError::Backend("invalid vault entry size".into()));
@@ -244,7 +425,7 @@ impl LocalFsVault {
         let rel = entry.path();
         let path = self.root.entry(&rel, true)?;
         let exists = {
-            let _lock = self.root.lock_shared()?;
+            let _lock = self.root.lock_entry_shared(&rel)?;
             file_metadata(&path)?.is_some()
         };
         let tmp = self.root.directory(Path::new(".tmp"), true)?;
@@ -260,7 +441,7 @@ impl LocalFsVault {
         staged.as_file().sync_all()?;
 
         let installed = {
-            let _lock = self.root.lock_exclusive()?;
+            let _lock = self.root.lock_entry_exclusive(&rel)?;
             self.root.directory(Path::new(".tmp"), false)?;
             let temp_meta = file_metadata(staged.path())?
                 .ok_or_else(|| VaultError::Backend("missing staged file".into()))?;
@@ -295,8 +476,8 @@ impl FsRoot {
     }
 
     fn read_entry(&self, entry: Entry<'_>) -> io::Result<Bytes> {
-        let _lock = self.lock_shared()?;
         let rel = entry.path();
+        let _lock = self.lock_entry_shared(&rel)?;
         let (file, meta) = self.open_entry(&rel)?;
         if meta.len() > entry.limit() {
             return Err(io::Error::other("vault entry exceeds read cap"));
@@ -322,7 +503,10 @@ impl FsRoot {
     }
 
     fn head_entry(&self, path: &str) -> Result<Option<u64>, VaultError> {
-        let _lock = self.lock_shared()?;
+        let _lock = match self.lock_entry_shared(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
         match self.entry(path, false) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             result => Ok(self.file_metadata(&result?)?.map(|meta| meta.len())),
@@ -330,8 +514,8 @@ impl FsRoot {
     }
 
     fn list_case(&self, id: &CaseId, refs: &mut Vec<RefKey>) -> io::Result<()> {
-        let _lock = self.lock_shared()?;
         let case_dir = Path::new("refs").join(id.as_str());
+        let _lock = self.lock_dir_shared(&case_dir)?;
         let dir = self.directory(&case_dir, false)?;
         for entry in fs::read_dir(dir)? {
             let file = entry?;
@@ -359,6 +543,26 @@ impl FsRoot {
         Ok(())
     }
 
+    fn list_case_ids(&self) -> io::Result<Vec<CaseId>> {
+        let _lock = self.lock_dir_shared(Path::new("refs"))?;
+        let dir = self.directory(Path::new("refs"), false)?;
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let file = entry?;
+            if !file.file_type()?.is_dir() {
+                return Err(io::Error::other("invalid case directory"));
+            }
+            let name = file
+                .file_name()
+                .into_string()
+                .map_err(|_| io::Error::other("invalid case directory"))?;
+            let id =
+                CaseId::parse(name).map_err(|_| io::Error::other("invalid case identifier"))?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
     fn list(&self, case: Option<&CaseId>) -> io::Result<Vec<RefKey>> {
         match self.collect_refs(case) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
@@ -371,26 +575,75 @@ impl FsRoot {
         if let Some(id) = case {
             self.list_case(id, &mut refs)?;
         } else {
-            let dir = self.directory(Path::new("refs"), false)?;
-            for entry in fs::read_dir(dir)? {
-                let file = entry?;
-                if !file.file_type()?.is_dir() {
-                    return Err(io::Error::other("invalid case directory"));
-                }
-                let name = file
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| io::Error::other("invalid case directory"))?;
-                let id =
-                    CaseId::parse(name).map_err(|_| io::Error::other("invalid case identifier"))?;
+            for id in self.list_case_ids()? {
                 self.list_case(&id, &mut refs)?;
             }
         }
         Ok(refs)
     }
 
+    fn list_page(
+        &self,
+        case: Option<&CaseId>,
+        after: Option<&RefKey>,
+        limit: usize,
+    ) -> io::Result<RefPage> {
+        if limit == 0 {
+            return Ok(RefPage {
+                refs: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        if let Some(id) = case {
+            let refs = match self.collect_refs(Some(id)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+                result => result?,
+            };
+            return Ok(paginate_refs(refs, after, limit));
+        }
+        let mut ids = match self.list_case_ids() {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(RefPage {
+                    refs: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+            result => result?,
+        };
+        ids.sort_unstable();
+        let mut page = Vec::new();
+        for id in ids {
+            if after.is_some_and(|cursor| id < cursor.case_id) {
+                continue;
+            }
+            let mut case_refs = Vec::new();
+            match self.list_case(&id, &mut case_refs) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                result => result?,
+            }
+            case_refs.sort_unstable();
+            for key in case_refs {
+                if after.is_some_and(|cursor| &key <= cursor) {
+                    continue;
+                }
+                if page.len() == limit {
+                    let next_cursor = page.last().cloned();
+                    return Ok(RefPage {
+                        refs: page,
+                        next_cursor,
+                    });
+                }
+                page.push(key);
+            }
+        }
+        Ok(RefPage {
+            refs: page,
+            next_cursor: None,
+        })
+    }
+
     fn local_health(&self, backend_id: &str) -> Result<BackendHealth, VaultError> {
-        let _lock = self.lock_shared()?;
+        let _lock = self.lock_dir_shared(Path::new(""))?;
         let path = self.entry(VAULT_META_PATH, false)?;
         let present = self.file_metadata(&path)?.is_some();
         Ok(if present {
@@ -447,6 +700,15 @@ impl SanitizedVaultReader for FsRoot {
         })
     }
 
+    fn list_refs_page<'a>(
+        &'a self,
+        case_id: Option<&'a CaseId>,
+        after: Option<&'a RefKey>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<RefPage, VaultError>> {
+        Box::pin(async move { Ok(self.list_page(case_id, after, limit)?) })
+    }
+
     fn get_vault_meta(&self) -> BoxFuture<'_, Result<VaultMeta, VaultError>> {
         Box::pin(async move { parse_meta(&self.read_entry(Entry::Meta)?) })
     }
@@ -490,6 +752,19 @@ impl Store for LocalFsVault {
         case: Option<&CaseId>,
     ) -> impl Future<Output = Result<Vec<RefKey>, VaultError>> + Send {
         std::future::ready(self.root.list(case).map_err(VaultError::from))
+    }
+
+    fn refs_page(
+        &self,
+        case: Option<&CaseId>,
+        after: Option<&RefKey>,
+        limit: usize,
+    ) -> impl Future<Output = Result<RefPage, VaultError>> + Send {
+        std::future::ready(
+            self.root
+                .list_page(case, after, limit)
+                .map_err(VaultError::from),
+        )
     }
 
     fn health(&self) -> impl Future<Output = Result<BackendHealth, VaultError>> + Send {

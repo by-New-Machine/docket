@@ -750,3 +750,141 @@ async fn legacy_fs_writes_reject_empty_payloads_and_oversized_meta() -> TestResu
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn streaming_staged_file_persists_replays_conflicts_and_cleans_on_drop() -> TestResult {
+    use std::io::{Read, Write};
+
+    let dir = TempDir::new()?;
+    let vault = LocalFsVault::open_or_create(dir.path())?.with_noclobber_writes(true);
+    let digest = blake3_of(b"streamed-object")?;
+    let id = CaseId::parse("stream-case")?;
+    let rev = RevisionNumber::new(1)?;
+
+    // Multi-block payload (> 128 KiB) to exercise chunked comparison.
+    let mut payload = vec![0x5a_u8; 140 * 1024 + 19];
+    payload[..22].copy_from_slice(b"age-encryption.org/v1\n");
+
+    // Dropping an uncommitted staged file must leave zero files in `.tmp/`.
+    {
+        let mut abandoned = vault.create_staging_file()?;
+        #[cfg(unix)]
+        assert_eq!(
+            abandoned.as_file().metadata()?.permissions().mode() & 0o7777,
+            0o600
+        );
+        abandoned.write_all(&payload[..1024])?;
+    }
+    assert_eq!(fs::read_dir(dir.path().join(".tmp"))?.count(), 0);
+
+    // Stream write and publish object.
+    let mut staged = vault.create_staging_file()?;
+    for chunk in payload.chunks(8192) {
+        staged.write_all(chunk)?;
+    }
+    vault.persist_object_file(KeyDomain::Raw, &digest, staged)?;
+    assert_eq!(vault.get_object(KeyDomain::Raw, &digest).await?, payload);
+
+    // Idempotent replay succeeds via streaming comparison and removes temp file.
+    let mut replay = vault.create_staging_file()?;
+    replay.write_all(&payload)?;
+    vault.persist_object_file(KeyDomain::Raw, &digest, replay)?;
+    assert_eq!(fs::read_dir(dir.path().join(".tmp"))?.count(), 0);
+
+    // Conflicting last byte fails with Conflict and leaves original intact.
+    let mut conflicting = payload.clone();
+    if let Some(last) = conflicting.last_mut() {
+        *last ^= 0xff;
+    }
+    let mut bad = vault.create_staging_file()?;
+    bad.write_all(&conflicting)?;
+    assert!(matches!(
+        vault.persist_object_file(KeyDomain::Raw, &digest, bad),
+        Err(VaultError::Conflict(_))
+    ));
+    assert_eq!(vault.get_object(KeyDomain::Raw, &digest).await?, payload);
+    assert_eq!(fs::read_dir(dir.path().join(".tmp"))?.count(), 0);
+
+    // Stream write ref and read back via open_ref_file.
+    let mut staged_ref = vault.create_staging_file()?;
+    staged_ref.write_all(&payload)?;
+    vault.persist_ref_file(&id, rev, staged_ref)?;
+    let (mut ref_file, len) = vault.open_ref_file(&id, rev)?;
+    assert_eq!(len, payload.len() as u64);
+    let mut read_back = Vec::new();
+    ref_file.read_to_end(&mut read_back)?;
+    assert_eq!(read_back, payload);
+    assert_eq!(fs::read_dir(dir.path().join(".tmp"))?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_fs_and_readonly_list_refs_page_in_deterministic_cursor_order() -> TestResult {
+    let dir = TempDir::new()?;
+    let vault = LocalFsVault::open_or_create(dir.path())?;
+    let case_a = CaseId::parse("2026-12-03_t3_aaaaaaaa")?;
+    let case_b = CaseId::parse("2026-12-03_t3_bbbbbbbb")?;
+    let case_c = CaseId::parse("2026-12-03_t3_cccccccc")?;
+    for (case_id, rev) in [
+        (&case_c, 1),
+        (&case_a, 10),
+        (&case_a, 2),
+        (&case_a, 1),
+        (&case_b, 1),
+    ] {
+        vault
+            .put_ref(
+                case_id,
+                RevisionNumber::new(rev)?,
+                Bytes::from_static(b"age-encryption.org/v1\nref"),
+            )
+            .await?;
+    }
+
+    let expected = vault.list_refs(None).await?;
+    assert_eq!(expected.len(), 5);
+
+    let mut walked = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = vault.list_refs_page(None, cursor.as_ref(), 2).await?;
+        pages += 1;
+        walked.extend(page.refs);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(walked, expected);
+
+    let filtered = vault.list_refs_page(Some(&case_a), None, 2).await?;
+    assert_eq!(
+        filtered
+            .refs
+            .iter()
+            .map(|k| k.revision.get())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(filtered.next_cursor.is_some());
+    let filtered_next = vault
+        .list_refs_page(Some(&case_a), filtered.next_cursor.as_ref(), 2)
+        .await?;
+    assert_eq!(
+        filtered_next
+            .refs
+            .iter()
+            .map(|k| k.revision.get())
+            .collect::<Vec<_>>(),
+        vec![10]
+    );
+    assert!(filtered_next.next_cursor.is_none());
+
+    let readonly = LocalFsVault::open_readonly(dir.path())?;
+    let ro_page = readonly.list_refs_page(None, None, 3).await?;
+    assert_eq!(ro_page.refs, expected[..3]);
+    assert_eq!(ro_page.next_cursor.as_ref(), Some(&expected[2]));
+    Ok(())
+}

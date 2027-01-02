@@ -25,7 +25,7 @@ pub use cas::{
 pub use crypto::AgeSanitizedKeyRing;
 #[cfg(feature = "remote-http")]
 pub use http_backend::*;
-pub use local_fs::LocalFsVault;
+pub use local_fs::{LocalFsVault, StagedVaultFile, StagedVaultPath};
 pub use replicate::{ReplicationOutcome, ReplicationReport, replicate_revision_opaque};
 pub use store::MAX_CIPHERTEXT_BYTES;
 
@@ -59,6 +59,43 @@ pub enum VaultError {
 pub struct RefKey {
     pub case_id: CaseId,
     pub revision: RevisionNumber,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefPage {
+    pub refs: Vec<RefKey>,
+    pub next_cursor: Option<RefKey>,
+}
+
+pub(crate) fn paginate_refs(
+    mut refs: Vec<RefKey>,
+    after: Option<&RefKey>,
+    limit: usize,
+) -> RefPage {
+    if limit == 0 {
+        return RefPage {
+            refs: Vec::new(),
+            next_cursor: None,
+        };
+    }
+    refs.sort_unstable();
+    refs.dedup();
+    let mut iter = refs
+        .into_iter()
+        .filter(|key| after.is_none_or(|cursor| key > cursor));
+    let mut page = Vec::new();
+    for key in iter.by_ref().take(limit) {
+        page.push(key);
+    }
+    let next_cursor = if iter.next().is_some() {
+        page.last().cloned()
+    } else {
+        None
+    };
+    RefPage {
+        refs: page,
+        next_cursor,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +243,18 @@ pub trait SanitizedVaultReader: Send + Sync {
         &'a self,
         case_id: Option<&'a CaseId>,
     ) -> BoxFuture<'a, Result<Vec<RefKey>, VaultError>>;
+
+    fn list_refs_page<'a>(
+        &'a self,
+        case_id: Option<&'a CaseId>,
+        after: Option<&'a RefKey>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<RefPage, VaultError>> {
+        Box::pin(async move {
+            let all = self.list_refs(case_id).await?;
+            Ok(paginate_refs(all, after, limit))
+        })
+    }
 
     fn get_vault_meta(&self) -> BoxFuture<'_, Result<VaultMeta, VaultError>>;
 
