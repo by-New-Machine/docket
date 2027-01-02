@@ -361,6 +361,8 @@ impl ReloadingIndex {
 
     fn sweep_current(&self) -> Result<(), IndexError> {
         let stamp = FileStamp::read(&self.path)?;
+        #[cfg(not(unix))]
+        let _ = stamp;
         #[cfg(unix)]
         {
             let last_dev_ino = self
@@ -639,8 +641,17 @@ impl ServerHandler for Gateway {
                 let index = gateway.reader.index();
                 let path = &index.path;
                 let stamp = FileStamp::read(path).map_err(|_| read_error())?;
-                let result = runtime
-                    .block_on(gateway.server().call_tool(request.clone(), context.clone()))?;
+                let result = match runtime
+                    .block_on(gateway.server().call_tool(request.clone(), context.clone()))
+                {
+                    Ok(result) => result,
+                    Err(err) => {
+                        if stamp.verify(path).is_err() {
+                            let _ = index.sweep_current();
+                        }
+                        return Err(err);
+                    }
+                };
                 if stamp.verify(path).is_ok() {
                     return Ok(result);
                 }
@@ -659,7 +670,15 @@ impl ServerHandler for Gateway {
                     }
                 }
                 sweep_res.map_err(|_| read_error())?;
-                let retried = runtime.block_on(gateway.server().call_tool(request, context))?;
+                let retried = match runtime.block_on(gateway.server().call_tool(request, context)) {
+                    Ok(retried) => retried,
+                    Err(err) => {
+                        if next.verify(path).is_err() {
+                            let _ = index.sweep_current();
+                        }
+                        return Err(err);
+                    }
+                };
                 if next.verify(path).is_err() {
                     let _ = index.sweep_current();
                     return Err(read_error());
