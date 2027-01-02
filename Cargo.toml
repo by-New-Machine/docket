@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
@@ -66,16 +66,16 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 url = "2"
 zstd = "0.14"
 
-docket-spec = { version = "0.4.1", path = "crates/docket-spec" }
-docket-redact = { version = "0.4.1", path = "crates/docket-redact" }
-docket-pipeline = { version = "0.4.1", path = "crates/docket-pipeline" }
-docket-adapters = { version = "0.4.1", path = "crates/docket-adapters" }
-docket-vault = { version = "0.4.1", path = "crates/docket-vault" }
-docket-vault-raw = { version = "0.4.1", path = "crates/docket-vault-raw" }
-docket-index = { version = "0.4.1", path = "crates/docket-index" }
-docket-gateway = { version = "0.4.1", path = "crates/docket-gateway" }
-docket-export = { version = "0.4.1", path = "crates/docket-export" }
-docket-improve = { version = "0.4.1", path = "crates/docket-improve" }
+docket-spec = { version = "0.4.2", path = "crates/docket-spec" }
+docket-redact = { version = "0.4.2", path = "crates/docket-redact" }
+docket-pipeline = { version = "0.4.2", path = "crates/docket-pipeline" }
+docket-adapters = { version = "0.4.2", path = "crates/docket-adapters" }
+docket-vault = { version = "0.4.2", path = "crates/docket-vault" }
+docket-vault-raw = { version = "0.4.2", path = "crates/docket-vault-raw" }
+docket-index = { version = "0.4.2", path = "crates/docket-index" }
+docket-gateway = { version = "0.4.2", path = "crates/docket-gateway" }
+docket-export = { version = "0.4.2", path = "crates/docket-export" }
+docket-improve = { version = "0.4.2", path = "crates/docket-improve" }
 
 [profile.release]
 lto = "thin"
