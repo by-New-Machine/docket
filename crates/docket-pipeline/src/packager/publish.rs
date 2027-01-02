@@ -112,8 +112,8 @@ fn sync_directory(path: &Path) -> Result<(), AdapterError> {
 }
 
 pub(super) struct StagedDir {
-    parent: PathBuf,
-    final_dir: PathBuf,
+    staging_root: PathBuf,
+    case_id: String,
     tmp_guard: TempDir,
     refuse_existing: bool,
     rev: RevisionNumber,
@@ -129,29 +129,32 @@ impl StagedDir {
         rev: RevisionNumber,
         refuse_existing: bool,
     ) -> Result<Self, AdapterError> {
-        let parent = ensure_dir_0700_stepwise(staging_root, &PathBuf::from("cases").join(case_id))?;
-        let final_dir = parent.join(format!("rev-{}", rev.get()));
-        if refuse_existing && fs::symlink_metadata(&final_dir).is_ok() {
+        let root = ensure_dir_0700_stepwise(staging_root, Path::new(""))?;
+        let candidate_final = root
+            .join("cases")
+            .join(case_id)
+            .join(format!("rev-{}", rev.get()));
+        if refuse_existing && fs::symlink_metadata(&candidate_final).is_ok() {
             return Err(AdapterError::SourceIo(format!(
                 "refusing to overwrite existing stage dir: {}",
-                final_dir.display()
+                candidate_final.display()
             )));
         }
 
-        let tmp_guard = tempfile::Builder::new()
-            .prefix(".tmp-stage-")
-            .tempdir_in(&parent)
-            .map_err(|e| AdapterError::SourceIo(format!("create temp stage dir failed: {e}")))?;
+        let mut tmp_builder = tempfile::Builder::new();
+        tmp_builder.prefix(".tmp-stage-");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(tmp_guard.path(), fs::Permissions::from_mode(0o700))
-                .map_err(|e| AdapterError::SourceIo(format!("chmod temp stage dir failed: {e}")))?;
+            tmp_builder.permissions(fs::Permissions::from_mode(0o700));
         }
+        let tmp_guard = tmp_builder
+            .tempdir_in(&root)
+            .map_err(|e| AdapterError::SourceIo(format!("create temp stage dir failed: {e}")))?;
 
         Ok(Self {
-            parent,
-            final_dir,
+            staging_root: root,
+            case_id: case_id.to_owned(),
             tmp_guard,
             refuse_existing,
             rev,
@@ -288,21 +291,27 @@ impl StagedDir {
         #[cfg(unix)]
         sync_directory(self.tmp_guard.path())?;
 
-        let had_existing = fs::symlink_metadata(&self.final_dir).is_ok();
+        let parent = ensure_dir_0700_stepwise(
+            &self.staging_root,
+            &PathBuf::from("cases").join(&self.case_id),
+        )?;
+        let final_dir = parent.join(format!("rev-{}", self.rev.get()));
+
+        let had_existing = fs::symlink_metadata(&final_dir).is_ok();
         if self.refuse_existing && had_existing {
             return Err(AdapterError::SourceIo(format!(
                 "refusing to overwrite existing stage dir: {}",
-                self.final_dir.display()
+                final_dir.display()
             )));
         }
         let backup_dir = if !self.refuse_existing && had_existing {
             let seq = BACKUP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let bak = self.parent.join(format!(
+            let bak = parent.join(format!(
                 ".bak-stage-rev-{}-{}-{seq}",
                 self.rev.get(),
                 std::process::id()
             ));
-            fs::rename(&self.final_dir, &bak).map_err(|e| {
+            fs::rename(&final_dir, &bak).map_err(|e| {
                 AdapterError::SourceIo(format!("move existing stage dir failed: {e}"))
             })?;
             Some(bak)
@@ -310,9 +319,9 @@ impl StagedDir {
             None
         };
 
-        if let Err(err) = fs::rename(self.tmp_guard.path(), &self.final_dir) {
+        if let Err(err) = fs::rename(self.tmp_guard.path(), &final_dir) {
             if let Some(bak) = backup_dir {
-                let _ = fs::rename(&bak, &self.final_dir);
+                let _ = fs::rename(&bak, &final_dir);
             }
             return Err(AdapterError::SourceIo(format!(
                 "commit staged dir failed: {err}"
@@ -323,8 +332,8 @@ impl StagedDir {
             let _ = fs::remove_dir_all(&bak);
         }
         #[cfg(unix)]
-        sync_directory(&self.parent)?;
-        Ok(self.final_dir)
+        sync_directory(&parent)?;
+        Ok(final_dir)
     }
 }
 
