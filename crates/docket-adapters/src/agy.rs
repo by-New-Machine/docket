@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use docket_spec::{OutcomeOrigin, SafeFilename};
 
-use self::summaries::{ConversationSummary, load_summaries, load_summary_for_id};
+use self::summaries::{ConversationSummary, load_summaries_for_ids, load_summary_for_id};
 use self::transcript::{TranscriptMeta, load_transcript, scan_transcript_meta};
 use docket_pipeline::hash::{safe_id_part, truncate_chars};
 use docket_pipeline::jsonl_stream::{compare_timestamps, newer_timestamp, valid_native_id};
@@ -196,7 +196,6 @@ impl AgyAdapter {
         if !check_regular_dir(root, self.strict_roots, "Antigravity root")? {
             return Ok(());
         }
-        let db_map = load_summaries(root, self.backup_max_bytes)?;
         let brain = root.join("brain");
         if !check_regular_dir(&brain, self.strict_roots, "Antigravity brain directory")? {
             return Ok(());
@@ -204,6 +203,8 @@ impl AgyAdapter {
         let entries = fs::read_dir(&brain).map_err(|e| {
             AdapterError::SourceIo(format!("read Antigravity brain directory failed: {e}"))
         })?;
+        let mut found = Vec::new();
+        let mut ids = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| {
                 AdapterError::SourceIo(format!("read Antigravity brain entry failed: {e}"))
@@ -224,6 +225,11 @@ impl AgyAdapter {
             let Some(transcript_path) = locate_transcript_in_conv(&conv_dir, false)? else {
                 continue;
             };
+            ids.push(conv_id.clone());
+            found.push((conv_id, transcript_path));
+        }
+        let db_map = load_summaries_for_ids(root, &ids, self.backup_max_bytes)?;
+        for (conv_id, transcript_path) in found {
             let tr_meta = match scan_transcript_meta(&transcript_path, self.limits) {
                 Ok(meta) => meta,
                 Err(AdapterError::OversizedRecord(_)) => TranscriptMeta::default(),

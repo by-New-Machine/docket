@@ -12,6 +12,14 @@ pub(super) struct Conversation {
 }
 
 impl Conversation {
+    pub(super) fn apply_line(&mut self, line: &[u8]) {
+        if !line.iter().all(u8::is_ascii_whitespace)
+            && let Ok(Value::Object(record)) = serde_json::from_slice(line)
+        {
+            self.apply(record);
+        }
+    }
+
     pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
         let mut state = Self::default();
         for line in bytes.split(|byte| *byte == b'\n') {

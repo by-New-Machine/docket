@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use docket_spec::{
@@ -433,10 +434,83 @@ fn backup_via_online_api(resolved: &Path, snap_path: &Path) -> Result<(), Adapte
     Ok(())
 }
 
-fn read_large_db<T, F>(resolved: &Path, reader: F) -> Result<T, AdapterError>
-where
-    F: FnOnce(&Connection) -> Result<T, AdapterError>,
-{
+#[derive(Debug)]
+enum LargeSnapshotMode {
+    LiveWal,
+    IdleClean { before: FileStamp },
+}
+
+/// Reusable read-only SQLite snapshot shared across a batch `discover()` + N `load_session()` pass.
+///
+/// Normal databases (`<= backup_max_bytes`) are snapshotted once into a private `0700` temp dir
+/// that is deleted automatically on drop. Large databases (`> backup_max_bytes`) hold either a
+/// deferred read transaction (`LiveWal`) or an immutable read handle verified against the source
+/// file stamp on every call (`IdleClean`).
+#[derive(Debug)]
+pub struct SharedSqliteSnapshot {
+    _tmp: Option<TempDir>,
+    resolved_path: PathBuf,
+    large_mode: Option<LargeSnapshotMode>,
+    conn: Mutex<Connection>,
+}
+
+impl SharedSqliteSnapshot {
+    pub fn open(db_path: &Path, backup_max_bytes: u64) -> Result<Self, AdapterError> {
+        let (resolved, total_bytes, effective_backup_max) =
+            resolve_and_validate_sqlite(db_path, backup_max_bytes)?;
+        if total_bytes > effective_backup_max {
+            let (conn, large_mode) = open_large_db(&resolved)?;
+            return Ok(Self {
+                _tmp: None,
+                resolved_path: resolved,
+                large_mode: Some(large_mode),
+                conn: Mutex::new(conn),
+            });
+        }
+        let (tmp, conn) = open_temp_snapshot(&resolved, effective_backup_max)?;
+        Ok(Self {
+            _tmp: Some(tmp),
+            resolved_path: resolved,
+            large_mode: None,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn with_conn<T, F>(&self, reader: F) -> Result<T, AdapterError>
+    where
+        F: FnOnce(&Connection) -> Result<T, AdapterError>,
+    {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AdapterError::SourceIo("shared SQLite snapshot lock poisoned".into()))?;
+        let result = reader(&conn)?;
+        if let Some(LargeSnapshotMode::IdleClean { before }) = &self.large_mode {
+            let after = file_stamp(&self.resolved_path)?;
+            if after.as_ref() != Some(before)
+                || classify_source_mode(&self.resolved_path) != SqliteSourceMode::IdleClean
+            {
+                return Err(AdapterError::SourceIo(
+                    "large sqlite db changed during immutable read; aborting torn snapshot"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl Drop for SharedSqliteSnapshot {
+    fn drop(&mut self) {
+        if matches!(self.large_mode, Some(LargeSnapshotMode::LiveWal))
+            && let Ok(conn) = self.conn.get_mut()
+        {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn open_large_db(resolved: &Path) -> Result<(Connection, LargeSnapshotMode), AdapterError> {
     let _ = validate_sqlite_files(resolved)?;
     match classify_source_mode(resolved) {
         SqliteSourceMode::LiveWal => {
@@ -453,12 +527,12 @@ where
                 .map_err(|e| sqlite_error("set query_only failed", &e))?;
             conn.execute_batch("BEGIN DEFERRED")
                 .map_err(|e| sqlite_error("begin readonly snapshot tx failed", &e))?;
-            let res = reader(&conn);
-            let _ = conn.execute_batch("ROLLBACK");
-            res
+            Ok((conn, LargeSnapshotMode::LiveWal))
         }
         SqliteSourceMode::IdleClean => {
-            let before = file_stamp(resolved)?;
+            let before = file_stamp(resolved)?.ok_or_else(|| {
+                AdapterError::SourceIo("large sqlite db disappeared before immutable open".into())
+            })?;
             let uri = sqlite_immutable_uri(resolved)?;
             let conn = Connection::open_with_flags(
                 uri,
@@ -468,20 +542,7 @@ where
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )
             .map_err(|e| sqlite_error("open large immutable db failed", &e))?;
-            let result = reader(&conn)?;
-            drop(conn);
-
-            let after = file_stamp(resolved)?;
-            if before.is_none()
-                || before != after
-                || classify_source_mode(resolved) != SqliteSourceMode::IdleClean
-            {
-                return Err(AdapterError::SourceIo(
-                    "large sqlite db changed during immutable read; aborting torn snapshot"
-                        .to_owned(),
-                ));
-            }
-            Ok(result)
+            Ok((conn, LargeSnapshotMode::IdleClean { before }))
         }
         SqliteSourceMode::IdleEmptyOrStaleWal | SqliteSourceMode::LiveRollbackJournal => {
             Err(AdapterError::SourceIo(
@@ -495,6 +556,34 @@ where
     }
 }
 
+fn read_large_db<T, F>(resolved: &Path, reader: F) -> Result<T, AdapterError>
+where
+    F: FnOnce(&Connection) -> Result<T, AdapterError>,
+{
+    let (conn, mode) = open_large_db(resolved)?;
+    let res = reader(&conn);
+    match mode {
+        LargeSnapshotMode::LiveWal => {
+            let _ = conn.execute_batch("ROLLBACK");
+            res
+        }
+        LargeSnapshotMode::IdleClean { before } => {
+            let result = res?;
+            drop(conn);
+            let after = file_stamp(resolved)?;
+            if after.as_ref() != Some(&before)
+                || classify_source_mode(resolved) != SqliteSourceMode::IdleClean
+            {
+                return Err(AdapterError::SourceIo(
+                    "large sqlite db changed during immutable read; aborting torn snapshot"
+                        .to_owned(),
+                ));
+            }
+            Ok(result)
+        }
+    }
+}
+
 #[cfg(unix)]
 fn restrict_dir_mode(path: &Path) -> Result<(), AdapterError> {
     use std::os::unix::fs::PermissionsExt;
@@ -502,14 +591,10 @@ fn restrict_dir_mode(path: &Path) -> Result<(), AdapterError> {
         .map_err(|e| AdapterError::SourceIo(format!("chmod temp dir failed: {e}")))
 }
 
-pub fn with_readonly_sqlite_snapshot<T, F>(
+fn resolve_and_validate_sqlite(
     db_path: &Path,
     backup_max_bytes: u64,
-    reader: F,
-) -> Result<T, AdapterError>
-where
-    F: FnOnce(&Connection) -> Result<T, AdapterError>,
-{
+) -> Result<(PathBuf, u64, u64), AdapterError> {
     if has_relative_prefix_or_root(db_path)
         || (db_path.is_absolute() && !is_allowed_local_disk_path(db_path))
     {
@@ -532,10 +617,13 @@ where
     let effective_backup_max = backup_max_bytes.min(WINDOWS_LOCK_BYTE_CAP);
     #[cfg(not(windows))]
     let effective_backup_max = backup_max_bytes;
-    if total_bytes > effective_backup_max {
-        return read_large_db(&resolved, reader);
-    }
+    Ok((resolved, total_bytes, effective_backup_max))
+}
 
+fn open_temp_snapshot(
+    resolved: &Path,
+    effective_backup_max: u64,
+) -> Result<(TempDir, Connection), AdapterError> {
     let tmp = TempDir::new()
         .map_err(|e| AdapterError::SourceIo(format!("create temp snapshot dir failed: {e}")))?;
     #[cfg(unix)]
@@ -544,21 +632,21 @@ where
 
     let mut copied = false;
     for _ in 0..IDLE_COPY_ATTEMPTS {
-        let _ = validate_sqlite_files(&resolved)?;
-        if try_consistent_idle_copy(&resolved, &snap_path, effective_backup_max) {
+        let _ = validate_sqlite_files(resolved)?;
+        if try_consistent_idle_copy(resolved, &snap_path, effective_backup_max) {
             copied = true;
             break;
         }
-        if !is_idle_copy_safe(classify_source_mode(&resolved)) {
+        if !is_idle_copy_safe(classify_source_mode(resolved)) {
             break;
         }
     }
 
     if !copied {
-        let _ = validate_sqlite_files(&resolved)?;
-        match classify_source_mode(&resolved) {
+        let _ = validate_sqlite_files(resolved)?;
+        match classify_source_mode(resolved) {
             SqliteSourceMode::LiveWal | SqliteSourceMode::LiveRollbackJournal => {
-                backup_via_online_api(&resolved, &snap_path)?;
+                backup_via_online_api(resolved, &snap_path)?;
             }
             SqliteSourceMode::IdleClean
             | SqliteSourceMode::IdleEmptyOrStaleWal
@@ -576,6 +664,23 @@ where
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| sqlite_error("open snapshot readonly failed", &e))?;
+    Ok((tmp, conn))
+}
+
+pub fn with_readonly_sqlite_snapshot<T, F>(
+    db_path: &Path,
+    backup_max_bytes: u64,
+    reader: F,
+) -> Result<T, AdapterError>
+where
+    F: FnOnce(&Connection) -> Result<T, AdapterError>,
+{
+    let (resolved, total_bytes, effective_backup_max) =
+        resolve_and_validate_sqlite(db_path, backup_max_bytes)?;
+    if total_bytes > effective_backup_max {
+        return read_large_db(&resolved, reader);
+    }
+    let (_tmp, conn) = open_temp_snapshot(&resolved, effective_backup_max)?;
     reader(&conn)
 }
 

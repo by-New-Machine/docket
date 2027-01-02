@@ -3,14 +3,24 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use docket_spec::HexDigest64;
 use serde_json::Value;
 
-use docket_pipeline::{AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES};
+use super::replay::Conversation;
+use docket_pipeline::hash::sha256_digest;
+use docket_pipeline::jsonl_stream::load_jsonl_stream;
+use docket_pipeline::{
+    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, RawArtifactData, RolloutLimits,
+};
 
 const HEADER_BYTES: u64 = 64 * 1024;
 
 pub(super) enum Transcript {
-    Complete(Bytes),
+    Complete {
+        raw_data: RawArtifactData,
+        raw_sha256: HexDigest64,
+        record: Conversation,
+    },
     Oversized,
 }
 
@@ -31,6 +41,7 @@ fn session_file(path: &Path) -> bool {
 pub(super) fn visit(
     root: &Path,
     requested: Option<&str>,
+    limits: RolloutLimits,
     mut accept: impl FnMut(PathBuf, Transcript),
 ) -> Result<(), AdapterError> {
     let root = root.components().as_path();
@@ -75,7 +86,7 @@ pub(super) fn visit(
             } else if in_chats
                 && meta.is_file()
                 && session_file(&path)
-                && let Some(data) = read(&path, &meta, requested)
+                && let Some(data) = read(&path, &meta, requested, limits)
             {
                 accept(path, data);
             }
@@ -111,7 +122,38 @@ fn prefix_matches_session_id(prefix: &[u8], requested: &str) -> bool {
     false
 }
 
-fn read(path: &Path, before: &Metadata, requested: Option<&str>) -> Option<Transcript> {
+fn is_jsonl(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+}
+
+fn read_jsonl_spooled(path: &Path, limits: RolloutLimits) -> Option<Transcript> {
+    let mut state = Conversation::default();
+    let res = load_jsonl_stream(path, limits, "Gemini CLI session", |_line_no, line| {
+        state.apply_line(line);
+        Ok(())
+    });
+    match res {
+        Ok((raw_data, raw_sha256)) => {
+            state.field("sessionId")?;
+            Some(Transcript::Complete {
+                raw_data,
+                raw_sha256,
+                record: state,
+            })
+        }
+        Err(AdapterError::OversizedRecord(_)) => Some(Transcript::Oversized),
+        Err(_) => None,
+    }
+}
+
+fn read(
+    path: &Path,
+    before: &Metadata,
+    requested: Option<&str>,
+    limits: RolloutLimits,
+) -> Option<Transcript> {
     let file = File::open(path).ok()?;
     let opened = file.metadata().ok()?;
     if !opened.is_file() {
@@ -125,21 +167,63 @@ fn read(path: &Path, before: &Metadata, requested: Option<&str>) -> Option<Trans
         }
     }
     let size = before.len().max(opened.len());
-    if size > DEFAULT_MAX_DECOMPRESSED_BYTES {
+    let single_limit = limits
+        .single_object_bytes
+        .min(DEFAULT_MAX_DECOMPRESSED_BYTES);
+    if size > single_limit {
+        if is_jsonl(path) && size <= limits.max_raw_bytes {
+            let mut prefix = Vec::new();
+            file.take(HEADER_BYTES).read_to_end(&mut prefix).ok()?;
+            if let Some(id) = requested {
+                if !prefix_matches_session_id(&prefix, id) {
+                    return None;
+                }
+                return read_jsonl_spooled(path, limits);
+            }
+            // During discovery, do not spool multi-hundred-MiB files; parse the header only.
+            let mut record = Conversation::default();
+            for line in prefix.split(|b| *b == b'\n') {
+                record.apply_line(line);
+            }
+            let _ = record.field("sessionId")?;
+            let raw_sha256 = sha256_digest(&[]).ok()?;
+            return Some(Transcript::Complete {
+                raw_data: RawArtifactData::Single(Bytes::new()),
+                raw_sha256,
+                record,
+            });
+        }
         let id = requested?;
         let mut prefix = Vec::new();
         file.take(HEADER_BYTES).read_to_end(&mut prefix).ok()?;
         return prefix_matches_session_id(&prefix, id).then_some(Transcript::Oversized);
     }
     let mut bytes = Vec::with_capacity(usize::try_from(size).ok()?);
-    file.take(DEFAULT_MAX_DECOMPRESSED_BYTES + 1)
+    file.take(single_limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
+    if bytes.len() as u64 > single_limit {
+        if is_jsonl(path) && requested.is_some() {
+            let cap = usize::try_from(HEADER_BYTES).unwrap_or(usize::MAX);
+            let header = &bytes[..bytes.len().min(cap)];
+            if let Some(id) = requested
+                && !prefix_matches_session_id(header, id)
+            {
+                return None;
+            }
+            return read_jsonl_spooled(path, limits);
+        }
         let id = requested?;
         let cap = usize::try_from(HEADER_BYTES).unwrap_or(usize::MAX);
         let header = &bytes[..bytes.len().min(cap)];
         return prefix_matches_session_id(header, id).then_some(Transcript::Oversized);
     }
-    Some(Transcript::Complete(Bytes::from(bytes)))
+    let raw_bytes = Bytes::from(bytes);
+    let record = Conversation::parse(&raw_bytes)?;
+    let raw_sha256 = sha256_digest(&raw_bytes).ok()?;
+    Some(Transcript::Complete {
+        raw_data: RawArtifactData::Single(raw_bytes),
+        raw_sha256,
+        record,
+    })
 }

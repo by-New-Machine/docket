@@ -9,6 +9,7 @@ pub mod packager;
 pub mod plugin;
 pub mod policy_rules;
 mod repo_id;
+pub mod spool;
 pub mod sqlite_snapshot;
 pub mod unique_keys;
 
@@ -32,16 +33,19 @@ pub use packager::{StageOptions, StagedCase, stage_case, validate_exclude_patter
 pub use plugin::{PluginAdapter, PluginSandboxConfig, discover_plugin_adapters};
 pub use policy_rules::{CompiledPolicyRules, PolicySessionTarget};
 pub use repo_id::{has_unsafe_repo_path, normalize_repo_id};
-pub use sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
+pub use spool::{SpoolArtifact, SpoolChunkMeta, SpoolReader, SpoolWriter};
+pub use sqlite_snapshot::{
+    DEFAULT_BACKUP_MAX_BYTES, SharedSqliteSnapshot, with_readonly_sqlite_snapshot,
+};
 
 /// Maximum size of a single staged / CAS plaintext object (128 MiB, RFC-0002).
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 /// Chunk size used when splitting raw artifacts larger than [`DEFAULT_MAX_DECOMPRESSED_BYTES`].
 pub const RAW_ARTIFACT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum total raw artifact size supported across chunked CAS parts (1 GiB).
-pub const DEFAULT_MAX_RAW_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
-/// Maximum total decompressed byte stream parsed from a streaming JSONL rollout (1 GiB).
-pub const DEFAULT_MAX_ROLLOUT_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum total raw artifact size supported across chunked CAS parts (64 GiB).
+pub const DEFAULT_MAX_RAW_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Maximum total decompressed byte stream parsed from a streaming JSONL rollout (64 GiB).
+pub const DEFAULT_MAX_ROLLOUT_STREAM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Maximum cumulative extracted event memory (structs, metadata, content, reasoning, call spans) retained in memory per session (512 MiB).
 pub const DEFAULT_MAX_EXTRACTED_EVENTS_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -142,14 +146,29 @@ pub struct DiscoveredSession {
 pub enum RawArtifactData {
     Single(Bytes),
     Chunked(Vec<Bytes>),
+    Spool(SpoolArtifact),
 }
 
 impl RawArtifactData {
+    /// Returns in-memory chunks for `Single` and `Chunked`. Returns an empty slice for `Spool`;
+    /// use [`Self::chunk_count`], [`Self::for_each_chunk`], or [`SpoolArtifact::open_chunk`] for
+    /// disk-spooled artifacts.
     #[must_use]
     pub fn chunks(&self) -> &[Bytes] {
         match self {
             Self::Single(bytes) => std::slice::from_ref(bytes),
             Self::Chunked(parts) => parts.as_slice(),
+            Self::Spool(_) => &[],
+        }
+    }
+
+    /// Number of staged parts (`1` for `Single`, part count for `Chunked` and `Spool`).
+    #[must_use]
+    pub fn chunk_count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Chunked(parts) => parts.len(),
+            Self::Spool(spool) => spool.len(),
         }
     }
 
@@ -157,20 +176,69 @@ impl RawArtifactData {
     pub const fn as_single(&self) -> Option<&Bytes> {
         match self {
             Self::Single(bytes) => Some(bytes),
-            Self::Chunked(_) => None,
+            Self::Chunked(_) | Self::Spool(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_spool(&self) -> Option<&SpoolArtifact> {
+        match self {
+            Self::Spool(spool) => Some(spool),
+            Self::Single(_) | Self::Chunked(_) => None,
         }
     }
 
     #[must_use]
     pub const fn is_chunked(&self) -> bool {
-        matches!(self, Self::Chunked(_))
+        matches!(self, Self::Chunked(_) | Self::Spool(_))
     }
 
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
-        self.chunks().iter().fold(0u64, |acc, part| {
-            acc.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX))
-        })
+        match self {
+            Self::Single(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            Self::Chunked(parts) => parts.iter().fold(0u64, |acc, part| {
+                acc.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX))
+            }),
+            Self::Spool(spool) => spool.total_bytes(),
+        }
+    }
+
+    /// Streams each chunk in order without buffering the entire artifact in memory.
+    pub fn for_each_chunk(
+        &self,
+        mut on_chunk: impl FnMut(usize, &[u8]) -> Result<(), AdapterError>,
+    ) -> Result<(), AdapterError> {
+        match self {
+            Self::Single(bytes) => on_chunk(0, bytes),
+            Self::Chunked(parts) => {
+                for (idx, part) in parts.iter().enumerate() {
+                    on_chunk(idx, part)?;
+                }
+                Ok(())
+            }
+            Self::Spool(spool) => spool.for_each_chunk(on_chunk),
+        }
+    }
+
+    /// Reads all bytes into a contiguous `Vec<u8>`. Intended for small tests and checks.
+    pub fn read_all_bytes(&self) -> Result<Vec<u8>, AdapterError> {
+        match self {
+            Self::Single(bytes) => Ok(bytes.to_vec()),
+            Self::Chunked(parts) => {
+                let cap = usize::try_from(self.total_bytes()).map_err(|_| {
+                    AdapterError::OversizedRecord(
+                        "chunked artifact exceeds addressable memory".to_owned(),
+                    )
+                })?;
+                let mut out = Vec::with_capacity(cap);
+                for part in parts {
+                    out.extend_from_slice(part);
+                }
+                Ok(out)
+            }
+            Self::Spool(spool) => spool.read_all_bytes(),
+        }
     }
 }
 
@@ -250,6 +318,54 @@ pub fn is_zstd_window_too_large(err: &io::Error) -> bool {
             .contains("too much memory")
 }
 
+fn validate_chunked_paths(
+    raw_name: &str,
+    sizes: impl Iterator<Item = u64>,
+    count: usize,
+) -> Result<Vec<SafeRelPath>, AdapterError> {
+    if count == 0 {
+        return Err(AdapterError::MalformedRecord(
+            "chunked raw artifact must contain non-empty chunks".to_owned(),
+        ));
+    }
+    if count > 9999 {
+        return Err(AdapterError::OversizedRecord(
+            "chunked raw artifact exceeded maximum 9999 chunk limit".to_owned(),
+        ));
+    }
+    let invalid_name =
+        |_| AdapterError::MalformedRecord("invalid raw artifact filename".to_owned());
+    let mut total = 0u64;
+    let mut paths = Vec::with_capacity(count);
+    for (index, part_len) in sizes.enumerate() {
+        if part_len == 0 {
+            return Err(AdapterError::MalformedRecord(
+                "chunked raw artifact must contain non-empty chunks".to_owned(),
+            ));
+        }
+        if part_len > DEFAULT_MAX_DECOMPRESSED_BYTES {
+            return Err(AdapterError::OversizedRecord(
+                "raw artifact chunk exceeded the 128 MiB per-file staging limit".to_owned(),
+            ));
+        }
+        total = total.checked_add(part_len).ok_or_else(|| {
+            AdapterError::OversizedRecord(
+                "raw artifact exceeded the 64 GiB total raw artifact limit".to_owned(),
+            )
+        })?;
+        if total > DEFAULT_MAX_RAW_ARTIFACT_BYTES {
+            return Err(AdapterError::OversizedRecord(
+                "raw artifact exceeded the 64 GiB total raw artifact limit".to_owned(),
+            ));
+        }
+        paths.push(
+            SafeRelPath::parse(format!("raw/{raw_name}.part-{:04}", index + 1))
+                .map_err(invalid_name)?,
+        );
+    }
+    Ok(paths)
+}
+
 impl RawArtifactPayload {
     #[must_use]
     pub const fn raw_bytes(&self) -> Option<&Bytes> {
@@ -262,20 +378,24 @@ impl RawArtifactPayload {
     }
 
     #[must_use]
+    pub fn chunk_count(&self) -> usize {
+        self.raw_data.chunk_count()
+    }
+
+    #[must_use]
     pub fn total_bytes(&self) -> u64 {
         self.raw_data.total_bytes()
     }
 
-    /// Validates per-object and total size bounds and expands the artifact into staged `raw/*` entries.
-    pub fn staged_entries(&self) -> Result<Vec<(SafeRelPath, Bytes)>, AdapterError> {
+    /// Validates per-object and total size bounds and returns the staged `raw/*` relative paths
+    /// without loading spooled chunk bytes into memory.
+    pub fn staged_paths(&self) -> Result<Vec<SafeRelPath>, AdapterError> {
         let raw_name = self.raw_filename.as_str();
         if has_reserved_part_suffix(raw_name) {
             return Err(AdapterError::MalformedRecord(
                 "raw artifact filename cannot end with reserved .part-<digits> suffix".to_owned(),
             ));
         }
-        let invalid_name =
-            |_| AdapterError::MalformedRecord("invalid raw artifact filename".to_owned());
         match &self.raw_data {
             RawArtifactData::Single(bytes) => {
                 if bytes.len() as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
@@ -283,48 +403,38 @@ impl RawArtifactPayload {
                         "raw artifact exceeded the 128 MiB per-file staging limit".to_owned(),
                     ));
                 }
-                let rel = SafeRelPath::parse(format!("raw/{raw_name}")).map_err(invalid_name)?;
-                Ok(vec![(rel, bytes.clone())])
+                Ok(vec![
+                    SafeRelPath::parse(format!("raw/{raw_name}")).map_err(|_| {
+                        AdapterError::MalformedRecord("invalid raw artifact filename".to_owned())
+                    })?,
+                ])
             }
             RawArtifactData::Chunked(parts) => {
-                if parts.is_empty() || parts.iter().any(Bytes::is_empty) {
-                    return Err(AdapterError::MalformedRecord(
-                        "chunked raw artifact must contain non-empty chunks".to_owned(),
-                    ));
-                }
-                if parts.len() > 9999 {
-                    return Err(AdapterError::OversizedRecord(
-                        "chunked raw artifact exceeded maximum 9999 chunk limit".to_owned(),
-                    ));
-                }
-                let mut total = 0u64;
-                let mut entries = Vec::with_capacity(parts.len());
-                for (index, part) in parts.iter().enumerate() {
-                    let part_len = u64::try_from(part.len()).map_err(|_| {
-                        AdapterError::OversizedRecord(
-                            "raw artifact chunk exceeded the 128 MiB per-file staging limit"
-                                .to_owned(),
-                        )
-                    })?;
-                    if part_len > DEFAULT_MAX_DECOMPRESSED_BYTES {
-                        return Err(AdapterError::OversizedRecord(
-                            "raw artifact chunk exceeded the 128 MiB per-file staging limit"
-                                .to_owned(),
-                        ));
-                    }
-                    total = total.checked_add(part_len).ok_or_else(|| {
-                        AdapterError::OversizedRecord(
-                            "raw artifact exceeded the 1 GiB total raw artifact limit".to_owned(),
-                        )
-                    })?;
-                    if total > DEFAULT_MAX_RAW_ARTIFACT_BYTES {
-                        return Err(AdapterError::OversizedRecord(
-                            "raw artifact exceeded the 1 GiB total raw artifact limit".to_owned(),
-                        ));
-                    }
-                    let rel = SafeRelPath::parse(format!("raw/{raw_name}.part-{:04}", index + 1))
-                        .map_err(invalid_name)?;
-                    entries.push((rel, part.clone()));
+                let sizes = parts
+                    .iter()
+                    .map(|p| u64::try_from(p.len()).unwrap_or(u64::MAX));
+                validate_chunked_paths(raw_name, sizes, parts.len())
+            }
+            RawArtifactData::Spool(spool) => {
+                let chunks = spool.chunks_meta();
+                let sizes = chunks.iter().map(|c| c.size_bytes);
+                validate_chunked_paths(raw_name, sizes, chunks.len())
+            }
+        }
+    }
+
+    /// Validates per-object and total size bounds and expands the artifact into staged `raw/*` entries.
+    pub fn staged_entries(&self) -> Result<Vec<(SafeRelPath, Bytes)>, AdapterError> {
+        let paths = self.staged_paths()?;
+        match &self.raw_data {
+            RawArtifactData::Single(bytes) => Ok(paths.into_iter().zip([bytes.clone()]).collect()),
+            RawArtifactData::Chunked(parts) => {
+                Ok(paths.into_iter().zip(parts.iter().cloned()).collect())
+            }
+            RawArtifactData::Spool(spool) => {
+                let mut entries = Vec::with_capacity(paths.len());
+                for (idx, rel) in paths.into_iter().enumerate() {
+                    entries.push((rel, spool.read_chunk(idx)?));
                 }
                 Ok(entries)
             }
@@ -410,5 +520,11 @@ pub trait SourceAdapter: Send + Sync {
 
     fn native_delete_command(&self, _native_id: &str) -> Option<String> {
         None
+    }
+
+    /// Optional batch handle holding shared read-only state (such as a single SQLite snapshot
+    /// or directory path index) across a `discover()` + N `load_session()` sync pass.
+    fn prepare_batch(&self) -> Result<Option<Box<dyn SourceAdapter>>, AdapterError> {
+        Ok(None)
     }
 }

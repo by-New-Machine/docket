@@ -29,10 +29,10 @@ fn claude_discovery_reads_head_and_tail_but_does_not_scan_the_middle() -> TestRe
     assert_eq!(sessions[0].title, "First request");
     assert_eq!(sessions[0].cwd.as_deref(), Some(Path::new("/work")));
     assert_eq!(sessions[0].updated_at, "2026-03-01T00:00:00Z");
-    assert!(
-        matches!(adapter.load_session("large"), Err(AdapterError::OversizedRecord(ref reason))
-        if reason.contains("128 MiB"))
-    );
+    let loaded = adapter.load_session("large")?;
+    assert!(loaded.raw_artifact.raw_data.is_chunked());
+    assert!(loaded.raw_artifact.chunk_count() >= 3);
+    assert_eq!(loaded.events[0].raw_content, "First request");
     Ok(())
 }
 
@@ -224,13 +224,8 @@ fn codex_rejects_malformed_interior_records_and_enforces_streaming_and_chunking_
     );
     let chunked = chunked_adapter.load_session("test")?;
     assert!(chunked.raw_artifact.raw_data.is_chunked());
-    assert!(chunked.raw_artifact.chunks().len() >= 3);
-    let reassembled: Vec<u8> = chunked
-        .raw_artifact
-        .chunks()
-        .iter()
-        .flat_map(|c| c.iter().copied())
-        .collect();
+    assert!(chunked.raw_artifact.chunk_count() >= 3);
+    let reassembled = chunked.raw_artifact.raw_data.read_all_bytes()?;
     assert_eq!(reassembled, body.as_bytes());
     assert_eq!(chunked.raw_artifact.total_bytes(), body.len() as u64);
     assert_eq!(
@@ -312,7 +307,14 @@ fn codex_bounds_extracted_metadata_chunk_edges_and_long_rollout_filenames() -> T
     );
     let split = exact_two_chunks.load_session("test")?;
     assert!(split.raw_artifact.raw_data.is_chunked());
-    assert!(split.raw_artifact.chunks().iter().all(|c| !c.is_empty()));
+    assert!(split.raw_artifact.raw_data.is_chunked());
+    assert!(split.raw_artifact.chunk_count() >= 2);
+    let spool = split
+        .raw_artifact
+        .raw_data
+        .as_spool()
+        .ok_or("expected spool")?;
+    assert!(spool.chunks_meta().iter().all(|c| c.size_bytes > 0));
 
     // Empty-content function_call with large call_id / call_spans is counted against max_extracted_events_bytes.
     let call_path = tmp.path().join("call_id_oom.jsonl");

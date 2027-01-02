@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -10,7 +11,7 @@ use serde_json::{Map, Value};
 
 use docket_pipeline::hash::{safe_id_part, sha256_digest, sort_json_keys, truncate_chars};
 use docket_pipeline::sqlite_snapshot::{
-    DEFAULT_BACKUP_MAX_BYTES, TableColumns, with_readonly_sqlite_snapshot,
+    DEFAULT_BACKUP_MAX_BYTES, SharedSqliteSnapshot, TableColumns, with_readonly_sqlite_snapshot,
 };
 use docket_pipeline::{
     AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
@@ -470,6 +471,126 @@ impl OpenCodeAdapter {
     }
 }
 
+fn discover_opencode(conn: &Connection) -> Result<Vec<DiscoveredSession>, AdapterError> {
+    let columns = session_columns(conn)?;
+    let fields = columns.projection(&["title", "directory", "time_updated"]);
+    let clock = columns.optional("time_updated");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, {fields} FROM session ORDER BY {clock} DESC, id ASC"
+    ))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let dir: Option<String> = r.get(2)?;
+            let updated = r.get::<_, Option<i64>>(3)?.unwrap_or_default();
+            Ok(DiscoveredSession {
+                source: "opencode".to_owned(),
+                native_id: r.get(0)?,
+                title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                cwd: dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+                repo_id: None,
+                updated_at: epoch_auto_to_iso(updated),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn build_opencode_session(db_path: &Path, loaded: LoadedOc) -> Result<SourceSession, AdapterError> {
+    let mut models = loaded
+        .session
+        .model
+        .clone()
+        .filter(|m| !m.is_empty())
+        .into_iter()
+        .collect::<Vec<_>>();
+    let events = build_opencode_events(&loaded.messages, &loaded.parts, &mut models);
+
+    let raw_export = serde_json::json!({
+        "schema": "opencode_export_v0.1",
+        "session": loaded.session,
+        "messages": loaded.messages,
+        "parts": loaded.parts,
+    });
+    let mut raw_text = serde_json::to_string_pretty(&sort_json_keys(raw_export))
+        .map_err(|e| AdapterError::MalformedRecord(e.to_string()))?;
+    raw_text.push('\n');
+    let raw_bytes = Bytes::from(raw_text.into_bytes());
+    let raw_sha256 = sha256_digest(&raw_bytes)?;
+    let raw_filename = SafeFilename::parse(format!(
+        "opencode_{}.json",
+        safe_id_part(&loaded.session.id)
+    ))?;
+
+    let first_user_text = events
+        .iter()
+        .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
+        .map_or_else(String::new, |e| e.raw_content.clone());
+
+    let cwd =
+        (!loaded.session.directory.is_empty()).then(|| PathBuf::from(loaded.session.directory));
+    let repo_id = cwd
+        .as_deref()
+        .and_then(docket_pipeline::infer_repo_id_from_cwd);
+    let parent_id = loaded.session.parent_id;
+    let parent_session_id = parent_id.as_deref().map(|id| format!("opencode:{id}"));
+    let linked_native_ids = parent_id
+        .into_iter()
+        .map(|id| ("opencode".to_owned(), id))
+        .collect();
+
+    Ok(SourceSession {
+        source: "opencode".to_owned(),
+        native_id: loaded.session.id.clone(),
+        title: truncate_chars(&loaded.session.title, 200),
+        cwd,
+        repo_id,
+        branch: None,
+        base_commit: None,
+        final_commit: None,
+        created_at: epoch_auto_to_iso(loaded.session.time_created),
+        updated_at: epoch_auto_to_iso(loaded.session.time_updated),
+        models,
+        linked_native_ids,
+        parent_session_id,
+        first_user_text,
+        outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
+        outcome: outcome_from_events(&events),
+        raw_artifact: RawArtifactPayload {
+            artifact_id: format!("opencode:{}", loaded.session.id),
+            source: "opencode".to_owned(),
+            storage_kind: "sqlite_export".to_owned(),
+            source_path: db_path.to_path_buf(),
+            raw_filename,
+            raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
+            raw_sha256,
+        },
+        extra_raw_artifacts: Vec::new(),
+        events,
+    })
+}
+
+struct OpenCodeBatchAdapter {
+    db_path: PathBuf,
+    snapshot: Arc<SharedSqliteSnapshot>,
+}
+
+impl SourceAdapter for OpenCodeBatchAdapter {
+    fn source_name(&self) -> &'static str {
+        "opencode"
+    }
+
+    fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
+        self.snapshot.with_conn(discover_opencode)
+    }
+
+    fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
+        let loaded = self
+            .snapshot
+            .with_conn(|conn| query_opencode_session(conn, native_id))?;
+        build_opencode_session(&self.db_path, loaded)
+    }
+}
+
 impl SourceAdapter for OpenCodeAdapter {
     fn source_name(&self) -> &'static str {
         "opencode"
@@ -477,29 +598,7 @@ impl SourceAdapter for OpenCodeAdapter {
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
         self.ensure_regular_db_path()?;
-        with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
-            let columns = session_columns(conn)?;
-            let fields = columns.projection(&["title", "directory", "time_updated"]);
-            let clock = columns.optional("time_updated");
-            let mut stmt = conn.prepare(&format!(
-                "SELECT id, {fields} FROM session ORDER BY {clock} DESC, id ASC"
-            ))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    let dir: Option<String> = r.get(2)?;
-                    let updated = r.get::<_, Option<i64>>(3)?.unwrap_or_default();
-                    Ok(DiscoveredSession {
-                        source: "opencode".to_owned(),
-                        native_id: r.get(0)?,
-                        title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        cwd: dir.filter(|s| !s.is_empty()).map(PathBuf::from),
-                        repo_id: None,
-                        updated_at: epoch_auto_to_iso(updated),
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
+        with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, discover_opencode)
     }
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
@@ -507,77 +606,15 @@ impl SourceAdapter for OpenCodeAdapter {
         let loaded = with_readonly_sqlite_snapshot(&self.db_path, self.backup_max_bytes, |conn| {
             query_opencode_session(conn, native_id)
         })?;
+        build_opencode_session(&self.db_path, loaded)
+    }
 
-        let mut models = loaded
-            .session
-            .model
-            .clone()
-            .filter(|m| !m.is_empty())
-            .into_iter()
-            .collect::<Vec<_>>();
-        let events = build_opencode_events(&loaded.messages, &loaded.parts, &mut models);
-
-        let raw_export = serde_json::json!({
-            "schema": "opencode_export_v0.1",
-            "session": loaded.session,
-            "messages": loaded.messages,
-            "parts": loaded.parts,
-        });
-        let mut raw_text = serde_json::to_string_pretty(&sort_json_keys(raw_export))
-            .map_err(|e| AdapterError::MalformedRecord(e.to_string()))?;
-        raw_text.push('\n');
-        let raw_bytes = Bytes::from(raw_text.into_bytes());
-        let raw_sha256 = sha256_digest(&raw_bytes)?;
-        let raw_filename = SafeFilename::parse(format!(
-            "opencode_{}.json",
-            safe_id_part(&loaded.session.id)
-        ))?;
-
-        let first_user_text = events
-            .iter()
-            .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
-            .map_or_else(String::new, |e| e.raw_content.clone());
-
-        let cwd =
-            (!loaded.session.directory.is_empty()).then(|| PathBuf::from(loaded.session.directory));
-        let repo_id = cwd
-            .as_deref()
-            .and_then(docket_pipeline::infer_repo_id_from_cwd);
-        let parent_id = loaded.session.parent_id;
-        let parent_session_id = parent_id.as_deref().map(|id| format!("opencode:{id}"));
-        let linked_native_ids = parent_id
-            .into_iter()
-            .map(|id| ("opencode".to_owned(), id))
-            .collect();
-
-        Ok(SourceSession {
-            source: "opencode".to_owned(),
-            native_id: loaded.session.id.clone(),
-            title: truncate_chars(&loaded.session.title, 200),
-            cwd,
-            repo_id,
-            branch: None,
-            base_commit: None,
-            final_commit: None,
-            created_at: epoch_auto_to_iso(loaded.session.time_created),
-            updated_at: epoch_auto_to_iso(loaded.session.time_updated),
-            models,
-            linked_native_ids,
-            parent_session_id,
-            first_user_text,
-            outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
-            outcome: outcome_from_events(&events),
-            raw_artifact: RawArtifactPayload {
-                artifact_id: format!("opencode:{}", loaded.session.id),
-                source: "opencode".to_owned(),
-                storage_kind: "sqlite_export".to_owned(),
-                source_path: self.db_path.clone(),
-                raw_filename,
-                raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
-                raw_sha256,
-            },
-            extra_raw_artifacts: Vec::new(),
-            events,
-        })
+    fn prepare_batch(&self) -> Result<Option<Box<dyn SourceAdapter>>, AdapterError> {
+        self.ensure_regular_db_path()?;
+        let snapshot = SharedSqliteSnapshot::open(&self.db_path, self.backup_max_bytes)?;
+        Ok(Some(Box::new(OpenCodeBatchAdapter {
+            db_path: self.db_path.clone(),
+            snapshot: Arc::new(snapshot),
+        })))
     }
 }

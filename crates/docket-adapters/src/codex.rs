@@ -2,10 +2,11 @@ mod rollout;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use docket_pipeline::hash::{epoch_secs_to_iso, sha256_hex_string, truncate_chars};
 use docket_pipeline::sqlite_snapshot::{
-    DEFAULT_BACKUP_MAX_BYTES, TableColumns, with_readonly_sqlite_snapshot,
+    DEFAULT_BACKUP_MAX_BYTES, SharedSqliteSnapshot, TableColumns, with_readonly_sqlite_snapshot,
 };
 use docket_pipeline::{
     AdapterError, CodexThreadSummary, DiscoveredSession, RawArtifactPayload, RolloutLimits,
@@ -239,128 +240,211 @@ fn codex_raw_filename(base_name: &str) -> Result<SafeFilename, AdapterError> {
         .map_err(|_| AdapterError::MalformedRecord("invalid rollout filename".to_owned()))
 }
 
+fn query_summaries_from_conn(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<CodexThreadSummary>, AdapterError> {
+    let columns = TableColumns::inspect(conn, "threads")?;
+    let fields = columns.projection(&[
+        "cwd",
+        "title",
+        "git_origin_url",
+        "created_at",
+        "updated_at",
+        "first_user_message",
+    ]);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, rollout_path, {fields} FROM threads ORDER BY id ASC"
+    ))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(CodexThreadSummary {
+                id: r.get(0)?,
+                rollout_path: r.get(1)?,
+                cwd: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                git_origin_url: r.get(4)?,
+                created_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                updated_at: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                first_user_message: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn query_thread_row_from_conn(
+    conn: &rusqlite::Connection,
+    native_id: &str,
+) -> Result<CodexThreadRow, AdapterError> {
+    let columns = TableColumns::inspect(conn, "threads")?;
+    let fields = columns.projection(&[
+        "cwd",
+        "title",
+        "git_branch",
+        "git_sha",
+        "git_origin_url",
+        "model",
+        "created_at",
+        "updated_at",
+        "first_user_message",
+    ]);
+    conn.query_row(
+        &format!("SELECT id, rollout_path, {fields} FROM threads WHERE id = ?1"),
+        [native_id],
+        |r| {
+            Ok(CodexThreadRow {
+                id: r.get(0)?,
+                rollout_path: r.get(1)?,
+                cwd: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                git_branch: r.get(4)?,
+                git_sha: r.get(5)?,
+                git_origin_url: r.get(6)?,
+                model: r.get(7)?,
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
+                first_user_message: r.get(10)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| AdapterError::NotFound(format!("Codex thread not found: {native_id}")))
+}
+
+fn summaries_to_discovered(summaries: Vec<CodexThreadSummary>) -> Vec<DiscoveredSession> {
+    summaries
+        .into_iter()
+        .map(|s| DiscoveredSession {
+            source: "codex".to_owned(),
+            native_id: s.id,
+            title: s.title,
+            cwd: (!s.cwd.is_empty()).then(|| PathBuf::from(s.cwd)),
+            repo_id: normalize_repo_id(s.git_origin_url.as_deref()),
+            updated_at: epoch_secs_to_iso(Some(s.updated_at)),
+        })
+        .collect()
+}
+
+fn build_codex_session(
+    codex_dir: &Path,
+    rollout_limits: RolloutLimits,
+    row: CodexThreadRow,
+) -> Result<SourceSession, AdapterError> {
+    let rp = resolve_rollout_path(&row.rollout_path, codex_dir)?;
+    let rollout::Rollout {
+        raw_data,
+        raw_sha256,
+        events,
+        cwd,
+    } = rollout::load(&rp, rollout_limits)?;
+
+    let models = row
+        .model
+        .filter(|m| !m.is_empty())
+        .into_iter()
+        .collect::<Vec<_>>();
+    let first_user_text = row
+        .first_user_message
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            events
+                .iter()
+                .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
+                .map(|e| e.raw_content.clone())
+        })
+        .unwrap_or_default();
+
+    let base_name = rp
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| AdapterError::MalformedRecord("non-utf8 rollout filename".to_owned()))?;
+    let raw_filename = codex_raw_filename(base_name)?;
+
+    let resolved_cwd = (!row.cwd.is_empty())
+        .then(|| PathBuf::from(row.cwd))
+        .or(cwd);
+    let repo_id = normalize_repo_id(row.git_origin_url.as_deref())
+        .or_else(|| resolved_cwd.as_deref().and_then(infer_repo_id_from_cwd));
+
+    Ok(SourceSession {
+        source: "codex".to_owned(),
+        native_id: row.id.clone(),
+        title: truncate_chars(&row.title, 200),
+        cwd: resolved_cwd,
+        repo_id,
+        branch: row.git_branch.filter(|b| !b.is_empty()),
+        base_commit: row.git_sha.filter(|s| !s.is_empty()),
+        final_commit: None,
+        created_at: epoch_secs_to_iso(row.created_at),
+        updated_at: epoch_secs_to_iso(row.updated_at),
+        models,
+        linked_native_ids: vec![("codex".to_owned(), row.id.clone())],
+        parent_session_id: None,
+        first_user_text,
+        outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
+        outcome: outcome_from_events(&events),
+        raw_artifact: RawArtifactPayload {
+            artifact_id: format!("codex:{}", row.id),
+            source: "codex".to_owned(),
+            storage_kind: "file".to_owned(),
+            source_path: rp,
+            raw_filename,
+            raw_data,
+            raw_sha256,
+        },
+        extra_raw_artifacts: Vec::new(),
+        events,
+    })
+}
+
+struct CodexBatchAdapter {
+    codex_dir: PathBuf,
+    rollout_limits: RolloutLimits,
+    snapshot: Arc<SharedSqliteSnapshot>,
+}
+
+impl SourceAdapter for CodexBatchAdapter {
+    fn source_name(&self) -> &'static str {
+        "codex"
+    }
+
+    fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
+        let summaries = self.snapshot.with_conn(query_summaries_from_conn)?;
+        Ok(summaries_to_discovered(summaries))
+    }
+
+    fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
+        let row = self
+            .snapshot
+            .with_conn(|conn| query_thread_row_from_conn(conn, native_id))?;
+        build_codex_session(&self.codex_dir, self.rollout_limits, row)
+    }
+}
+
 impl SourceAdapter for CodexAdapter {
     fn source_name(&self) -> &'static str {
         "codex"
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
-        let summaries = self.list_summaries()?;
-        Ok(summaries
-            .into_iter()
-            .map(|s| DiscoveredSession {
-                source: "codex".to_owned(),
-                native_id: s.id,
-                title: s.title,
-                cwd: (!s.cwd.is_empty()).then(|| PathBuf::from(s.cwd)),
-                repo_id: normalize_repo_id(s.git_origin_url.as_deref()),
-                updated_at: epoch_secs_to_iso(Some(s.updated_at)),
-            })
-            .collect())
+        Ok(summaries_to_discovered(self.list_summaries()?))
     }
 
     fn load_session(&self, native_id: &str) -> Result<SourceSession, AdapterError> {
         let state_db = self.state_database()?;
         let row = with_readonly_sqlite_snapshot(&state_db, self.backup_max_bytes, |conn| {
-            let columns = TableColumns::inspect(conn, "threads")?;
-            let fields = columns.projection(&[
-                "cwd",
-                "title",
-                "git_branch",
-                "git_sha",
-                "git_origin_url",
-                "model",
-                "created_at",
-                "updated_at",
-                "first_user_message",
-            ]);
-            conn.query_row(
-                &format!("SELECT id, rollout_path, {fields} FROM threads WHERE id = ?1"),
-                [native_id],
-                |r| {
-                    Ok(CodexThreadRow {
-                        id: r.get(0)?,
-                        rollout_path: r.get(1)?,
-                        cwd: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                        title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        git_branch: r.get(4)?,
-                        git_sha: r.get(5)?,
-                        git_origin_url: r.get(6)?,
-                        model: r.get(7)?,
-                        created_at: r.get(8)?,
-                        updated_at: r.get(9)?,
-                        first_user_message: r.get(10)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or_else(|| AdapterError::NotFound(format!("Codex thread not found: {native_id}")))
+            query_thread_row_from_conn(conn, native_id)
         })?;
+        build_codex_session(&self.codex_dir, self.rollout_limits, row)
+    }
 
-        let rp = resolve_rollout_path(&row.rollout_path, &self.codex_dir)?;
-        let rollout::Rollout {
-            raw_data,
-            raw_sha256,
-            events,
-            cwd,
-        } = rollout::load(&rp, self.rollout_limits)?;
-
-        let models = row
-            .model
-            .filter(|m| !m.is_empty())
-            .into_iter()
-            .collect::<Vec<_>>();
-        let first_user_text = row
-            .first_user_message
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                events
-                    .iter()
-                    .find(|e| e.actor == Actor::User && !e.raw_content.is_empty())
-                    .map(|e| e.raw_content.clone())
-            })
-            .unwrap_or_default();
-
-        let base_name = rp
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| AdapterError::MalformedRecord("non-utf8 rollout filename".to_owned()))?;
-        let raw_filename = codex_raw_filename(base_name)?;
-
-        let resolved_cwd = (!row.cwd.is_empty())
-            .then(|| PathBuf::from(row.cwd))
-            .or(cwd);
-        let repo_id = normalize_repo_id(row.git_origin_url.as_deref())
-            .or_else(|| resolved_cwd.as_deref().and_then(infer_repo_id_from_cwd));
-
-        Ok(SourceSession {
-            source: "codex".to_owned(),
-            native_id: row.id.clone(),
-            title: truncate_chars(&row.title, 200),
-            cwd: resolved_cwd,
-            repo_id,
-            branch: row.git_branch.filter(|b| !b.is_empty()),
-            base_commit: row.git_sha.filter(|s| !s.is_empty()),
-            final_commit: None,
-            created_at: epoch_secs_to_iso(row.created_at),
-            updated_at: epoch_secs_to_iso(row.updated_at),
-            models,
-            linked_native_ids: vec![("codex".to_owned(), row.id.clone())],
-            parent_session_id: None,
-            first_user_text,
-            outcome_origin: docket_spec::OutcomeOrigin::AdapterInferred,
-            outcome: outcome_from_events(&events),
-            raw_artifact: RawArtifactPayload {
-                artifact_id: format!("codex:{}", row.id),
-                source: "codex".to_owned(),
-                storage_kind: "file".to_owned(),
-                source_path: rp,
-                raw_filename,
-                raw_data,
-                raw_sha256,
-            },
-            extra_raw_artifacts: Vec::new(),
-            events,
-        })
+    fn prepare_batch(&self) -> Result<Option<Box<dyn SourceAdapter>>, AdapterError> {
+        let state_db = self.state_database()?;
+        let snapshot = SharedSqliteSnapshot::open(&state_db, self.backup_max_bytes)?;
+        Ok(Some(Box::new(CodexBatchAdapter {
+            codex_dir: self.codex_dir.clone(),
+            rollout_limits: self.rollout_limits,
+            snapshot: Arc::new(snapshot),
+        })))
     }
 }
