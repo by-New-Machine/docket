@@ -909,7 +909,8 @@ fn published_directories_and_files_are_private() -> TestResult {
         assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
     }
     for file in staged
-        .files_content
+        .manifest
+        .files_blake3()
         .keys()
         .map(docket_spec::SafeRelPath::as_str)
         .chain(["manifest.json"])

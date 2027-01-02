@@ -253,3 +253,150 @@ async fn write_once_replica_restores_exact_staged_bytes_and_both_domains() -> Te
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn streaming_source_reads_one_file_at_a_time_across_two_passes() -> TestResult {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    use docket_vault_raw::{StagedFileSource, upload_and_verify_revision_from_source};
+
+    struct CountingSource {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        reads: Mutex<BTreeMap<String, usize>>,
+    }
+
+    impl StagedFileSource for CountingSource {
+        fn read_file(&self, rel: &SafeRelPath) -> Result<Bytes, VaultError> {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            let mut counts = self
+                .reads
+                .lock()
+                .map_err(|_| VaultError::Backend("counting source lock poisoned".into()))?;
+            *counts.entry(rel.as_str().to_owned()).or_default() += 1;
+            drop(counts);
+            let bytes = match rel.as_str() {
+                "raw/source" | "distilled/card" | "sanitized/card-copy" => {
+                    Bytes::from_static(b"same plaintext")
+                }
+                other => {
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    return Err(VaultError::NotFound(other.to_owned()));
+                }
+            };
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(bytes)
+        }
+    }
+
+    let vault = Observed::new("primary")?;
+    let san = AgeSanitizedKeyRing::generate();
+    let raw = AgeRawKeyRing::generate();
+    let fixture = files()?;
+    let manifest = split_key_manifest(&fixture)?;
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    let source = CountingSource {
+        active: AtomicUsize::new(0),
+        max_active: AtomicUsize::new(0),
+        reads: Mutex::new(BTreeMap::new()),
+    };
+
+    let (report, proof) = upload_and_verify_revision_from_source(
+        &vault,
+        &san,
+        &raw,
+        &manifest,
+        &manifest_bytes,
+        &source,
+    )
+    .await?;
+    assert_eq!(report.uploaded_objects, 2);
+    assert_eq!(report.deduplicated_objects, 1);
+    assert_eq!(report.verified_objects, 3);
+    assert_eq!(proof.verified_files(), 3);
+    assert_eq!(source.max_active.load(Ordering::SeqCst), 1);
+
+    let counts = source
+        .reads
+        .lock()
+        .map_err(|_| "counting source lock poisoned")?;
+    assert_eq!(counts.get("distilled/card").copied(), Some(2));
+    assert_eq!(counts.get("raw/source").copied(), Some(2));
+    assert_eq!(counts.get("sanitized/card-copy").copied(), Some(1));
+    assert_eq!(counts.values().sum::<usize>(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mid_upload_toctou_tampering_fails_before_put_object() -> TestResult {
+    use std::sync::Mutex;
+
+    use docket_vault_raw::{StagedFileSource, upload_and_verify_revision_from_source};
+
+    struct TamperingSource {
+        target: String,
+        reads: Mutex<BTreeMap<String, usize>>,
+    }
+
+    impl StagedFileSource for TamperingSource {
+        fn read_file(&self, rel: &SafeRelPath) -> Result<Bytes, VaultError> {
+            let mut counts = self
+                .reads
+                .lock()
+                .map_err(|_| VaultError::Backend("tampering source lock poisoned".into()))?;
+            let count = counts.entry(rel.as_str().to_owned()).or_default();
+            *count += 1;
+            let current = *count;
+            drop(counts);
+            if rel.as_str() == self.target && current == 2 {
+                return Ok(Bytes::from_static(b"tampered mid-upload bytes"));
+            }
+            match rel.as_str() {
+                "distilled/card" => Ok(Bytes::from_static(b"{\"card\":1}")),
+                "raw/source" => Ok(Bytes::from_static(b"raw session payload")),
+                other => Err(VaultError::NotFound(other.to_owned())),
+            }
+        }
+    }
+
+    let vault = Observed::new("primary")?;
+    let san = AgeSanitizedKeyRing::generate();
+    let raw = AgeRawKeyRing::generate();
+    let fixture = BTreeMap::from([
+        (
+            SafeRelPath::parse("distilled/card")?,
+            Bytes::from_static(b"{\"card\":1}"),
+        ),
+        (
+            SafeRelPath::parse("raw/source")?,
+            Bytes::from_static(b"raw session payload"),
+        ),
+    ]);
+    let raw_digest = blake3_of(b"raw session payload")?;
+    let manifest = split_key_manifest(&fixture)?;
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    let source = TamperingSource {
+        target: "raw/source".to_owned(),
+        reads: Mutex::new(BTreeMap::new()),
+    };
+
+    let err = upload_and_verify_revision_from_source(
+        &vault,
+        &san,
+        &raw,
+        &manifest,
+        &manifest_bytes,
+        &source,
+    )
+    .await;
+    assert!(matches!(err, Err(VaultError::IntegrityMismatch { .. })));
+    assert!(matches!(
+        vault.get_object(KeyDomain::Raw, &raw_digest).await,
+        Err(VaultError::NotFound(_))
+    ));
+    assert_eq!(vault.ref_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(vault.proof_writes.load(Ordering::SeqCst), 0);
+    Ok(())
+}

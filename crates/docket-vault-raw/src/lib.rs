@@ -8,8 +8,8 @@ use docket_vault::VaultError;
 pub use cas::{open_raw_object, seal_raw_object};
 pub use crypto::AgeRawKeyRing;
 pub use workflow::{
-    UploadVerifyReport, scrub_revision, upload_and_verify_revision,
-    upload_and_verify_revision_with_manifest_bytes,
+    StagedFileSource, UploadVerifyReport, scrub_revision, upload_and_verify_revision,
+    upload_and_verify_revision_from_source, upload_and_verify_revision_with_manifest_bytes,
 };
 
 pub trait RawKeyRing: Send + Sync {

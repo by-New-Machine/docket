@@ -490,7 +490,13 @@ fn grok_loads_summary_signals_updates_artifacts_and_preserves_watermark_parity()
         "raw/grok_grok-sess-1_summary.json",
         "raw/grok_grok-sess-1_signals.json",
     ] {
-        assert!(staged.files_content.keys().any(|p| p.as_str() == expected));
+        assert!(
+            staged
+                .manifest
+                .files_blake3()
+                .keys()
+                .any(|p| p.as_str() == expected)
+        );
     }
 
     let d2 = discovered
