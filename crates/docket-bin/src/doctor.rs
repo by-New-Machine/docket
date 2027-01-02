@@ -5,7 +5,8 @@ use std::path::Path;
 
 use docket_index::directory::{MissingDirectory, checked_directory};
 use docket_index::{ArchiveClassificationStats, SqliteIndex};
-use docket_vault::{AgeRawKeyRing, AgeSanitizedKeyRing, SanitizedVaultReader};
+use docket_vault::{AgeSanitizedKeyRing, SanitizedVaultReader};
+use docket_vault_raw::AgeRawKeyRing;
 use serde::Serialize;
 
 use crate::backend::Backend;

@@ -14,11 +14,6 @@ use crate::fs_guard::{check_identity, file_metadata};
 use crate::fs_guard::{private_file, sync_directory};
 use crate::{SanitizedKeyRing, VaultError};
 
-#[cfg(feature = "raw-custody")]
-mod custody;
-#[cfg(feature = "raw-custody")]
-pub use custody::*;
-
 const MAX_PLAINTEXT_DECRYPT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IDENTITY_FILE_BYTES: u64 = 64 * 1024;
 
@@ -171,20 +166,21 @@ fn save_identity_file_0600(identity: &Identity, path: &Path) -> Result<(), Vault
     Ok(())
 }
 
-pub struct AgeSanitizedKeyRing {
+/// Domain-neutral age identity file wrapper with strict 0600, non-symlink, and size checks.
+pub struct AgeIdentityFile {
     identity: Identity,
     recipient: Recipient,
 }
 
-impl fmt::Debug for AgeSanitizedKeyRing {
+impl fmt::Debug for AgeIdentityFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AgeSanitizedKeyRing")
+        f.debug_struct("AgeIdentityFile")
             .field("recipient", &self.recipient.to_string())
             .finish_non_exhaustive()
     }
 }
 
-impl AgeSanitizedKeyRing {
+impl AgeIdentityFile {
     #[must_use]
     pub fn generate() -> Self {
         let identity = Identity::generate();
@@ -221,6 +217,56 @@ impl AgeSanitizedKeyRing {
     pub fn recipient_string(&self) -> String {
         self.recipient.to_string()
     }
+
+    pub fn encrypt(&self, plaintext: &[u8]) -> Result<Bytes, VaultError> {
+        encrypt_bytes(&self.recipient, plaintext)
+    }
+
+    pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Bytes, VaultError> {
+        decrypt_with_identity(&self.identity, ciphertext)
+    }
+
+    pub fn encrypt_zstd(&self, plaintext: &[u8]) -> Result<Bytes, VaultError> {
+        encrypt_for_recipient(&self.recipient, |writer| compress_into(writer, plaintext))
+    }
+
+    pub fn decrypt_zstd(&self, ciphertext: &[u8], limit: u64) -> Result<Bytes, VaultError> {
+        decompress_bounded(decrypt_reader(&self.identity, ciphertext)?, limit)
+    }
+}
+
+pub struct AgeSanitizedKeyRing(AgeIdentityFile);
+
+impl fmt::Debug for AgeSanitizedKeyRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgeSanitizedKeyRing")
+            .field("recipient", &self.recipient_string())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgeSanitizedKeyRing {
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(AgeIdentityFile::generate())
+    }
+
+    pub fn from_secret(secret: &SecretString) -> Result<Self, VaultError> {
+        Ok(Self(AgeIdentityFile::from_secret(secret)?))
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self, VaultError> {
+        Ok(Self(AgeIdentityFile::load_file(path)?))
+    }
+
+    pub fn save_file_0600(&self, path: &Path) -> Result<(), VaultError> {
+        self.0.save_file_0600(path)
+    }
+
+    #[must_use]
+    pub fn recipient_string(&self) -> String {
+        self.0.recipient_string()
+    }
 }
 
 impl SanitizedKeyRing for AgeSanitizedKeyRing {
@@ -229,18 +275,18 @@ impl SanitizedKeyRing for AgeSanitizedKeyRing {
     }
 
     fn encrypt_sanitized(&self, plaintext: &[u8]) -> Result<Bytes, VaultError> {
-        encrypt_bytes(&self.recipient, plaintext)
+        self.0.encrypt(plaintext)
     }
 
     fn decrypt_sanitized(&self, ciphertext: &[u8]) -> Result<Bytes, VaultError> {
-        decrypt_with_identity(&self.identity, ciphertext)
+        self.0.decrypt(ciphertext)
     }
 
     fn encrypt_sanitized_zstd(&self, plaintext: &[u8]) -> Result<Bytes, VaultError> {
-        encrypt_for_recipient(&self.recipient, |writer| compress_into(writer, plaintext))
+        self.0.encrypt_zstd(plaintext)
     }
 
     fn decrypt_sanitized_zstd(&self, ciphertext: &[u8], limit: u64) -> Result<Bytes, VaultError> {
-        decompress_bounded(decrypt_reader(&self.identity, ciphertext)?, limit)
+        self.0.decrypt_zstd(ciphertext, limit)
     }
 }

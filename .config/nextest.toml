@@ -2,7 +2,7 @@
 
 # Run the slowest integration binaries first so they do not linger at the tail on idle cores.
 [[profile.default.overrides]]
-filter = 'package(docket-vault) and (binary(local_fs) | binary(fault_simulation))'
+filter = '(package(docket-vault) and binary(local_fs)) | (package(docket-vault-raw) and binary(fault_simulation))'
 priority = 100
 
 [[profile.default.overrides]]

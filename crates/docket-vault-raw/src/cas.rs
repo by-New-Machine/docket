@@ -1,8 +1,9 @@
 use bytes::Bytes;
 use docket_spec::Blake3Digest;
+use docket_vault::VaultError;
+use docket_vault::cas::{blake3_of, check_size, checked_plaintext};
 
-use super::{blake3_of, check_size, checked_plaintext};
-use crate::{RawKeyRing, VaultError};
+use crate::RawKeyRing;
 
 pub fn seal_raw_object(
     plaintext: &[u8],

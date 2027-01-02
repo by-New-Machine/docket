@@ -1,0 +1,28 @@
+[package]
+name = "docket-vault-raw"
+description = "Raw-key custody (RawKeyRing, AgeRawKeyRing, upload/verify/scrub workflows) isolated from agent-facing crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+docket-spec.workspace = true
+docket-vault.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

@@ -5,9 +5,10 @@ use chrono::{SecondsFormat, Utc};
 use docket_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex, SqliteIndex};
 use docket_pipeline::hash::sha256_digest;
 use docket_spec::{CaseId, CaseManifest, RevisionNumber, SafeRelPath};
-use docket_vault::{
-    AgeRawKeyRing, AgeSanitizedKeyRing, SanitizedKeyRing, SanitizedVaultReader, UploadVerifyReport,
-    VaultMeta, scrub_revision, upload_and_verify_revision_with_manifest_bytes,
+use docket_vault::{AgeSanitizedKeyRing, SanitizedKeyRing, SanitizedVaultReader, VaultMeta};
+use docket_vault_raw::{
+    AgeRawKeyRing, UploadVerifyReport, scrub_revision,
+    upload_and_verify_revision_with_manifest_bytes,
 };
 use serde_json::json;
 

@@ -5,11 +5,6 @@ use docket_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber, SafeRelPath};
 
 use crate::{SanitizedKeyRing, VaultError};
 
-#[cfg(feature = "raw-custody")]
-mod custody;
-#[cfg(feature = "raw-custody")]
-pub use custody::*;
-
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 const ZSTD_LEVEL: i32 = 3;
 
@@ -83,7 +78,7 @@ pub fn blake3_of(bytes: &[u8]) -> Result<Blake3Digest, VaultError> {
     )?)
 }
 
-pub(crate) fn check_size(plaintext: &[u8]) -> Result<(), VaultError> {
+pub fn check_size(plaintext: &[u8]) -> Result<(), VaultError> {
     if plaintext.len() as u64 > DEFAULT_MAX_DECOMPRESSED_BYTES {
         return Err(VaultError::Crypto(
             "plaintext exceeds 128 MiB restore limit".into(),
@@ -92,7 +87,7 @@ pub(crate) fn check_size(plaintext: &[u8]) -> Result<(), VaultError> {
     Ok(())
 }
 
-pub(crate) fn compress_into(writer: &mut dyn Write, plaintext: &[u8]) -> Result<(), VaultError> {
+pub fn compress_into(writer: &mut dyn Write, plaintext: &[u8]) -> Result<(), VaultError> {
     let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_LEVEL)
         .map_err(|e| VaultError::Crypto(format!("init zstd encoder: {e}")))?;
     encoder
@@ -104,7 +99,7 @@ pub(crate) fn compress_into(writer: &mut dyn Write, plaintext: &[u8]) -> Result<
     Ok(())
 }
 
-pub(crate) fn decompress_bounded(reader: impl Read, max_bytes: u64) -> Result<Bytes, VaultError> {
+pub fn decompress_bounded(reader: impl Read, max_bytes: u64) -> Result<Bytes, VaultError> {
     let mut decoder = zstd::stream::read::Decoder::new(reader)
         .map_err(|e| VaultError::Crypto(format!("init zstd decoder: {e}")))?;
     decoder
@@ -123,7 +118,7 @@ pub(crate) fn decompress_bounded(reader: impl Read, max_bytes: u64) -> Result<By
     Ok(Bytes::from(out))
 }
 
-fn checked_plaintext(expected: &Blake3Digest, plaintext: Bytes) -> Result<Bytes, VaultError> {
+pub fn checked_plaintext(expected: &Blake3Digest, plaintext: Bytes) -> Result<Bytes, VaultError> {
     let actual = blake3_of(&plaintext)?;
     if &actual != expected {
         return Err(VaultError::IntegrityMismatch {

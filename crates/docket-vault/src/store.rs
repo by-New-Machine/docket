@@ -9,7 +9,7 @@ use crate::{
 };
 
 pub(crate) const VAULT_META_PATH: &str = "vault.meta.json";
-pub(crate) const MAX_CIPHERTEXT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_CIPHERTEXT_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_META_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy)]

@@ -1,12 +1,16 @@
-use bytes::Bytes;
+pub mod cas;
+pub mod crypto;
+pub mod workflow;
 
-pub use crate::cas::{open_raw_object, seal_raw_object};
-pub use crate::crypto::AgeRawKeyRing;
-pub use crate::workflow::{
+use bytes::Bytes;
+use docket_vault::VaultError;
+
+pub use cas::{open_raw_object, seal_raw_object};
+pub use crypto::AgeRawKeyRing;
+pub use workflow::{
     UploadVerifyReport, scrub_revision, upload_and_verify_revision,
     upload_and_verify_revision_with_manifest_bytes,
 };
-use crate::{VaultError, cas};
 
 pub trait RawKeyRing: Send + Sync {
     fn encrypt_raw(&self, plaintext: &[u8]) -> Result<Bytes, VaultError>;
@@ -14,11 +18,11 @@ pub trait RawKeyRing: Send + Sync {
 
     fn encrypt_raw_zstd(&self, plaintext: &[u8]) -> Result<Bytes, VaultError> {
         let mut compressed = Vec::new();
-        cas::compress_into(&mut compressed, plaintext)?;
+        docket_vault::cas::compress_into(&mut compressed, plaintext)?;
         self.encrypt_raw(&compressed)
     }
 
     fn decrypt_raw_zstd(&self, ciphertext: &[u8], limit: u64) -> Result<Bytes, VaultError> {
-        cas::decompress_bounded(self.decrypt_raw(ciphertext)?.as_ref(), limit)
+        docket_vault::cas::decompress_bounded(self.decrypt_raw(ciphertext)?.as_ref(), limit)
     }
 }

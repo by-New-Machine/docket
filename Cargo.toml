@@ -6,6 +6,7 @@ members = [
   "crates/docket-pipeline",
   "crates/docket-adapters",
   "crates/docket-vault",
+  "crates/docket-vault-raw",
   "crates/docket-index",
   "crates/docket-gateway",
   "crates/docket-export",
@@ -70,6 +71,7 @@ docket-redact = { version = "0.4.1", path = "crates/docket-redact" }
 docket-pipeline = { version = "0.4.1", path = "crates/docket-pipeline" }
 docket-adapters = { version = "0.4.1", path = "crates/docket-adapters" }
 docket-vault = { version = "0.4.1", path = "crates/docket-vault" }
+docket-vault-raw = { version = "0.4.1", path = "crates/docket-vault-raw" }
 docket-index = { version = "0.4.1", path = "crates/docket-index" }
 docket-gateway = { version = "0.4.1", path = "crates/docket-gateway" }
 docket-export = { version = "0.4.1", path = "crates/docket-export" }

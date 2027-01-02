@@ -4,9 +4,11 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use docket_spec::{CaseManifest, KeyDomain, SafeRelPath};
 use docket_vault::{
-    AgeRawKeyRing, AgeSanitizedKeyRing, DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedVaultReader,
-    VaultBackend, VaultError, blake3_of, scrub_revision, seal_raw_object, seal_sanitized_object,
-    upload_and_verify_revision,
+    AgeSanitizedKeyRing, DEFAULT_MAX_DECOMPRESSED_BYTES, SanitizedVaultReader, VaultBackend,
+    VaultError, blake3_of, seal_sanitized_object,
+};
+use docket_vault_raw::{
+    AgeRawKeyRing, scrub_revision, seal_raw_object, upload_and_verify_revision,
 };
 
 use super::{TestResult, observed::Observed, split_key_manifest};
@@ -148,9 +150,8 @@ async fn chunked_raw_parts_upload_verify_and_scrub_under_raw_domain() -> TestRes
 
 #[tokio::test]
 async fn staged_bytes_define_the_ref_and_retries_accept_only_an_identical_manifest() -> TestResult {
-    use docket_vault::{
-        LocalFsVault, SanitizedKeyRing, upload_and_verify_revision_with_manifest_bytes,
-    };
+    use docket_vault::{LocalFsVault, SanitizedKeyRing};
+    use docket_vault_raw::upload_and_verify_revision_with_manifest_bytes;
 
     let tmp = tempfile::TempDir::new()?;
     let vault = LocalFsVault::open_or_create(tmp.path())?.with_noclobber_writes(true);
@@ -209,10 +210,8 @@ async fn corrupt_ref_prevents_restore_proof() -> TestResult {
 
 #[tokio::test]
 async fn write_once_replica_restores_exact_staged_bytes_and_both_domains() -> TestResult {
-    use docket_vault::{
-        LocalFsVault, SanitizedKeyRing, VaultMeta, replicate_revision_opaque,
-        upload_and_verify_revision_with_manifest_bytes,
-    };
+    use docket_vault::{LocalFsVault, SanitizedKeyRing, VaultMeta, replicate_revision_opaque};
+    use docket_vault_raw::upload_and_verify_revision_with_manifest_bytes;
 
     let tmp = tempfile::TempDir::new()?;
     let primary =

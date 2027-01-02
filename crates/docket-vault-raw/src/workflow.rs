@@ -1,20 +1,63 @@
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use docket_spec::{
     Blake3Digest, CaseManifest, HexDigest64, KeyDomain, RestoreProof, SafeRelPath, SnapshotId,
 };
+use docket_vault::cas::{
+    DEFAULT_MAX_DECOMPRESSED_BYTES, blake3_of, check_size, domain_for_staged_path,
+    open_sanitized_object,
+};
+use docket_vault::{MAX_CIPHERTEXT_BYTES, SanitizedKeyRing, VaultBackend, VaultError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::cas::{
-    DEFAULT_MAX_DECOMPRESSED_BYTES, blake3_of, check_size, domain_for_staged_path, open_raw_object,
-    open_sanitized_object,
-};
-use crate::revision::{RevisionObject, revision_objects};
-use crate::store::MAX_CIPHERTEXT_BYTES;
-use crate::{RawKeyRing, SanitizedKeyRing, VaultBackend, VaultError};
+use crate::RawKeyRing;
+use crate::cas::open_raw_object;
+
+#[derive(Clone, Copy)]
+struct RevisionObject<'a> {
+    domain: KeyDomain,
+    digest: &'a Blake3Digest,
+    path: &'a SafeRelPath,
+    sha256: &'a HexDigest64,
+}
+
+fn revision_objects(manifest: &CaseManifest) -> Result<Vec<RevisionObject<'_>>, VaultError> {
+    let hashes = manifest.files_blake3();
+    if hashes.is_empty() || hashes.keys().ne(manifest.files_sha256().keys()) {
+        return Err(VaultError::Backend(
+            "empty or inconsistent manifest file digest sets".into(),
+        ));
+    }
+    let mut objects = Vec::with_capacity(hashes.len());
+    let mut seen = HashMap::<_, &HexDigest64>::with_capacity(hashes.len());
+    for ((path, digest), sha256) in hashes.iter().zip(manifest.files_sha256().values()) {
+        let domain = domain_for_staged_path(path)?;
+        match seen.entry((domain, digest)) {
+            Entry::Occupied(prior) => {
+                if *prior.get() != sha256 {
+                    return Err(VaultError::IntegrityMismatch {
+                        expected: prior.get().as_str().to_owned(),
+                        actual: sha256.as_str().to_owned(),
+                    });
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(sha256);
+                objects.push(RevisionObject {
+                    domain,
+                    digest,
+                    path,
+                    sha256,
+                });
+            }
+        }
+    }
+    Ok(objects)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadVerifyReport {

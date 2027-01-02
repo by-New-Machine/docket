@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-#[cfg(feature = "raw-custody")]
-use docket_spec::SafeRelPath;
 use docket_spec::{Blake3Digest, CaseManifest, HexDigest64, KeyDomain};
 
 use crate::{VaultError, domain_for_staged_path};
@@ -11,10 +9,6 @@ use crate::{VaultError, domain_for_staged_path};
 pub(crate) struct RevisionObject<'a> {
     pub(crate) domain: KeyDomain,
     pub(crate) digest: &'a Blake3Digest,
-    #[cfg(feature = "raw-custody")]
-    pub(crate) path: &'a SafeRelPath,
-    #[cfg(feature = "raw-custody")]
-    pub(crate) sha256: &'a HexDigest64,
 }
 
 pub(crate) fn revision_objects(
@@ -41,14 +35,7 @@ pub(crate) fn revision_objects(
             }
             Entry::Vacant(slot) => {
                 slot.insert(sha256);
-                objects.push(RevisionObject {
-                    domain,
-                    digest,
-                    #[cfg(feature = "raw-custody")]
-                    path,
-                    #[cfg(feature = "raw-custody")]
-                    sha256,
-                });
+                objects.push(RevisionObject { domain, digest });
             }
         }
     }

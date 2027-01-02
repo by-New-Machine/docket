@@ -38,7 +38,8 @@ docket-improve.workspace = true
 docket-index.workspace = true
 docket-redact.workspace = true
 docket-spec.workspace = true
-docket-vault = { workspace = true, features = ["raw-custody", "cloud-backends", "remote-http"] }
+docket-vault = { workspace = true, features = ["cloud-backends", "remote-http"] }
+docket-vault-raw.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
