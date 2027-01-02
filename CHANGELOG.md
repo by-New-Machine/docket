@@ -4,6 +4,24 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ## [Unreleased]
 
+### Added
+
+- **Verified CAS index rebuild & proof retrieval (`docket-index`, `docket-vault`, `docket-daemon`, `docket-bin`):**
+  - Added `docket index rebuild [--output PATH | --apply] [--fresh]` to reconstruct a standalone `PRAGMA journal_mode=DELETE` `0600` `index.sqlite` snapshot from encrypted CAS refs, sanitized objects, and stored proofs using `sanitized.agekey` only, pre-ratcheting cross-revision and local `vault_only` policies before writing FTS5 rows ([ADR-0005](docs/adr/0005-verified-cas-index-rebuild.md)).
+  - Added `SanitizedVaultReader::get_proof`, `GET /v1/proofs/{case_id}/{revision}` on `docketd` (write-scope auth, `Cache-Control: no-store`, 64 KiB cap), and primary proof replication with read-back verification in `replicate_revision_opaque`.
+  - Added `staging_orphans` check to `docket doctor` to flag unindexed staging directories without disclosing private case IDs.
+
+### Changed
+
+- **Dedicated `docket-vault-raw` custody crate ([ADR-0003](docs/adr/0003-dedicated-raw-custody-crate.md)):** Moved `RawKeyRing`, `AgeRawKeyRing`, `seal_raw_object`, `open_raw_object`, and two-domain upload/scrub workflows out of `docket-vault`'s `raw-custody` Cargo feature into a separate `docket-vault-raw` crate depended on only by `docket-bin`, making raw-key linkage into `docketd` structurally impossible even under unified workspace builds.
+- **Extracted `docket-pipeline` crate ([ADR-0004](docs/adr/0004-split-pipeline-from-adapters.md)):** Separated shared ingestion, policy, plugin sandbox, linking, SQLite snapshot, distillation, and atomic staging primitives from the twelve built-in client adapters in `docket-adapters`.
+- **Per-object streaming upload verification (`docket-vault-raw`, `docket-pipeline`, `docket-bin`):** Added `StagedFileSource` and `upload_and_verify_revision_from_source` with two-pass BLAKE3 + SHA-256 verification and removed `StagedCase::files_content` so `upload-and-verify` no longer materializes an entire revision in RAM.
+
+### Fixed
+
+- **`docket-daemon` hot-reload concurrency:** `ReloadingIndex` and `Gateway::call_tool` now retry once when a clean standalone `index.sqlite` inode swap occurs mid-read while still failing closed on dirty `-wal` / `-journal` sidecars; `replicator` also validates the `proofs` directory against symlinks.
+- **Sync, gateway, redaction, index, and status hardening:** Fixed linked-session watermark skips and non-bijective `same_payload()` checks in `docket sync`; added `original_classification` ratcheting, strict UTF-8 validation in `render_view`, and `offset` pagination (capped at `10,000`) for MCP `search_cases` in `docket-gateway`; capped `RedactionEngine::new` at `64` extra patterns (`MAX_EXTRA_PATTERNS`); removed the unused `patterns` table from fresh `index.sqlite` schemas; deduplicated `looks_like_short_8_3_name` in `docket-improve`; and stopped `docket status --json` from masking non-`NotFound` vault metadata errors as `null`.
+
 ## [0.4.1] - 2027-01-01
 
 ### Fixed

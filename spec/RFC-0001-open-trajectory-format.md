@@ -47,7 +47,7 @@ Each line in `sanitized/events.jsonl` is a JSON object. The required column foll
 | `seq` | `u64` (`>= 1`) | yes | 1-based monotonic sequence within revision |
 | `span_id` | `string` | yes | Source span identifier. Use case, revision and `seq` for an event reference |
 | `parent_span_id` | `string \| null` | yes | Parent span (e.g., `tool_result` -> `tool_call`) |
-| `ts` | `string` | yes | Source time string. Emit RFC 3339 UTC when possible. The [packager](../crates/docket-adapters/src/packager.rs) uses parsed time for ordering but preserves the original string, including empty or unparseable values |
+| `ts` | `string` | yes | Source time string. Emit RFC 3339 UTC when possible. The [packager](../crates/docket-pipeline/src/packager.rs) uses parsed time for ordering but preserves the original string, including empty or unparseable values |
 | `source` | `string` | yes | Built-in adapter or plugin name. See [sources](../docs/working-with-data.md#choose-a-source) |
 | `actor` | `user \| assistant \| tool \| system` | yes | Event emitter role |
 | `type` | `message \| tool_call \| tool_result \| error \| compaction` | yes | Canonical event kind |

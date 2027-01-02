@@ -311,7 +311,7 @@ sudo install -o docket -g docket -m 0600 sanitized.agekey /var/lib/docket/keys/
 sudo install -o docket -g docket -m 0600 index.sqlite /var/lib/docket/
 ```
 
-**Hot-reloading `index.sqlite` without restart (systemd):** Once MCP is active, `docketd` tracks `(device, inode, mtime)` of `index.sqlite` and automatically reloads a fresh standalone snapshot (`PRAGMA journal_mode=DELETE`) when replaced atomically by rename—with no service restart:
+**Hot-reloading `index.sqlite` without restart (systemd):** Once MCP is active, `docketd` tracks `(device, inode, mtime)` of `index.sqlite` and automatically reloads a fresh standalone snapshot (`PRAGMA journal_mode=DELETE`, such as one built with `docket index rebuild --output index.sqlite`) when replaced atomically by rename—with no service restart and a clean single retry if a swap occurs mid-read:
 
 ```bash
 sudo install -o docket -g docket -m 0600 index.sqlite /var/lib/docket/index.sqlite.next

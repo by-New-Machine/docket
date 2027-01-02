@@ -52,7 +52,7 @@ Use the [Rust traits](../crates/docket-vault/src/lib.rs) for signatures and retu
 
 - `SanitizedVaultReader` exposes sanitized object reads, references, metadata and backend health. It cannot fetch raw objects or write.
 - `VaultBackend` extends it with writes, access to ciphertext in both domains and storage identity checks. Ciphertext access alone does not grant decryption.
-- `RawKeyRing` and raw encryption and decryption are gated by `docket-vault/raw-custody`. Only `docket-bin` enables this feature. [Build each binary separately](../SECURITY.md#release-isolation).
+- `RawKeyRing` and raw encryption and decryption live in the dedicated `docket-vault-raw` crate ([ADR-0003](../docs/adr/0003-dedicated-raw-custody-crate.md)). Only `docket-bin` depends on it; release workflows also [build each binary separately and verify symbols](../SECURITY.md#release-isolation).
 
 ## 6. Deployment and deferred work
 

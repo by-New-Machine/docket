@@ -121,7 +121,8 @@ For manual or agent-assisted skill audits, run `docket skills get --audit` to pr
 | Action | Effect and limit |
 | --- | --- |
 | `docket scrub CASE_ID --revision 1` | Rechecks the archived manifest and objects in both key domains. It cannot reconstruct an entire client database. |
-| `docket replicate CASE_ID --revision 1 --secondary-dir DIR` | Copies ciphertext to a separate destination and checks it on read-back. Use independent storage to survive a device loss. Back up the keys, a consistent index snapshot, policies and any assessments separately. |
+| `docket replicate CASE_ID --revision 1 --secondary-dir DIR` | Copies ciphertext, encrypted ref, and any primary proof to a separate destination and checks each on read-back. Use independent storage to survive a device loss. Back up the keys, policies and any assessments separately. |
+| `docket index rebuild --apply` (or `--output PATH`) | Rebuilds a standalone `journal_mode=DELETE` SQLite index from encrypted CAS refs, sanitized objects, and stored proofs using `sanitized.agekey` only. Preserves stricter local policy ratchets unless `--fresh` is passed; missing or invalid proofs record `UploadedPrimary` instead of `RestoredVerified`. |
 | `docket purge-staging --case-id CASE_ID` | Removes validated staging copies of verified revisions for that case. The client originals, index, cache and encrypted objects remain. |
 | `docket gc --dry-run` | Reports cleanup blockers. Native deletion is disabled and `--execute` exits with status 2. |
 
