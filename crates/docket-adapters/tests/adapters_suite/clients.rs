@@ -4,7 +4,7 @@ use std::path::Path;
 
 use docket_adapters::{ClaudeAdapter, CodexAdapter, OpenCodeAdapter, T3Adapter};
 use docket_pipeline::AdapterError;
-use docket_pipeline::SourceAdapter;
+use docket_pipeline::{RolloutLimits, SourceAdapter};
 use docket_spec::EventType;
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -20,10 +20,16 @@ fn claude_discovery_reads_head_and_tail_but_does_not_scan_the_middle() -> TestRe
 "#)?;
     file.seek(SeekFrom::Start(700_000))?;
     file.write_all(&[0xff, b'\n'])?;
-    file.seek(SeekFrom::Start(128 * 1024 * 1024 + 1))?;
+    // Stay well past HEAD_BYTES (512 KiB) + middle invalid UTF-8 + TAIL_BYTES (64 KiB)
+    // without zero-filling 128 MiB of NTFS disk blocks on Windows CI.
+    file.seek(SeekFrom::Start(2 * 1024 * 1024 + 1))?;
     file.write_all(b"\n{\"timestamp\":\"2026-03-01T00:00:00Z\"}\n{\"truncated\":")?;
     drop(file);
-    let adapter = ClaudeAdapter::new(tmp.path().to_path_buf());
+    let adapter = ClaudeAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(RolloutLimits {
+        single_object_bytes: 1024 * 1024,
+        chunk_bytes: 512 * 1024,
+        ..RolloutLimits::default()
+    });
     let sessions = adapter.discover()?;
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].title, "First request");

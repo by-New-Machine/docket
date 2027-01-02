@@ -77,11 +77,12 @@ struct PipeHandles {
 
 impl PipeHandles {
     fn join_bounded(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         if let Some(task) = self.stdout.take() {
-            task.join_bounded(timeout);
+            task.join_bounded(deadline.saturating_duration_since(Instant::now()));
         }
         if let Some(task) = self.stderr.take() {
-            task.join_bounded(timeout);
+            task.join_bounded(deadline.saturating_duration_since(Instant::now()));
         }
     }
 }
