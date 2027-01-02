@@ -273,8 +273,8 @@ To copy a verified revision to a second receiver from the workstation, use `dock
 If you upload without the CLI, use a trusted client over TLS or a private tunnel and send one vault's data in this order with the write bearer header on every request:
 
 1. **`PUT /v1/vault/meta`** — Upload `vault.meta.json`. Verify the recipients match the trusted workstation before uploading objects.
-2. **`PUT /v1/objects/{domain}/{digest}`** — Upload each age-encrypted object using `raw` or `sanitized` as `{domain}` and the filename without `.zst.age` as `{digest}`. Read each object back with `GET` and compare the ciphertext.
-3. **`PUT /v1/refs/{case_id}/{revision}`** — Upload the encrypted reference last (atomic commit point). Read its bytes back with `GET` and confirm the revision appears in `GET /v1/refs`. A successful `PUT` returns `204`.
+2. **`PUT /v1/objects/{domain}/{digest}`** — Stream each age-encrypted object using `raw` or `sanitized` as `{domain}` and the filename without `.zst.age` as `{digest}`. The receiver streams directly to temporary files on disk (enforcing the `256 MiB` limit and a `30s` `chunk_idle_timeout` between body chunks so stalled transfers return `408`). Read each object back with `GET` and compare the ciphertext.
+3. **`PUT /v1/refs/{case_id}/{revision}`** — Stream the encrypted reference last (atomic commit point). Read its bytes back with `GET` and confirm the revision appears in `GET /v1/refs` (for large archives, paginate with `GET /v1/refs?limit=1000&after=<case_id>/<revision>&case_id=<optional>`, which returns `{ "refs": [...], "next_cursor": ... }`; omitting all query parameters preserves the unpaginated JSON array). A successful `PUT` returns `204`.
 4. **`GET` / `PUT /v1/proofs/{case_id}/{revision}`** — Optionally store or retrieve the `<= 64 KiB` JSON verification proof.
 
 ## Enable read-only MCP
@@ -311,7 +311,7 @@ sudo install -o docket -g docket -m 0600 sanitized.agekey /var/lib/docket/keys/
 sudo install -o docket -g docket -m 0600 index.sqlite /var/lib/docket/
 ```
 
-**Hot-reloading `index.sqlite` without restart (systemd):** Once MCP is active, `docketd` tracks `(device, inode, mtime)` of `index.sqlite` and automatically reloads a fresh standalone snapshot (`PRAGMA journal_mode=DELETE`, such as one built with `docket index rebuild --output index.sqlite`) when replaced atomically by rename—with no service restart and a clean single retry if a swap occurs mid-read:
+**Hot-reloading `index.sqlite` without restart (systemd):** Once MCP is active, `docketd` pools up to `16` read-only SQLite connections (`MAX_READER_CONNS`) for concurrent `/mcp` queries and tracks `(device, inode, mtime)` of `index.sqlite`, automatically reloading a fresh standalone snapshot (`PRAGMA journal_mode=DELETE`, such as one built with `docket index rebuild --output index.sqlite`) when replaced atomically by rename—with no service restart and a clean single retry if a swap occurs mid-read:
 
 ```bash
 sudo install -o docket -g docket -m 0600 index.sqlite /var/lib/docket/index.sqlite.next

@@ -5,7 +5,8 @@ use std::path::Path;
 use bytes::Bytes;
 use docket_spec::{Blake3Digest, CaseId, KeyDomain, RevisionNumber};
 use docket_vault::{
-    BackendHealth, BoxFuture, RefKey, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
+    BackendHealth, BoxFuture, RefKey, RefPage, SanitizedVaultReader, VaultBackend, VaultError,
+    VaultMeta,
 };
 
 use crate::paths::VaultPaths;
@@ -53,6 +54,15 @@ impl SanitizedVaultReader for Backend {
 
     fn list_refs<'a>(&'a self, id: Option<&'a CaseId>) -> Request<'a, Vec<RefKey>> {
         self.0.list_refs(id)
+    }
+
+    fn list_refs_page<'a>(
+        &'a self,
+        id: Option<&'a CaseId>,
+        after: Option<&'a RefKey>,
+        limit: usize,
+    ) -> Request<'a, RefPage> {
+        self.0.list_refs_page(id, after, limit)
     }
 
     fn get_vault_meta(&self) -> Request<'_, VaultMeta> {

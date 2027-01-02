@@ -367,6 +367,15 @@ pub(super) fn staged_case_ids(paths: &VaultPaths) -> CommandResult<BTreeSet<Stri
     Ok(ids)
 }
 
+fn parse_rev_dir_name(name: &str) -> Option<RevisionNumber> {
+    let num_str = name.strip_prefix("rev-")?;
+    let rev: u32 = num_str.parse().ok()?;
+    if rev.to_string() != num_str {
+        return None;
+    }
+    RevisionNumber::new(rev).ok()
+}
+
 /// Counts staging entries under `staging/cases` that have no corresponding indexed revision.
 ///
 /// Refuses symlinks or non-directory case entries so tampered staging trees fail closed.
@@ -377,17 +386,6 @@ pub(crate) fn count_orphaned_staging_dirs(
     let Some(cases_root) = directory(&paths.staging_dir.join("cases")).map_err(|(_, m)| m)? else {
         return Ok(0);
     };
-    let indexed: BTreeSet<(String, String)> = index
-        .list_all_revisions()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|row| {
-            (
-                row.case_id.as_str().to_ascii_lowercase(),
-                format!("rev-{}", row.revision.get()),
-            )
-        })
-        .collect();
     let mut orphans = 0usize;
     for case_entry in fs::read_dir(&cases_root).map_err(|e| e.to_string())? {
         let case_entry = case_entry.map_err(|e| e.to_string())?;
@@ -398,10 +396,10 @@ pub(crate) fn count_orphaned_staging_dirs(
         let Some(case_dir) = directory(&case_entry.path()).map_err(|(_, m)| m)? else {
             continue;
         };
-        let case_key = case_entry
+        let parsed_case = case_entry
             .file_name()
             .to_str()
-            .map_or_default(str::to_ascii_lowercase);
+            .and_then(|name| CaseId::parse(name).ok());
         let mut saw_child = false;
         for rev_entry in fs::read_dir(&case_dir).map_err(|e| e.to_string())? {
             saw_child = true;
@@ -410,11 +408,18 @@ pub(crate) fn count_orphaned_staging_dirs(
             if rev_type.is_symlink() {
                 return Err("refusing symlink entry in staging/cases".to_owned());
             }
-            let rev_key = rev_entry
-                .file_name()
-                .to_str()
-                .map_or_default(str::to_ascii_lowercase);
-            if !rev_type.is_dir() || !indexed.contains(&(case_key.clone(), rev_key)) {
+            let is_indexed = if rev_type.is_dir()
+                && let (Some(case_id), Some(rev)) = (
+                    parsed_case.as_ref(),
+                    rev_entry.file_name().to_str().and_then(parse_rev_dir_name),
+                ) {
+                index
+                    .has_revision(case_id, rev)
+                    .map_err(|e| e.to_string())?
+            } else {
+                false
+            };
+            if !is_indexed {
                 orphans += 1;
             }
         }
@@ -426,6 +431,7 @@ pub(crate) fn count_orphaned_staging_dirs(
 }
 
 pub(super) fn purge(paths: &VaultPaths, case: Option<String>, as_json: bool) -> CommandResult {
+    const REVISION_PAGE_SIZE: usize = 1_000;
     let id = case
         .map(CaseId::parse)
         .transpose()
@@ -434,16 +440,39 @@ pub(super) fn purge(paths: &VaultPaths, case: Option<String>, as_json: bool) -> 
     let staged_cases = staged_case_ids(paths)?;
     let mut purged = 0usize;
     if !staged_cases.is_empty() {
-        for row in index.list_all_revisions().map_err(failure)? {
-            if !verified(row.state)
-                || !staged_cases.contains(&row.case_id.as_str().to_ascii_lowercase())
-            {
-                continue;
+        if let Some(selected) = id.as_ref() {
+            if staged_cases.contains(&selected.as_str().to_ascii_lowercase()) {
+                for row in index.list_revisions_for_case(selected).map_err(failure)? {
+                    if verified(row.state) && purge_one(paths, &index, &row.case_id, row.revision)?
+                    {
+                        purged += 1;
+                    }
+                }
             }
-            if id.as_ref().is_none_or(|selected| selected == &row.case_id)
-                && purge_one(paths, &index, &row.case_id, row.revision)?
-            {
-                purged += 1;
+        } else {
+            let mut cursor: Option<(CaseId, RevisionNumber)> = None;
+            loop {
+                let page = index
+                    .list_revisions_after(cursor.as_ref().map(|(c, r)| (c, *r)), REVISION_PAGE_SIZE)
+                    .map_err(failure)?;
+                if page.is_empty() {
+                    break;
+                }
+                let page_len = page.len();
+                cursor = page.last().map(|row| (row.case_id.clone(), row.revision));
+                for row in page {
+                    if !verified(row.state)
+                        || !staged_cases.contains(&row.case_id.as_str().to_ascii_lowercase())
+                    {
+                        continue;
+                    }
+                    if purge_one(paths, &index, &row.case_id, row.revision)? {
+                        purged += 1;
+                    }
+                }
+                if page_len < REVISION_PAGE_SIZE {
+                    break;
+                }
             }
         }
     }
