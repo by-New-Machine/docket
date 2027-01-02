@@ -123,7 +123,7 @@ pub struct EvalLoopReport {
 }
 
 impl EvalLoopReport {
-    fn summarize(outcomes: Vec<ScenarioRecord>) -> Self {
+    pub(crate) fn summarize(outcomes: Vec<ScenarioRecord>) -> Self {
         let mut report = Self {
             outcomes,
             ..Default::default()
@@ -248,7 +248,7 @@ fn judgment(
 }
 
 impl EvalLoop<'_> {
-    fn validate_drivers(&self, distinct: bool) -> Result<(), ImproveError> {
+    pub(crate) fn validate_drivers(&self, distinct: bool) -> Result<(), ImproveError> {
         for (driver, role) in [
             (self.proposer, LlmRole::Proposer),
             (self.evaluator, LlmRole::Evaluator),
@@ -426,6 +426,37 @@ impl EvalLoop<'_> {
             }
             report.surface_attribution = Some(post);
         }
+        Ok(report)
+    }
+
+    pub(crate) fn run_fresh_with_retries(
+        &self,
+        inputs: &[ScenarioInput],
+        retry_budget: usize,
+        scope: Option<EvalScope>,
+    ) -> Result<EvalLoopReport, ImproveError> {
+        let mut records = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let mut usage = Usage::default();
+            let mut attempt = 0;
+            let outcome = loop {
+                let outcome = self.evaluate(input, &mut usage)?;
+                if matches!(outcome, ScenarioOutcome::InfraFault { .. }) && attempt < retry_budget {
+                    attempt += 1;
+                    continue;
+                }
+                break outcome;
+            };
+            records.push(ScenarioRecord {
+                scenario_id: input.scenario_id.clone(),
+                case_id: input.case_id.clone(),
+                outcome,
+                input_tokens: usage.input,
+                output_tokens: usage.output,
+            });
+        }
+        let mut report = EvalLoopReport::summarize(records);
+        report.scope = scope;
         Ok(report)
     }
 

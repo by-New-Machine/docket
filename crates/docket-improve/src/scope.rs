@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{DriverIdentity, EvalLoopReport, ImproveError, ProposalDraft};
+use crate::{DriverIdentity, EvalLoopReport, ImproveError, PairedGateReport, ProposalDraft};
 
 const MAX_SCOPE_FIELD_LEN: usize = 128;
 
@@ -125,6 +125,18 @@ pub fn verify_proposal_scope(draft: &ProposalDraft, target: &EvalScope) -> Resul
 
 /// Verifies that an evaluation report carries an evaluation scope matching `target`.
 pub fn verify_report_scope(report: &EvalLoopReport, target: &EvalScope) -> Result<(), ScopeError> {
+    target.validate()?;
+    let Some(recorded) = report.scope.as_ref() else {
+        return Err(ScopeError::MissingScope);
+    };
+    recorded.verify_matches(target)
+}
+
+/// Verifies that a paired gate report carries an evaluation scope matching `target`.
+pub fn verify_paired_gate_scope(
+    report: &PairedGateReport,
+    target: &EvalScope,
+) -> Result<(), ScopeError> {
     target.validate()?;
     let Some(recorded) = report.scope.as_ref() else {
         return Err(ScopeError::MissingScope);

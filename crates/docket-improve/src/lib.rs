@@ -5,6 +5,7 @@ mod cluster;
 mod driver;
 mod eval;
 mod eval_loop;
+mod gate;
 mod output;
 mod proposal;
 mod protected;
@@ -37,13 +38,19 @@ pub use eval_loop::{
     EvalLoop, EvalLoopConfig, EvalLoopReport, LoopStage, ScenarioInput, ScenarioOutcome,
     ScenarioRecord,
 };
+pub use gate::{
+    GateDecision, GateRejectionReason, GateStage, PairedArm, PairedEvalGate, PairedGateConfig,
+    PairedGateReport, SplitComparison, SurfaceCheck,
+};
 pub use output::write_proposal_atomic;
 pub use proposal::{
     NoChangeReason, ProposalDisposition, ProposalGateConfig, ProposalGateReport, ProposalRejection,
     draft_proposal, draft_proposal_scoped, draft_proposals_checked, evaluate_proposal_gate,
 };
 pub use protected::{ProtectedBaseline, ProtectedPaths, TamperError};
-pub use scope::{EvalScope, ScopeError, verify_proposal_scope, verify_report_scope};
+pub use scope::{
+    EvalScope, ScopeError, verify_paired_gate_scope, verify_proposal_scope, verify_report_scope,
+};
 pub use skill_coverage::{
     SkillCoverageAccumulator, SkillCoverageConfig, SkillCoverageReport, SkillCoverageRow,
     analyze_skill_coverage, detect_case_skills,
