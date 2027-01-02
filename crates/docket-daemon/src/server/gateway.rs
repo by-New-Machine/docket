@@ -493,7 +493,6 @@ impl ReloadingIndex {
                 if swept_stamp.as_ref() != Some(&stamp) {
                     sweep_vault_only_cache(&self.cache, &index)?;
                     self.mark_swept(stamp.clone())?;
-                    swept_stamp = Some(stamp.clone());
                 }
                 let value = query(&index)?;
                 drop(index);
