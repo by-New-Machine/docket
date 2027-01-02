@@ -400,3 +400,218 @@ async fn mid_upload_toctou_tampering_fails_before_put_object() -> TestResult {
     assert_eq!(vault.proof_writes.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+struct SlowTrackingVault {
+    inner: docket_vault::OpenDalVault,
+    put_in_flight: std::sync::atomic::AtomicUsize,
+    put_peak: std::sync::atomic::AtomicUsize,
+    get_in_flight: std::sync::atomic::AtomicUsize,
+    get_peak: std::sync::atomic::AtomicUsize,
+}
+
+impl SlowTrackingVault {
+    fn new(id: &str) -> Result<Self, VaultError> {
+        use std::sync::atomic::AtomicUsize;
+
+        Ok(Self {
+            inner: docket_vault::OpenDalVault::memory(id)?,
+            put_in_flight: AtomicUsize::new(0),
+            put_peak: AtomicUsize::new(0),
+            get_in_flight: AtomicUsize::new(0),
+            get_peak: AtomicUsize::new(0),
+        })
+    }
+
+    fn reset_peaks(&self) {
+        self.put_peak.store(0, Ordering::SeqCst);
+        self.get_peak.store(0, Ordering::SeqCst);
+    }
+}
+
+impl SanitizedVaultReader for SlowTrackingVault {
+    fn backend_id(&self) -> &str {
+        self.inner.backend_id()
+    }
+
+    fn get_sanitized_object<'a>(
+        &'a self,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Bytes, VaultError>> {
+        self.get_object(KeyDomain::Sanitized, digest)
+    }
+
+    fn head_sanitized_object<'a>(
+        &'a self,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Option<u64>, VaultError>> {
+        self.head_object(KeyDomain::Sanitized, digest)
+    }
+
+    fn get_ref<'a>(
+        &'a self,
+        case_id: &'a docket_spec::CaseId,
+        revision: docket_spec::RevisionNumber,
+    ) -> docket_vault::BoxFuture<'a, Result<Bytes, VaultError>> {
+        self.inner.get_ref(case_id, revision)
+    }
+
+    fn get_proof<'a>(
+        &'a self,
+        case_id: &'a docket_spec::CaseId,
+        revision: docket_spec::RevisionNumber,
+    ) -> docket_vault::BoxFuture<'a, Result<Bytes, VaultError>> {
+        self.inner.get_proof(case_id, revision)
+    }
+
+    fn list_refs<'a>(
+        &'a self,
+        case_id: Option<&'a docket_spec::CaseId>,
+    ) -> docket_vault::BoxFuture<'a, Result<Vec<docket_vault::RefKey>, VaultError>> {
+        self.inner.list_refs(case_id)
+    }
+
+    fn get_vault_meta(
+        &self,
+    ) -> docket_vault::BoxFuture<'_, Result<docket_vault::VaultMeta, VaultError>> {
+        self.inner.get_vault_meta()
+    }
+
+    fn health_check(
+        &self,
+    ) -> docket_vault::BoxFuture<'_, Result<docket_vault::BackendHealth, VaultError>> {
+        self.inner.health_check()
+    }
+}
+
+impl VaultBackend for SlowTrackingVault {
+    fn put_vault_meta<'a>(
+        &'a self,
+        meta: &'a docket_vault::VaultMeta,
+    ) -> docket_vault::BoxFuture<'a, Result<(), VaultError>> {
+        self.inner.put_vault_meta(meta)
+    }
+
+    fn put_object<'a>(
+        &'a self,
+        domain: KeyDomain,
+        digest: &'a docket_spec::Blake3Digest,
+        ciphertext: Bytes,
+    ) -> docket_vault::BoxFuture<'a, Result<(), VaultError>> {
+        Box::pin(async move {
+            let active = self.put_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.put_peak.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let res = self.inner.put_object(domain, digest, ciphertext).await;
+            self.put_in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        })
+    }
+
+    fn get_object<'a>(
+        &'a self,
+        domain: KeyDomain,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Bytes, VaultError>> {
+        Box::pin(async move {
+            let active = self.get_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.get_peak.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let res = self.inner.get_object(domain, digest).await;
+            self.get_in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        })
+    }
+
+    fn head_object<'a>(
+        &'a self,
+        domain: KeyDomain,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Option<u64>, VaultError>> {
+        self.inner.head_object(domain, digest)
+    }
+
+    fn put_ref<'a>(
+        &'a self,
+        case_id: &'a docket_spec::CaseId,
+        revision: docket_spec::RevisionNumber,
+        ciphertext: Bytes,
+    ) -> docket_vault::BoxFuture<'a, Result<(), VaultError>> {
+        self.inner.put_ref(case_id, revision, ciphertext)
+    }
+
+    fn put_proof<'a>(
+        &'a self,
+        case_id: &'a docket_spec::CaseId,
+        revision: docket_spec::RevisionNumber,
+        proof_json: Bytes,
+    ) -> docket_vault::BoxFuture<'a, Result<(), VaultError>> {
+        self.inner.put_proof(case_id, revision, proof_json)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_upload_verify_and_scrub_bound_object_concurrency() -> TestResult {
+    let vault = SlowTrackingVault::new("parallel-primary")?;
+    let san = AgeSanitizedKeyRing::generate();
+    let raw = AgeRawKeyRing::generate();
+
+    let mut staged = BTreeMap::new();
+    let mut keys = Vec::new();
+    for i in 0..16_u32 {
+        let (layer, domain) = if i % 2 == 0 {
+            ("raw", KeyDomain::Raw)
+        } else {
+            ("sanitized", KeyDomain::Sanitized)
+        };
+        let path = SafeRelPath::parse(format!("{layer}/item-{i:02}"))?;
+        let data = Bytes::from(format!("object-payload-{i:02}"));
+        keys.push((domain, blake3_of(&data)?));
+        staged.insert(path, data);
+    }
+    let manifest = split_key_manifest(&staged)?;
+
+    let (first, proof) = upload_and_verify_revision(&vault, &san, &raw, &manifest, &staged).await?;
+    assert_eq!(first.uploaded_objects, 16);
+    assert_eq!(first.deduplicated_objects, 0);
+    assert_eq!(first.verified_objects, 16);
+    assert_eq!(proof.verified_files(), 16);
+    let put_peak = vault.put_peak.load(Ordering::SeqCst);
+    let get_peak = vault.get_peak.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&put_peak),
+        "expected bounded upload concurrency 2..=4, got {put_peak}"
+    );
+    assert!(
+        (2..=4).contains(&get_peak),
+        "expected bounded verify concurrency 2..=4, got {get_peak}"
+    );
+
+    // Repeating upload deduplicates all 16 objects.
+    let (second, _) = upload_and_verify_revision(&vault, &san, &raw, &manifest, &staged).await?;
+    assert_eq!(second.uploaded_objects, 0);
+    assert_eq!(second.deduplicated_objects, 16);
+    assert_eq!(second.verified_objects, 16);
+
+    // Corrupting one raw and one sanitized object repairs only those 2.
+    for (domain, digest) in keys.iter().take(2) {
+        vault
+            .inner
+            .put_object(*domain, digest, Bytes::from_static(b"corrupted"))
+            .await?;
+    }
+    let (repaired, _) = upload_and_verify_revision(&vault, &san, &raw, &manifest, &staged).await?;
+    assert_eq!(repaired.uploaded_objects, 2);
+    assert_eq!(repaired.deduplicated_objects, 14);
+    assert_eq!(repaired.verified_objects, 16);
+
+    // Scrubbing also runs concurrently within the same bound.
+    vault.reset_peaks();
+    let scrubbed = scrub_revision(&vault, &san, &raw, &manifest).await?;
+    assert_eq!(scrubbed, 16);
+    let scrub_peak = vault.get_peak.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&scrub_peak),
+        "expected bounded scrub concurrency 2..=4, got {scrub_peak}"
+    );
+    Ok(())
+}
