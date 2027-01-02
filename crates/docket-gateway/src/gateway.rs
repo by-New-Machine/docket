@@ -81,7 +81,11 @@ where
         let revision = index
             .get_revision(case_id, Some(number))?
             .ok_or_else(not_found)?;
-        self.check_access(case_id, revision.classification)?;
+        let effective = case
+            .classification
+            .ratchet(revision.classification)
+            .ratchet(revision.original_classification);
+        self.check_access(case_id, effective)?;
         Ok(revision)
     }
 
@@ -234,9 +238,10 @@ fn render_view(
     request: &ReadCaseRequest,
     payload: &[u8],
 ) -> Result<(String, Option<UntrustedFramePage>), GatewayError> {
-    let text = String::from_utf8_lossy(payload);
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| GatewayError::InvalidRequest("invalid UTF-8 in sanitized view".to_owned()))?;
     match request.view {
-        ReadView::Card => Ok((text.into_owned(), None)),
+        ReadView::Card => Ok((text.to_owned(), None)),
         ReadView::Blob => {
             let (body, page) = collect_page(text.chars(), request, MAX_BLOB_CHARS);
             Ok((body, Some(page)))

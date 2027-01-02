@@ -13,6 +13,7 @@ use crate::{RedactionError, RedactionOutcome, Redactor};
 
 const MAX_PEM_BODY_BYTES: usize = 65_536;
 const CUSTOM_REGEX_SIZE_LIMIT: usize = 1 << 20;
+pub const MAX_EXTRA_PATTERNS: usize = 64;
 
 type BoundaryPred = fn(u8) -> bool;
 
@@ -304,6 +305,12 @@ impl fmt::Debug for RedactionEngine {
 
 impl RedactionEngine {
     pub fn new(extra_patterns: &[String]) -> Result<Self, RedactionError> {
+        if extra_patterns.len() > MAX_EXTRA_PATTERNS {
+            return Err(RedactionError::InvalidPattern(format!(
+                "too many custom redaction patterns: {} (max {MAX_EXTRA_PATTERNS})",
+                extra_patterns.len()
+            )));
+        }
         let rules = base_rules()?;
         let mut custom_rules = Vec::with_capacity(extra_patterns.len());
         for pat in extra_patterns {

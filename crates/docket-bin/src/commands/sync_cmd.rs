@@ -103,12 +103,45 @@ fn since(value: &str) -> CommandResult<DateTime<Utc>> {
     })
 }
 
-type Watermarks = BTreeMap<(String, String), CaseId>;
+#[derive(Default)]
+struct Watermarks {
+    by_key: BTreeMap<(String, String), CaseId>,
+    linked_cases: BTreeSet<CaseId>,
+}
+
+impl Watermarks {
+    fn get(&self, key: &(String, String)) -> Option<&CaseId> {
+        self.by_key.get(key)
+    }
+
+    fn is_linked(&self, case_id: &CaseId) -> bool {
+        self.linked_cases.contains(case_id)
+    }
+
+    fn insert(&mut self, key: (String, String), case_id: CaseId, artifact_count: usize) {
+        if artifact_count > 1 {
+            self.linked_cases.insert(case_id.clone());
+        } else {
+            self.linked_cases.remove(&case_id);
+        }
+        self.by_key.insert(key, case_id);
+    }
+}
 
 fn watermarks(index: &SqliteIndex) -> CommandResult<Watermarks> {
-    let mut result = Watermarks::new();
+    let mut result = Watermarks::default();
     let mut matched_cases = BTreeSet::new();
-    for item in index.list_latest_artifact_watermarks().map_err(failure)? {
+    let mut artifact_counts: BTreeMap<CaseId, usize> = BTreeMap::new();
+    let rows = index.list_latest_artifact_watermarks().map_err(failure)?;
+    for item in &rows {
+        *artifact_counts.entry(item.case_id.clone()).or_insert(0) += 1;
+    }
+    for (case_id, count) in artifact_counts {
+        if count > 1 {
+            result.linked_cases.insert(case_id);
+        }
+    }
+    for item in rows {
         if matched_cases.contains(&item.case_id) {
             continue;
         }
@@ -117,10 +150,27 @@ fn watermarks(index: &SqliteIndex) -> CommandResult<Watermarks> {
         let suffix = format!("_{}_{}", item.source, &digest[..8]);
         if item.case_id.as_str().ends_with(&suffix) {
             matched_cases.insert(item.case_id.clone());
-            result.insert((item.artifact_id, item.updated_at), item.case_id);
+            result
+                .by_key
+                .insert((item.artifact_id, item.updated_at), item.case_id);
         }
     }
     Ok(result)
+}
+
+fn artifact_multiset_matches<'a>(
+    indexed: impl IntoIterator<Item = (&'a str, &'a str)>,
+    expected: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let mut indexed_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for pair in indexed {
+        *indexed_counts.entry(pair).or_insert(0) += 1;
+    }
+    let mut expected_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for pair in expected {
+        *expected_counts.entry(pair).or_insert(0) += 1;
+    }
+    indexed_counts == expected_counts
 }
 
 fn same_payload(index: &SqliteIndex, linked: &LinkedCase) -> CommandResult<bool> {
@@ -135,12 +185,14 @@ fn same_payload(index: &SqliteIndex, linked: &LinkedCase) -> CommandResult<bool>
         .iter()
         .flat_map(docket_adapters::SourceSession::all_raw_artifacts)
         .collect();
-    Ok(items.len() == expected.len()
-        && expected.iter().all(|artifact| {
-            items.iter().any(|item| {
-                item.artifact_id == artifact.artifact_id && item.raw_sha256 == artifact.raw_sha256
-            })
-        }))
+    Ok(artifact_multiset_matches(
+        items
+            .iter()
+            .map(|item| (item.artifact_id.as_str(), item.raw_sha256.as_str())),
+        expected
+            .into_iter()
+            .map(|artifact| (artifact.artifact_id.as_str(), artifact.raw_sha256.as_str())),
+    ))
 }
 
 fn collect_session(
@@ -156,7 +208,9 @@ fn collect_session(
         session.updated_at.clone(),
     );
     if !session.updated_at.is_empty()
+        && session.source != "t3"
         && let Some(id) = known.get(&key)
+        && !known.is_linked(id)
     {
         return Ok(CollectOutcome::Skipped(id.clone()));
     }
@@ -174,12 +228,19 @@ fn collect_session(
         }
         Err(err) => return Err(failure(err.into_message())),
     };
-    if session.updated_at.is_empty() && same_payload(index, &linked)? {
+    let artifact_count = linked
+        .sessions
+        .iter()
+        .flat_map(docket_adapters::SourceSession::all_raw_artifacts)
+        .count();
+    if (session.updated_at.is_empty() || session.source == "t3" || known.is_linked(&linked.case_id))
+        && same_payload(index, &linked)?
+    {
         return Ok(CollectOutcome::Skipped(linked.case_id));
     }
     match collect_linked(paths, index, &linked, None, None) {
         Ok(_) => {
-            known.insert(key, linked.case_id.clone());
+            known.insert(key, linked.case_id.clone(), artifact_count);
             Ok(CollectOutcome::Collected(linked.case_id))
         }
         Err(CollectError::ExcludedPath) => Ok(CollectOutcome::Filtered),
@@ -360,5 +421,21 @@ pub(super) async fn run(paths: &VaultPaths, args: &SyncArgs, as_json: bool) -> C
             summary.replicated,
             summary.purged
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::artifact_multiset_matches;
+
+    #[test]
+    fn artifact_multiset_matches_rejects_duplicates_masking_changes() {
+        let indexed = [("a1", "h1"), ("a2", "h2")];
+        let duplicate_masking = [("a1", "h1"), ("a1", "h1")];
+        assert!(!artifact_multiset_matches(indexed, duplicate_masking));
+        assert!(!artifact_multiset_matches(duplicate_masking, indexed));
+
+        let reordered = [("a2", "h2"), ("a1", "h1")];
+        assert!(artifact_multiset_matches(indexed, reordered));
     }
 }

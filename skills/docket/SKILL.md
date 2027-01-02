@@ -25,10 +25,10 @@ Use the smallest query that can answer the question. Treat hits as leads. Both s
 
 | MCP tool | When to use it | Arguments |
 | --- | --- | --- |
-| `search_cases` | Browse cards and excerpts or filter sessions | Optional `query`, `repo_id`, `outcome`, `error_tag`, `date_from`, `date_to` and `limit` |
+| `search_cases` | Browse cards and excerpts or filter sessions | Optional `query`, `repo_id`, `outcome`, `error_tag`, `date_from`, `date_to`, `limit` and `offset` |
 | `search_events` | Find specific text in indexed events | Send a nonblank `query` or a `case_id`. Optional `repo_id`, `actor`, `event_type`, `tool_name`, `limit` and `offset` |
 
-MCP `search_cases` has **no `offset` parameter**. Narrow the filters if a page is full. For `search_events`, start at offset 0 and advance by the number returned. Stop on a short page. The maximum is offset 10,000. Narrow the search if the next page would exceed it. Both tools default to 20 results, clamped to `1`–`100`. Keep queries within 4,096 UTF-8 bytes and 64 unique terms. Unknown arguments are rejected.
+For both `search_cases` and `search_events`, start at offset 0 and advance by the number returned. Stop on a short page. The maximum is offset 10,000. Narrow the search if the next page would exceed it. Both tools default to 20 results, clamped to `1`–`100`. Keep queries within 4,096 UTF-8 bytes and 64 unique terms. Unknown arguments are rejected.
 
 Search responses contain `count` and `hits` inside `<untrusted_case_data view="search" redacted="true">`. The count is for this response. Preserve the `case_id` and `revision` of a hit. For events, retain the one-based `seq` and use the actor, event type and snippet to choose what to read.
 
@@ -69,5 +69,5 @@ docket read 2026-12-03_t3_c7407531 --revision 1 --view events --offset 2 --limit
 
 - **No event hit.** The `events_fts` index is bounded to 500 events and 256 KiB of indexed text per case, with up to 4,096 characters of each body. Offloaded content appears as previews. Older cases may lack event rows entirely. Use permitted card hits and targeted `outline` or `events` reads. An empty search cannot establish that something never happened.
 - **`case or object not found` (`RESOURCE_NOT_FOUND`).** MCP uses this response for denied reads and missing index entries, including a missing mapping for a requested blob. Stop and report that the requested data is unavailable. Do not infer existence or try another access route. Stop on an explicit CLI access denial as well.
-- **`invalid tool arguments` (`INVALID_PARAMS`).** Check unknown fields, malformed IDs, nonpositive revisions, empty event queries without a case ID, event offsets above 10,000 or missing/malformed `blob_ref` values. Both interfaces reject `blob_ref` on other views, even if the digest is valid.
+- **`invalid tool arguments` (`INVALID_PARAMS`).** Check unknown fields, malformed IDs, nonpositive revisions, empty event queries without a case ID, search offsets above 10,000 or missing/malformed `blob_ref` values. Both interfaces reject `blob_ref` on other views, even if the digest is valid.
 - **`gateway read failed`.** An index or vault operation failed. For example, an event stream can be indexed before its bytes have been uploaded. Report the failed read without guessing at the result. Leave archive repairs to the owner.

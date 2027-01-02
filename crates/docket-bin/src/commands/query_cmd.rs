@@ -133,7 +133,11 @@ pub(super) async fn cmd_status(paths: &VaultPaths, as_json: bool) -> Result<Stri
     let stats = idx.stats().map_err(|e| (1, e.to_string()))?;
     if as_json {
         let meta = match Backend::open(paths) {
-            Ok(v) => v.get_vault_meta().await.ok(),
+            Ok(v) => match v.get_vault_meta().await {
+                Ok(meta) => Some(meta),
+                Err(docket_vault::VaultError::NotFound(_)) => None,
+                Err(err) => return Err(failure(format!("failed to read vault metadata: {err}"))),
+            },
             Err((2, msg)) => return Err(invalid_argument(msg)),
             Err(_) => None,
         };
