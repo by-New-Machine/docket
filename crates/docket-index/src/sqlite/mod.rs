@@ -574,6 +574,8 @@ impl Drop for BusyTimeoutGuard<'_> {
 }
 
 fn checkpoint_purge(conn: &Connection, migrated: bool) -> Result<(), IndexError> {
+    const CHECKPOINT_PURGE_BUDGET: Duration = Duration::from_secs(1);
+
     let last_before_checkpoint: Option<i64> =
         conn.query_row("SELECT MAX(generation) FROM pending_purges", [], |r| {
             r.get(0)
@@ -582,7 +584,8 @@ fn checkpoint_purge(conn: &Connection, migrated: bool) -> Result<(), IndexError>
         return Ok(());
     }
     let _timeout_guard = BusyTimeoutGuard::cap(conn, 50)?;
-    let delays_ms = [25_u64, 50, 75, 100, 150, 200, 200, 200];
+    let delays_ms = [25_u64, 50, 75, 100, 150, 200, 200];
+    let deadline = Instant::now() + CHECKPOINT_PURGE_BUDGET;
     for attempt in 0..=delays_ms.len() {
         match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
             r.get::<_, bool>(0)
@@ -604,9 +607,14 @@ fn checkpoint_purge(conn: &Connection, migrated: bool) -> Result<(), IndexError>
                 ) => {}
             Err(err) => return Err(err.into()),
         }
-        if let Some(&ms) = delays_ms.get(attempt) {
-            std::thread::sleep(Duration::from_millis(ms));
+        let Some(&ms) = delays_ms.get(attempt) else {
+            break;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if attempt >= 1 && remaining.is_zero() {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(ms).min(remaining));
     }
     Err(IndexError::Storage(
         "restriction committed, close active readers and reopen the writable index to finish cleanup"

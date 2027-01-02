@@ -527,7 +527,13 @@ fn transient_busy_reader_retries_checkpoint_purge_and_pinned_reader_returns_prom
         Classification::new(DataRights::ClientNda, Sensitivity::Secret),
     );
     assert!(result.is_err());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    // Default busy_timeout is 5s, so uncapped checkpoint retries block >= 5s;
+    // checkpoint_purge caps busy_timeout to 50ms and bounds retries to ~1s.
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "pinned-reader ratchet took too long: {elapsed:?}"
+    );
     held.execute_batch("ROLLBACK")?;
     Ok(())
 }

@@ -98,10 +98,12 @@ fn write_claude_session(
 }
 
 #[test]
-fn batched_index_rebuild_500_cases_preserves_vault_only_orphans_and_sync_idempotency() -> TestResult
-{
-    const OPEN_COUNT: usize = 400;
-    const NDA_COUNT: usize = 100;
+fn batched_index_rebuild_multi_batch_preserves_vault_only_orphans_and_sync_idempotency()
+-> TestResult {
+    // 270 > REBUILD_BATCH_SIZE (256), exercising multi-batch rebuild, 32-case improve batching,
+    // and vault_only purges while staying well within Windows CI FlushFileBuffers budgets.
+    const OPEN_COUNT: usize = 220;
+    const NDA_COUNT: usize = 50;
     const TOTAL_CASES: usize = OPEN_COUNT + NDA_COUNT;
 
     let fx = ScaleFixture::new()?;
@@ -164,7 +166,7 @@ data_rights = "client_nda"
     assert_eq!(synced["purged"], TOTAL_CASES);
 
     // Grab one indexed open case ID and one vault_only case ID for cache & orphan checks.
-    let listed = fx.json(&["list", "--limit", "500"])?;
+    let listed = fx.json(&["list", "--limit", "300"])?;
     let rows = listed.as_array().ok_or("expected list array")?;
     assert_eq!(rows.len(), TOTAL_CASES);
     let open_case_id = rows
@@ -180,7 +182,7 @@ data_rights = "client_nda"
         .ok_or("missing client_nda case")?
         .to_owned();
 
-    // Verify O(staging) orphan detection on the 500-case archive without leaking private case IDs.
+    // Verify O(staging) orphan detection on the multi-batch archive without leaking private case IDs.
     let unknown_orphan = "2026-12-03_claude_deadbeef";
     let unknown_orphan_dir = fx.path(&format!("home/staging/cases/{unknown_orphan}/rev-1"));
     let unindexed_rev_dir = fx.path(&format!("home/staging/cases/{open_case_id}/rev-99"));
@@ -259,7 +261,7 @@ data_rights = "client_nda"
     assert_eq!(resync["collected"], 0);
     assert_eq!(resync["skipped"], TOTAL_CASES);
 
-    // Streaming improve waste and skill-coverage must authorize all 400 open cases cleanly.
+    // Streaming improve waste and skill-coverage must authorize all 220 open cases cleanly.
     let waste = fx.json(&["improve", "waste"])?;
     assert_eq!(waste["total_cases"], OPEN_COUNT);
     assert_eq!(waste["analyzed_cases"], OPEN_COUNT);
