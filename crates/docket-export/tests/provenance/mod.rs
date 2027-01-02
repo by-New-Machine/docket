@@ -357,28 +357,34 @@ fn training_review_parser_enforces_byte_line_and_record_caps() -> Result {
         ))
     ));
 
-    let mut full_file = String::new();
-    for index in 0..4096 {
+    let mut large_file = String::new();
+    for index in 0..4_500 {
         use std::fmt::Write as _;
         let line = rec.replace(OPEN, &format!("case-{index}"));
-        writeln!(full_file, "{line:1023}")?;
+        writeln!(large_file, "{line:1023}")?;
     }
-    TrainingReviewSet::parse_jsonl(&full_file)?;
-    full_file.push(' ');
-    assert!(matches!(
-        TrainingReviewSet::parse_jsonl(&full_file),
-        Err(ExportError::InvalidTrainingReviews("file exceeds 4 MiB"))
-    ));
+    assert!(large_file.len() > 4 * 1024 * 1024);
+    TrainingReviewSet::parse_jsonl(&large_file)?;
+    TrainingReviewSet::parse_reader(std::io::Cursor::new(large_file.as_bytes()))?;
 
-    let many_records = (1..=16_384)
+    let many_records = (1..=20_005_u32)
         .map(|revision| rec.replace("\"revision\":1", &format!("\"revision\":{revision}")))
         .collect::<Vec<_>>()
         .join("\n");
-    TrainingReviewSet::parse_jsonl(&many_records)?;
+    let parsed = TrainingReviewSet::parse_jsonl(&many_records)?;
+    assert!(
+        parsed
+            .get(
+                &CaseId::parse(OPEN)?,
+                RevisionNumber::new(20_005)?,
+                &HexDigest64::parse("sha256", "a".repeat(64))?,
+            )
+            .is_some()
+    );
     assert!(matches!(
         TrainingReviewSet::parse_jsonl(&format!("{many_records}\n{rec}")),
         Err(ExportError::InvalidTrainingReviews(
-            "more than 16384 records"
+            "duplicate case and revision"
         ))
     ));
     Ok(())

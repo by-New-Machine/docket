@@ -188,9 +188,9 @@ fn file_connections_apply_memory_limits_and_writers_enable_secure_delete() -> Te
     for (conn, read_only) in [(&db, false), (&ro, true)] {
         configure_pragmas(conn, read_only)?;
         for (setting, expected) in [
-            ("cache_size", -16384),
+            ("cache_size", -65536),
             ("temp_store", 2),
-            ("mmap_size", 67_108_864),
+            ("mmap_size", 268_435_456),
             ("foreign_keys", 1),
         ] {
             let value: i64 = conn.pragma_query_value(None, setting, |row| row.get(0))?;

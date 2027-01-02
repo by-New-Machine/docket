@@ -1,12 +1,12 @@
 use docket_spec::{Blake3Digest, CaseId, HexDigest64, RevisionNumber};
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, params};
 use serde::Deserialize;
 
 use super::{MigrationState, ReadOnlySqliteIndex};
 use crate::IndexError;
 use crate::schema::EFFECTIVE_POLICY;
 
-const MAX_EVIDENCE_REVISIONS: u32 = 100_000;
+const EVIDENCE_CASE_BATCH: i64 = 2_000;
 const MAX_OBJECT_MAP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Sanitized object bindings for a verified revision that passed the index read policy.
@@ -29,13 +29,14 @@ struct EvidenceObjects {
     events: Blake3Digest,
 }
 
-fn evidence_query() -> String {
+fn evidence_query_with_bounds(bounds: &str) -> String {
     format!(
         "WITH policy AS MATERIALIZED (
              SELECT c.case_id, {EFFECTIVE_POLICY}
              FROM cases c
              JOIN revisions latest ON latest.case_id = c.case_id AND latest.revision = c.latest_revision
              JOIN revisions h ON h.case_id = c.case_id
+             {bounds}
              GROUP BY c.case_id
          )
          SELECT r.case_id, r.revision, r.manifest_sha256, r.sanitized_objects_json, c.repo_id, r.verified_at
@@ -48,6 +49,11 @@ fn evidence_query() -> String {
              AND r.state IN ('restored_verified', 'replicated_secondary', 'cleanup_eligible',
                              'quarantined', 'cleaned')"
     )
+}
+
+#[cfg(test)]
+fn evidence_query() -> String {
+    evidence_query_with_bounds("")
 }
 
 fn evidence_row(row: &Row<'_>) -> Result<EvidenceRevision, IndexError> {
@@ -70,20 +76,66 @@ fn evidence_row(row: &Row<'_>) -> Result<EvidenceRevision, IndexError> {
     })
 }
 
+fn next_case_window(
+    conn: &Connection,
+    after: Option<&str>,
+) -> Result<Option<(String, i64)>, IndexError> {
+    let (max_id, count): (Option<String>, i64) = if let Some(after) = after {
+        conn.query_row(
+            "SELECT max(case_id), count(*)
+             FROM (SELECT case_id FROM cases WHERE case_id > ?1 ORDER BY case_id ASC LIMIT ?2)",
+            params![after, EVIDENCE_CASE_BATCH],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT max(case_id), count(*)
+             FROM (SELECT case_id FROM cases ORDER BY case_id ASC LIMIT ?1)",
+            params![EVIDENCE_CASE_BATCH],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+    };
+    Ok(max_id.filter(|_| count > 0).map(|id| (id, count)))
+}
+
 impl ReadOnlySqliteIndex {
     /// Counts all revisions and returns readable verified revisions ordered by case and revision.
     ///
     /// The count, all-history policy and object bindings come from the same read snapshot.
-    /// Oversized indexes and missing or invalid required bindings return an error.
+    /// Missing or invalid required bindings return an error.
     pub fn evidence_revisions(&self) -> Result<(usize, Vec<EvidenceRevision>), IndexError> {
         let conn = self.lock_conn()?;
         Self::evidence_snapshot(&conn)
+    }
+
+    /// Streams readable verified revisions in deterministic `(case_id ASC, revision ASC)` order
+    /// from a single read snapshot, returning the total revision count in the index.
+    pub fn for_each_evidence_revision(
+        &self,
+        visit: impl FnMut(EvidenceRevision) -> Result<(), IndexError>,
+    ) -> Result<usize, IndexError> {
+        let conn = self.lock_conn()?;
+        Self::for_each_evidence_snapshot(&conn, visit)
     }
 
     /// Read a checked read-only snapshot, including an already active WAL transaction.
     pub fn evidence_snapshot(
         conn: &Connection,
     ) -> Result<(usize, Vec<EvidenceRevision>), IndexError> {
+        let mut revisions = Vec::new();
+        let total = Self::for_each_evidence_snapshot(conn, |rev| {
+            revisions.push(rev);
+            Ok(())
+        })?;
+        Ok((total, revisions))
+    }
+
+    /// Streams readable verified revisions from a checked read-only snapshot in bounded
+    /// keyset batches of cases, returning the total revision count in the index.
+    pub fn for_each_evidence_snapshot(
+        conn: &Connection,
+        mut visit: impl FnMut(EvidenceRevision) -> Result<(), IndexError>,
+    ) -> Result<usize, IndexError> {
         if !conn.is_readonly("main")? {
             return Err(IndexError::Storage(
                 "evidence requires a read-only index".into(),
@@ -101,36 +153,47 @@ impl ReadOnlySqliteIndex {
                 "evidence requires a complete v2 or v3 index".into(),
             ));
         }
-        let total: u32 = conn.query_row(
-            "SELECT count(*) FROM (SELECT 1 FROM revisions LIMIT ?1)",
-            [MAX_EVIDENCE_REVISIONS + 1],
-            |row| row.get(0),
-        )?;
-        if total > MAX_EVIDENCE_REVISIONS {
-            return Err(IndexError::Storage(format!(
-                "evidence revision count exceeds {MAX_EVIDENCE_REVISIONS}"
-            )));
-        }
-        let total = usize::try_from(total)
+        let total_i64: i64 =
+            conn.query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))?;
+        let total = usize::try_from(total_i64)
             .map_err(|_| IndexError::Storage("evidence revision count is out of range".into()))?;
-        let mut revisions = Vec::new();
         {
-            let mut query = conn.prepare(&evidence_query())?;
-            let mut rows = query.query([])?;
-            while let Some(row) = rows.next()? {
-                if !row.get::<_, String>(5)?.trim().is_empty() {
-                    revisions.push(evidence_row(row)?);
+            let first_sql = evidence_query_with_bounds("WHERE c.case_id <= ?1");
+            let next_sql = evidence_query_with_bounds("WHERE c.case_id > ?1 AND c.case_id <= ?2");
+            let mut first_stmt = conn.prepare(&first_sql)?;
+            let mut next_stmt = conn.prepare(&next_sql)?;
+            let mut after: Option<String> = None;
+            let mut batch = Vec::new();
+
+            while let Some((hi, count)) = next_case_window(conn, after.as_deref())? {
+                batch.clear();
+                let mut rows = if let Some(lo) = after.as_deref() {
+                    next_stmt.query(params![lo, hi.as_str()])?
+                } else {
+                    first_stmt.query(params![hi.as_str()])?
+                };
+                while let Some(row) = rows.next()? {
+                    if !row.get::<_, String>(5)?.trim().is_empty() {
+                        batch.push(evidence_row(row)?);
+                    }
                 }
+                drop(rows);
+                batch.sort_unstable_by(|a, b| {
+                    (&a.case_id, a.revision.get()).cmp(&(&b.case_id, b.revision.get()))
+                });
+                for rev in batch.drain(..) {
+                    visit(rev)?;
+                }
+                if count < EVIDENCE_CASE_BATCH {
+                    break;
+                }
+                after = Some(hi);
             }
         }
         if let Some(tx) = tx {
             tx.commit()?;
         }
-        // Sort the extracted bindings without buffering full object maps in SQLite.
-        revisions.sort_unstable_by(|a, b| {
-            (&a.case_id, a.revision.get()).cmp(&(&b.case_id, b.revision.get()))
-        });
-        Ok((total, revisions))
+        Ok(total)
     }
 }
 

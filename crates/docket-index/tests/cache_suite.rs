@@ -442,3 +442,46 @@ fn corrupted_cache_entry_is_removed_so_next_read_misses() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn lru_eviction_scales_over_1200_entries_without_budget_drift() -> TestResult {
+    let dir = TempDir::new()?;
+    let rel = SafeRelPath::parse("distilled/card.json")?;
+    let rev = RevisionNumber::new(1)?;
+    let payload = [b'x'; 64];
+    let digest = Blake3Digest::parse(blake3::hash(&payload).to_hex().to_string())?;
+    // Hold at most 100 entries (6,400 bytes) while inserting 1,200 distinct cases.
+    let max_entries = 100u64;
+    let cache = SecureCache::new(dir.path().join("cache"), max_entries * payload.len() as u64)?;
+
+    let mut paths = Vec::with_capacity(1_201);
+    for i in 0..1_201_u32 {
+        let cid = CaseId::parse(format!("scale-{i:04}"))?;
+        let p = cache.write_verified_atomic(&cid, rev, &rel, &payload, Some(&digest), None)?;
+        paths.push((cid, p));
+        // Refresh entry 1100 at i=1150 so entry 1101 becomes older and is evicted at i=1200.
+        if i == 1_150 {
+            let hot_id = &paths[1_100].0;
+            assert!(
+                cache
+                    .read_verified(hot_id, rev, &rel, Some(&digest), None)?
+                    .is_some()
+            );
+        }
+    }
+
+    // Count actual files remaining on disk and verify zero drift from the 100-entry budget.
+    let mut on_disk = 0u64;
+    for (_, path) in &paths {
+        if path.exists() {
+            on_disk += 1;
+        }
+    }
+    assert_eq!(on_disk, max_entries);
+    // Entry 1100 was touched at i=1150, so it stays resident while entry 1101 is evicted.
+    assert!(paths[1_100].1.exists());
+    assert!(!paths[1_101].1.exists());
+    assert!(paths[1_200].1.exists());
+    assert!(!paths[0].1.exists());
+    Ok(())
+}

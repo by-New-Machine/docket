@@ -143,27 +143,35 @@ fn assessment_parser_enforces_byte_and_record_limits() -> Result {
         Err(ExportError::InvalidAssessments("record exceeds 1024 bytes"))
     ));
 
-    let mut full_file = String::new();
-    for index in 0..4096 {
+    let mut large_file = String::new();
+    for index in 0..4_500 {
         use std::fmt::Write as _;
         let line = record.replace(OPEN, &format!("case-{index}"));
-        writeln!(full_file, "{line:1023}")?;
+        writeln!(large_file, "{line:1023}")?;
     }
-    AssessmentSet::parse_jsonl(&full_file)?;
-    full_file.push(' ');
-    assert!(matches!(
-        AssessmentSet::parse_jsonl(&full_file),
-        Err(ExportError::InvalidAssessments("file exceeds 4 MiB"))
-    ));
+    assert!(large_file.len() > 4 * 1024 * 1024);
+    AssessmentSet::parse_jsonl(&large_file)?;
+    AssessmentSet::parse_reader(std::io::Cursor::new(large_file.as_bytes()))?;
 
-    let many_records = (1..=16_384)
+    let many_records = (1..=20_005_u32)
         .map(|revision| record.replace("\"revision\":1", &format!("\"revision\":{revision}")))
         .collect::<Vec<_>>()
         .join("\n");
-    AssessmentSet::parse_jsonl(&many_records)?;
+    let parsed = AssessmentSet::parse_jsonl(&many_records)?;
+    assert!(
+        parsed
+            .get(
+                &CaseId::parse(OPEN)?,
+                RevisionNumber::new(20_005)?,
+                &HexDigest64::parse("sha256", "a".repeat(64))?,
+            )
+            .is_some()
+    );
     assert!(matches!(
         AssessmentSet::parse_jsonl(&format!("{many_records}\n{record}")),
-        Err(ExportError::InvalidAssessments("more than 16384 records"))
+        Err(ExportError::InvalidAssessments(
+            "duplicate case and revision"
+        ))
     ));
     Ok(())
 }

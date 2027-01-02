@@ -1758,3 +1758,52 @@ fn sed_in_place_variants_and_pascal_skill_paths_are_handled() -> TestResult {
     assert!(!detected.contains("copied-skill"));
     Ok(())
 }
+
+#[test]
+fn waste_accumulator_bounds_reported_cases_to_top_k_while_keeping_exact_totals() -> TestResult {
+    use docket_improve::{DEFAULT_MAX_REPORTED_CASES, WasteAccumulator};
+
+    let cfg = WasteConfig::default();
+    let mut acc = WasteAccumulator::new(cfg)?;
+    let total_cases = DEFAULT_MAX_REPORTED_CASES + 50;
+    let mut expected_wasted_calls = 0usize;
+
+    for i in 0..total_cases {
+        let row = make_row(&format!("waste-{i:04}"), Some(DEMO), "success", &[])?;
+        let id = &row.card.case_id;
+        // Give higher indices more wasted reads so top-K must evict smaller ones.
+        let repeats = 3 + (i % 7);
+        let events = (0..repeats)
+            .map(|r| {
+                tool_call(
+                    id,
+                    (r + 1) as u64,
+                    &format!("r{r}"),
+                    "read_file",
+                    r#"{"path":"Cargo.toml"}"#,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        expected_wasted_calls += repeats - 1;
+        acc.observe_case(&row.card, &events)?;
+    }
+
+    let report = acc.finish();
+    assert_eq!(report.total_cases, total_cases);
+    assert_eq!(report.analyzed_cases, total_cases);
+    assert_eq!(report.cases_with_waste, total_cases);
+    assert_eq!(report.total_wasted_calls, expected_wasted_calls);
+    assert_eq!(report.waste_rate_bps, 10_000);
+    assert_eq!(report.cases.len(), DEFAULT_MAX_REPORTED_CASES);
+    // Verify strictly sorted descending by total_wasted_calls, then ascending by case_id.
+    for pair in report.cases.windows(2) {
+        assert!(
+            pair[0].total_wasted_calls > pair[1].total_wasted_calls
+                || (pair[0].total_wasted_calls == pair[1].total_wasted_calls
+                    && pair[0].case_id < pair[1].case_id)
+        );
+    }
+    // Highest waste bucket is 3 + 6 - 1 = 8 wasted calls.
+    assert_eq!(report.cases[0].total_wasted_calls, 8);
+    Ok(())
+}

@@ -1,10 +1,13 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
+use std::io::{BufRead, Cursor, Read};
 
 use docket_spec::{CaseId, HexDigest64, RevisionNumber};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ExportError;
+
+const MAX_RECORD_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,21 +76,36 @@ impl fmt::Debug for AssessmentSet {
 impl AssessmentSet {
     /// Parses private JSONL after the caller has checked file access.
     pub fn parse_jsonl(input: &str) -> Result<Self, ExportError> {
-        const MAX_BYTES: usize = 4 * 1024 * 1024;
-        const MAX_RECORDS: usize = 16_384;
-        const MAX_RECORD_BYTES: usize = 1024;
+        Self::parse_reader(Cursor::new(input.as_bytes()))
+    }
 
-        if input.len() > MAX_BYTES {
-            return Err(ExportError::InvalidAssessments("file exceeds 4 MiB"));
-        }
+    /// Streams private JSONL line-by-line after the caller has checked file access.
+    ///
+    /// Enforces a per-record 1024-byte cap while supporting arbitrarily large assessment sets.
+    pub fn parse_reader<R: BufRead>(mut reader: R) -> Result<Self, ExportError> {
         let mut set = Self::default();
-        for (index, line) in input.lines().enumerate() {
-            if index >= MAX_RECORDS {
-                return Err(ExportError::InvalidAssessments("more than 16384 records"));
+        let mut raw = Vec::with_capacity(MAX_RECORD_BYTES + 4);
+        let read_cap = (MAX_RECORD_BYTES + 3) as u64;
+        loop {
+            raw.clear();
+            let read = reader.by_ref().take(read_cap).read_until(b'\n', &mut raw)?;
+            if read == 0 {
+                break;
             }
-            if line.len() > MAX_RECORD_BYTES {
+            let stripped_lf = if raw.last() == Some(&b'\n') {
+                raw.pop();
+                true
+            } else {
+                false
+            };
+            if stripped_lf && raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+            if raw.len() > MAX_RECORD_BYTES {
                 return Err(ExportError::InvalidAssessments("record exceeds 1024 bytes"));
             }
+            let line = std::str::from_utf8(&raw)
+                .map_err(|_| ExportError::InvalidAssessments("invalid record fields"))?;
             // Serde also accepts positional arrays for structs unless the source shape is checked.
             if !line.trim_start().starts_with('{') {
                 return Err(ExportError::InvalidAssessments(

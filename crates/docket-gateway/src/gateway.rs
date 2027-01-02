@@ -234,6 +234,86 @@ fn collect_page<I: Iterator, C: FromIterator<I::Item>>(
     (body, page)
 }
 
+fn is_non_blank_line(text: &str, start: usize, end: usize) -> bool {
+    let bytes = &text.as_bytes()[start..end];
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    // Fast path for typical JSONL lines starting with `{` or any printable ASCII byte.
+    if first > b' ' && first < 0x80 {
+        return true;
+    }
+    text.get(start..end)
+        .is_some_and(|line| !line.trim().is_empty())
+}
+
+fn collect_event_page<'a>(
+    text: &'a str,
+    request: &ReadCaseRequest,
+) -> (Vec<&'a str>, UntrustedFramePage) {
+    let offset = usize::try_from(request.offset).unwrap_or(usize::MAX);
+    let limit = usize::try_from(request.limit.clamp(1, MAX_EVENTS_LIMIT)).unwrap_or(usize::MAX);
+    let end_index = offset.saturating_add(limit);
+    let bytes = text.as_bytes();
+    let mut lines = Vec::with_capacity(limit.min(MAX_EVENTS_LIMIT as usize));
+    let mut total = 0usize;
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |rel| pos + rel);
+        if is_non_blank_line(text, pos, line_end) {
+            if total >= offset && total < end_index {
+                let slice_end = if line_end > pos && bytes[line_end - 1] == b'\r' {
+                    line_end - 1
+                } else {
+                    line_end
+                };
+                if let Some(line) = text.get(pos..slice_end) {
+                    lines.push(line);
+                }
+            }
+            total += 1;
+        }
+        pos = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+    }
+
+    let returned = lines.len();
+    let page = UntrustedFramePage {
+        offset,
+        returned,
+        total,
+        has_more: offset.saturating_add(returned) < total,
+    };
+    (lines, page)
+}
+
+fn collect_blob_page(text: &str, request: &ReadCaseRequest) -> (String, UntrustedFramePage) {
+    if text.is_ascii() {
+        let offset = usize::try_from(request.offset).unwrap_or(usize::MAX);
+        let limit = usize::try_from(request.limit.clamp(1, MAX_BLOB_CHARS)).unwrap_or(usize::MAX);
+        let total = text.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let body = text.get(start..end).unwrap_or_default().to_owned();
+        let returned = end - start;
+        let page = UntrustedFramePage {
+            offset,
+            returned,
+            total,
+            has_more: end < total,
+        };
+        return (body, page);
+    }
+    collect_page(text.chars(), request, MAX_BLOB_CHARS)
+}
+
 fn render_view(
     request: &ReadCaseRequest,
     payload: &[u8],
@@ -243,12 +323,11 @@ fn render_view(
     match request.view {
         ReadView::Card => Ok((text.to_owned(), None)),
         ReadView::Blob => {
-            let (body, page) = collect_page(text.chars(), request, MAX_BLOB_CHARS);
+            let (body, page) = collect_blob_page(text, request);
             Ok((body, Some(page)))
         }
         ReadView::Outline | ReadView::Events => {
-            let events = text.lines().filter(|line| !line.trim().is_empty());
-            let (lines, page): (Vec<_>, _) = collect_page(events, request, MAX_EVENTS_LIMIT);
+            let (lines, page) = collect_event_page(text, request);
             let body = if request.view == ReadView::Outline {
                 lines
                     .into_iter()

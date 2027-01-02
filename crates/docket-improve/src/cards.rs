@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 use docket_index::{SearchableCardRecord, SearchableCardSource};
 use docket_spec::{CaseCard, CaseId, DataRights};
 
 use crate::{ImproveError, ImproveFilter};
+
+const CARD_PAGE_SIZE: usize = 500;
 
 pub(crate) struct Cards<'a> {
     source: &'a dyn SearchableCardSource,
@@ -33,16 +36,9 @@ fn missing_evidence() -> ImproveError {
 
 impl Cards<'_> {
     pub(crate) fn one(&self, id: &CaseId) -> Result<CaseCard, ImproveError> {
-        // Only the list API checks the repository against the index.
-        if self.repo.is_some() {
-            return self
-                .evidence(std::slice::from_ref(id))?
-                .pop()
-                .ok_or_else(missing_evidence);
-        }
         let record = self
             .source
-            .get_searchable_card(id, self.rights)
+            .get_searchable_card_for_repo(id, self.rights, self.repo)
             .map_err(|_| ImproveError::EvalFailed("cannot read searchable card".into()))?
             .filter(|record| &record.case_id == id)
             .ok_or_else(missing_evidence)?;
@@ -69,44 +65,74 @@ impl Cards<'_> {
         Ok(card)
     }
 
-    fn matching(
+    pub(crate) fn for_each(
         &self,
-        mut include: impl FnMut(&CaseId) -> bool,
-    ) -> Result<Vec<CaseCard>, ImproveError> {
-        self.source
-            .list_searchable_cards(self.rights, self.repo)
-            .map_err(|_| ImproveError::EvalFailed("cannot list searchable cards".into()))?
-            .into_iter()
-            .filter(|record| include(&record.case_id))
-            .map(|record| self.decode(&record))
-            .collect()
+        mut visit: impl FnMut(CaseCard) -> Result<ControlFlow<()>, ImproveError>,
+    ) -> Result<(), ImproveError> {
+        let mut cursor: Option<CaseId> = None;
+        loop {
+            let page = self
+                .source
+                .list_searchable_cards_after(
+                    cursor.as_ref(),
+                    CARD_PAGE_SIZE,
+                    self.rights,
+                    self.repo,
+                )
+                .map_err(|_| ImproveError::EvalFailed("cannot list searchable cards".into()))?;
+            let last = page.len() < CARD_PAGE_SIZE;
+            for record in page {
+                if let Some(prev) = &cursor
+                    && record.case_id <= *prev
+                {
+                    return Err(ImproveError::EvalFailed(
+                        "indexed card pagination order violation".into(),
+                    ));
+                }
+                let next_cursor = record.case_id.clone();
+                let card = self.decode(&record)?;
+                cursor = Some(next_cursor);
+                if !self.include_subagents && card.parent_session_id.is_some() {
+                    continue;
+                }
+                if visit(card)?.is_break() {
+                    return Ok(());
+                }
+            }
+            if last {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn all(&self) -> Result<Vec<CaseCard>, ImproveError> {
-        let cards = self.matching(|_| true)?;
-        if self.include_subagents {
-            Ok(cards)
-        } else {
-            Ok(cards
-                .into_iter()
-                .filter(|card| card.parent_session_id.is_none())
-                .collect())
-        }
+        let mut cards = Vec::new();
+        self.for_each(|card| {
+            cards.push(card);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(cards)
     }
 
     pub(crate) fn evidence(&self, case_ids: &[CaseId]) -> Result<Vec<CaseCard>, ImproveError> {
-        let mut ids = case_ids.iter().collect::<BTreeSet<_>>();
-        // Always read via list_searchable_cards so all evidence is checked in a single snapshot.
-        let mut cards = self.matching(|id| ids.remove(id))?;
-        if !ids.is_empty()
-            || (!self.include_subagents
-                && cards.iter().any(|card| card.parent_session_id.is_some()))
-        {
-            return Err(missing_evidence());
+        let ids = case_ids.iter().collect::<BTreeSet<_>>();
+        let mut cards = Vec::with_capacity(ids.len());
+        for id in ids {
+            cards.push(self.one(id)?);
         }
-        cards.sort_unstable_by(|a, b| a.case_id.cmp(&b.case_id));
         Ok(cards)
     }
+}
+
+/// Streams authorized searchable cards matching `filter` in deterministic `case_id ASC` order
+/// using keyset pagination so callers can scan large archives with bounded card memory.
+pub fn for_each_authorized_card(
+    source: &dyn SearchableCardSource,
+    filter: &ImproveFilter,
+    visit: impl FnMut(CaseCard) -> Result<ControlFlow<()>, ImproveError>,
+) -> Result<(), ImproveError> {
+    filter.cards(source)?.for_each(visit)
 }
 
 /// Lists all authorized searchable cards matching `filter`, sorted deterministically by `case_id`.

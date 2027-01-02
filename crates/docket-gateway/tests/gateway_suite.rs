@@ -1237,3 +1237,105 @@ async fn rmcp_search_cases_paginates_and_rejects_excessive_offset() -> TestResul
 
     client.close().await
 }
+
+#[tokio::test]
+async fn outline_and_events_pagination_skip_out_of_window_lines_without_json_parsing() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let vault = OpenDalVault::memory("mem")?;
+    let keys = AgeSanitizedKeyRing::generate();
+    let idx = SqliteIndex::open(&tmp.path().join("index.sqlite"))?;
+    let cache = SecureCache::new(tmp.path().join("cache"), DEFAULT_CACHE_MAX_BYTES)?;
+
+    let cid = CaseId::parse("2026-12-03_t3_77777777")?;
+    let rev1 = RevisionNumber::new(1)?;
+    let mut card = sample_card(&cid);
+    card.metrics.event_count = 5_000;
+
+    // Put valid EventSpan JSON only in the requested window [2_500..2_510), and non-JSON
+    // sentinel lines outside the window to prove outline view never parses out-of-page lines.
+    let mut ev = EventSpan {
+        case_id: cid.clone(),
+        seq: NonZeroU64::MIN,
+        span_id: "t3:1".to_owned(),
+        parent_span_id: None,
+        ts: "2026-12-03T09:00:00Z".to_owned(),
+        source: "t3".to_owned(),
+        actor: Actor::User,
+        event_type: EventType::Message,
+        tool_name: None,
+        exit_code: None,
+        tokens: None,
+        duration_ms: None,
+        content: String::new(),
+        blob_ref: None,
+        reasoning: None,
+    };
+    let mut bytes = Vec::with_capacity(5_000 * 80);
+    for i in 0..5_000_u64 {
+        if (2_500..2_510).contains(&i) {
+            ev.seq = NonZeroU64::new(i + 1).ok_or("nonzero")?;
+            ev.span_id = format!("t3:{}", i + 1);
+            ev.content = format!("Window event {i}");
+            serde_json::to_writer(&mut bytes, &ev)?;
+            bytes.extend_from_slice(b"\r\n");
+        } else {
+            bytes.extend_from_slice(b"{not-parsed-outside-page}\n \t\n");
+        }
+    }
+
+    let rel = SafeRelPath::parse("sanitized/events.jsonl")?;
+    let (digest, cipher) = seal_sanitized_object(&bytes, &keys)?;
+    vault
+        .put_object(KeyDomain::Sanitized, &digest, cipher)
+        .await?;
+    let sha = HexDigest64::parse("sha256", "a".repeat(64))?;
+    let manifest = build_test_manifest(
+        &card,
+        rev1,
+        DataRights::OwnOpen,
+        BTreeMap::from([(rel.clone(), sha.clone())]),
+        BTreeMap::from([(rel, digest)]),
+    )?;
+    idx.record_distilled_revision(&DistilledRevisionWrite {
+        manifest,
+        manifest_sha256: sha,
+        card,
+        sanitized_excerpt: "scale".to_owned(),
+        created_at: "2026-12-03T09:00:00Z".to_owned(),
+        updated_at: "2026-12-03T09:05:00Z".to_owned(),
+    })?;
+
+    let gw = AgentReadGateway::new(
+        GatewayDeps {
+            index: idx,
+            vault,
+            key_ring: keys,
+        },
+        cache,
+    );
+    let resp = gw
+        .read_case_unframed(&ReadCaseRequest {
+            case_id: cid,
+            revision: Some(rev1),
+            view: ReadView::Outline,
+            offset: 2_500,
+            limit: 10,
+            blob_ref: None,
+        })
+        .await?;
+    assert_eq!(
+        resp.page,
+        Some(UntrustedFramePage {
+            offset: 2_500,
+            returned: 10,
+            total: 5_000,
+            has_more: true,
+        })
+    );
+    let lines: Vec<&str> = resp.content.lines().collect();
+    assert_eq!(lines.len(), 10);
+    assert!(lines[0].contains("#2501 ") && lines[0].contains("Window event 2500"));
+    assert!(lines[9].contains("#2510 ") && lines[9].contains("Window event 2509"));
+    Ok(())
+}

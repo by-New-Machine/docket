@@ -216,7 +216,7 @@ fn legacy_v2_evidence_reads_leave_the_database_unchanged() -> TestResult {
 }
 
 #[test]
-fn excessive_revision_count_fails_instead_of_returning_a_truncated_batch() -> TestResult {
+fn large_revision_counts_beyond_100k_stream_without_truncation() -> TestResult {
     let dir = TempDir::new()?;
     let path = dir.path().join("index.sqlite");
     let db = Connection::open(&path)?;
@@ -233,11 +233,48 @@ fn excessive_revision_count_fails_instead_of_returning_a_truncated_batch() -> Te
     )?;
     assert_eq!(reader.evidence_revisions()?, (100_000, vec![]));
     case(&db, "delta", 1)?;
-    revision(&db, "delta", 1, ArtifactState::Distilled, "!")?;
-    assert!(matches!(
-        reader.evidence_revisions(),
-        Err(IndexError::Storage(_))
-    ));
+    revision(
+        &db,
+        "delta",
+        1,
+        ArtifactState::RestoredVerified,
+        &object_map(),
+    )?;
+    let (total, eligible) = reader.evidence_revisions()?;
+    assert_eq!(total, 100_001);
+    assert_eq!(eligible, vec![expected("delta", 1)?]);
+
+    let mut streamed = Vec::new();
+    let streamed_total = reader.for_each_evidence_revision(|rev| {
+        streamed.push(rev);
+        Ok(())
+    })?;
+    assert_eq!(streamed_total, 100_001);
+    assert_eq!(streamed, eligible);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn publication_lock_retries_brief_contention_and_try_acquire_fails_immediately() -> TestResult {
+    use docket_index::PublicationLock;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new()?;
+    let holder = PublicationLock::acquire(dir.path())?;
+    assert!(PublicationLock::try_acquire(dir.path()).is_err());
+
+    let start = Instant::now();
+    std::thread::scope(|scope| -> TestResult {
+        let dir_path = dir.path();
+        let waiter = scope.spawn(move || PublicationLock::acquire(dir_path));
+        std::thread::sleep(Duration::from_millis(45));
+        drop(holder);
+        let acquired = waiter.join().map_err(|_| "lock waiter panicked")??;
+        drop(acquired);
+        Ok(())
+    })?;
+    assert!(start.elapsed() < Duration::from_secs(2));
     Ok(())
 }
 

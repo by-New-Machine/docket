@@ -1,8 +1,9 @@
 mod paths;
 mod slice;
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::ops::ControlFlow;
 
 use docket_index::SearchableCardSource;
 use docket_spec::{Actor, CaseCard, CaseId, EventSpan, EventType};
@@ -11,11 +12,14 @@ use serde::{Deserialize, Serialize};
 pub(crate) use self::paths::{extract_read_paths, normalize_tool_name};
 use self::paths::{extract_read_targets, extract_target_key, extract_write_paths};
 use self::slice::ReadSlice;
-use crate::cards::authorized_cards;
+use crate::cards::for_each_authorized_card;
 use crate::trajectory::bps;
 use crate::{ImproveError, ImproveFilter};
 
 const MAX_TOP_TOOLS: usize = 20;
+/// Default cap on per-case entries retained in [`WasteReport::cases`].
+/// Aggregate totals and rates remain exact across arbitrarily many cases.
+pub const DEFAULT_MAX_REPORTED_CASES: usize = 200;
 
 /// Read-only source of already-authorized sanitized event spans.
 ///
@@ -124,19 +128,39 @@ struct CaseWasteDetail {
     tools: BTreeMap<String, ToolTally>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopCaseEntry(CaseWasteSummary);
+
+impl Ord for TopCaseEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Ascending order matches final report order (most wasted calls first, then case_id ASC).
+        // BinaryHeap pops the greatest item, evicting the least-wasted entry first.
+        (Reverse(self.0.total_wasted_calls), &self.0.case_id)
+            .cmp(&(Reverse(other.0.total_wasted_calls), &other.0.case_id))
+    }
+}
+
+impl PartialOrd for TopCaseEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Streaming bounded-memory accumulator for [`WasteReport`].
 #[derive(Debug)]
 pub struct WasteAccumulator {
     config: WasteConfig,
+    max_reported_cases: usize,
     total_cases: usize,
     analyzed_cases: usize,
     skipped_cases: usize,
+    cases_with_waste: usize,
     rework_loop_count: usize,
     redundant_read_count: usize,
     steering_rework_count: usize,
     total_wasted_calls: usize,
     tools: BTreeMap<String, ToolTally>,
-    cases: Vec<CaseWasteSummary>,
+    top_cases: BinaryHeap<TopCaseEntry>,
 }
 
 impl WasteAccumulator {
@@ -144,16 +168,29 @@ impl WasteAccumulator {
         config.validate()?;
         Ok(Self {
             config,
+            max_reported_cases: DEFAULT_MAX_REPORTED_CASES,
             total_cases: 0,
             analyzed_cases: 0,
             skipped_cases: 0,
+            cases_with_waste: 0,
             rework_loop_count: 0,
             redundant_read_count: 0,
             steering_rework_count: 0,
             total_wasted_calls: 0,
             tools: BTreeMap::new(),
-            cases: Vec::new(),
+            top_cases: BinaryHeap::new(),
         })
+    }
+
+    /// Bounds the number of per-case entries retained in [`WasteReport::cases`]
+    /// (default [`DEFAULT_MAX_REPORTED_CASES`]). Aggregate totals always cover all observed cases.
+    #[must_use]
+    pub fn with_max_reported_cases(mut self, max_reported_cases: usize) -> Self {
+        self.max_reported_cases = max_reported_cases;
+        while self.top_cases.len() > self.max_reported_cases {
+            let _ = self.top_cases.pop();
+        }
+        self
     }
 
     /// Record an authorized case whose sanitized vault objects are not yet available.
@@ -193,17 +230,32 @@ impl WasteAccumulator {
                 .saturating_add(tally.steering_reworks);
         }
         if detail.summary.total_wasted_calls > 0 {
-            self.cases.push(detail.summary.clone());
+            self.cases_with_waste += 1;
+            if self.max_reported_cases > 0 {
+                let candidate = TopCaseEntry(detail.summary.clone());
+                if self.top_cases.len() < self.max_reported_cases {
+                    self.top_cases.push(candidate);
+                } else if self
+                    .top_cases
+                    .peek()
+                    .is_some_and(|worst| candidate < *worst)
+                {
+                    let _ = self.top_cases.pop();
+                    self.top_cases.push(candidate);
+                }
+            }
         }
         Ok(detail.summary)
     }
 
     #[must_use]
-    pub fn finish(mut self) -> WasteReport {
-        self.cases.sort_by(|a, b| {
-            (Reverse(a.total_wasted_calls), &a.case_id)
-                .cmp(&(Reverse(b.total_wasted_calls), &b.case_id))
-        });
+    pub fn finish(self) -> WasteReport {
+        let cases = self
+            .top_cases
+            .into_sorted_vec()
+            .into_iter()
+            .map(|entry| entry.0)
+            .collect();
         let mut top_tools: Vec<ToolWasteSummary> = self
             .tools
             .into_iter()
@@ -220,19 +272,18 @@ impl WasteAccumulator {
             (Reverse(a.wasted_calls), &a.tool_name).cmp(&(Reverse(b.wasted_calls), &b.tool_name))
         });
         top_tools.truncate(MAX_TOP_TOOLS);
-        let cases_with_waste = self.cases.len();
         WasteReport {
             total_cases: self.total_cases,
             analyzed_cases: self.analyzed_cases,
             skipped_cases: self.skipped_cases,
-            cases_with_waste,
+            cases_with_waste: self.cases_with_waste,
             rework_loop_count: self.rework_loop_count,
             redundant_read_count: self.redundant_read_count,
             steering_rework_count: self.steering_rework_count,
             total_wasted_calls: self.total_wasted_calls,
-            waste_rate_bps: bps(cases_with_waste, self.analyzed_cases),
+            waste_rate_bps: bps(self.cases_with_waste, self.analyzed_cases),
             top_tools,
-            cases: self.cases,
+            cases,
         }
     }
 }
@@ -255,19 +306,25 @@ pub fn analyze_waste(
     config: &WasteConfig,
 ) -> Result<WasteReport, ImproveError> {
     config.validate()?;
-    let mut cards = authorized_cards(source, filter)?;
-    if let Some(limit) = config.limit_cases {
-        cards.truncate(limit);
-    }
     let mut acc = WasteAccumulator::new(*config)?;
-    for card in &cards {
+    let mut processed = 0usize;
+    for_each_authorized_card(source, filter, |card| {
+        if config.limit_cases.is_some_and(|limit| processed >= limit) {
+            return Ok(ControlFlow::Break(()));
+        }
         match events.load_sanitized_events(&card.case_id)? {
             Some(spans) => {
-                acc.observe_case(card, &spans)?;
+                acc.observe_case(&card, &spans)?;
             }
             None => acc.record_skipped(),
         }
-    }
+        processed += 1;
+        if config.limit_cases.is_some_and(|limit| processed >= limit) {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    })?;
     Ok(acc.finish())
 }
 

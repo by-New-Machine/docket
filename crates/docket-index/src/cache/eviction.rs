@@ -1,7 +1,7 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -11,74 +11,177 @@ use crate::directory::{MissingDirectory, checked_directory};
 const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 
 #[derive(Debug)]
-pub(super) struct Budget {
+pub(super) struct LruState {
     max_bytes: u64,
-    estimated_bytes: AtomicU64,
-    mutations: Mutex<()>,
+    total_bytes: u64,
+    next_tick: u64,
+    /// Ordered oldest-first: `(tick, path) -> size_bytes`.
+    order: BTreeMap<(u64, PathBuf), u64>,
+    /// Fast path lookup: `path -> (tick, size_bytes)`.
+    entries: HashMap<PathBuf, (u64, u64)>,
 }
 
-impl Budget {
-    pub(super) fn new(root: &Path, max_bytes: u64) -> io::Result<Self> {
-        Ok(Self {
+impl LruState {
+    fn from_initial(max_bytes: u64, mut files: Vec<(SystemTime, PathBuf, u64)>) -> Self {
+        files.sort_unstable();
+        let mut order = BTreeMap::new();
+        let mut entries = HashMap::with_capacity(files.len());
+        let mut total_bytes = 0u64;
+        let mut next_tick = 1u64;
+        for (_, path, size) in files {
+            let tick = next_tick;
+            next_tick = next_tick.saturating_add(1);
+            order.insert((tick, path.clone()), size);
+            entries.insert(path, (tick, size));
+            total_bytes = total_bytes.saturating_add(size);
+        }
+        Self {
             max_bytes,
-            estimated_bytes: AtomicU64::new(measure(root, root, None)?),
-            mutations: Mutex::new(()),
-        })
+            total_bytes,
+            next_tick,
+            order,
+            entries,
+        }
     }
 
-    pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, ()>> {
-        self.mutations
-            .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))
+    fn alloc_tick(&mut self) -> u64 {
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.saturating_add(1);
+        tick
     }
 
-    pub(super) fn replace(&self, root: &Path, old: u64, new: u64) -> io::Result<()> {
-        let size = self
-            .estimated_bytes
-            .load(Ordering::Relaxed)
-            .saturating_sub(old)
-            .saturating_add(new);
-        self.estimated_bytes.store(size, Ordering::Relaxed);
-        if size > self.max_bytes {
+    pub(super) fn record_put(&mut self, root: &Path, path: PathBuf, size: u64) -> io::Result<()> {
+        if let Some((old_tick, old_size)) = self.entries.remove(&path) {
+            self.order.remove(&(old_tick, path.clone()));
+            self.total_bytes = self.total_bytes.saturating_sub(old_size);
+        }
+        let tick = self.alloc_tick();
+        self.order.insert((tick, path.clone()), size);
+        self.entries.insert(path, (tick, size));
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        if self.total_bytes > self.max_bytes {
             self.evict_lru(root)?;
         }
         Ok(())
     }
 
-    pub(super) fn purge(&self, root: &Path, dir: &Path) -> io::Result<()> {
-        let size = measure(root, dir, None)?;
-        fs::remove_dir_all(dir)?;
-        self.replace(root, size, 0)
+    pub(super) fn record_remove(&mut self, path: &Path) {
+        if let Some((old_tick, old_size)) = self.entries.remove(path) {
+            self.order.remove(&(old_tick, path.to_path_buf()));
+            self.total_bytes = self.total_bytes.saturating_sub(old_size);
+        }
     }
 
-    fn evict_lru(&self, root: &Path) -> io::Result<()> {
-        let mut files = Vec::new();
-        let mut total = measure(root, root, Some(&mut files))?;
-        if total > self.max_bytes {
-            files.sort_unstable();
-            for (_, path, size) in files {
-                if total <= self.max_bytes {
-                    break;
-                }
-                remove(root, &path)?;
-                total = total.saturating_sub(size);
-            }
+    fn touch(&mut self, path: &Path, size: u64) {
+        if let Some((old_tick, old_size)) = self.entries.remove(path) {
+            self.order.remove(&(old_tick, path.to_path_buf()));
+            self.total_bytes = self.total_bytes.saturating_sub(old_size);
         }
-        self.estimated_bytes.store(total, Ordering::Relaxed);
+        let tick = self.alloc_tick();
+        let owned = path.to_path_buf();
+        self.order.insert((tick, owned.clone()), size);
+        self.entries.insert(owned, (tick, size));
+        self.total_bytes = self.total_bytes.saturating_add(size);
+    }
+
+    pub(super) fn purge(&mut self, root: &Path, dir: &Path) -> io::Result<()> {
+        fs::remove_dir_all(dir)?;
+        let matching: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|path| path.starts_with(dir))
+            .cloned()
+            .collect();
+        for path in matching {
+            self.record_remove(&path);
+        }
+        if self.total_bytes > self.max_bytes {
+            self.evict_lru(root)?;
+        }
+        Ok(())
+    }
+
+    fn evict_lru(&mut self, root: &Path) -> io::Result<()> {
+        let now = SystemTime::now();
+        let mut cleaned_case_dirs = HashSet::new();
+        while self.total_bytes > self.max_bytes {
+            let Some(((_, path), size)) = self.order.pop_first() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.entries.remove(&path);
+            self.total_bytes = self.total_bytes.saturating_sub(size);
+            if let Some(case_dir) = case_dir_for(root, &path)
+                && cleaned_case_dirs.insert(case_dir.clone())
+            {
+                cleanup_orphaned_temps(root, &case_dir, now)?;
+            }
+            remove(root, &path)?;
+        }
         Ok(())
     }
 }
 
-type Candidate = (SystemTime, PathBuf, u64);
+#[derive(Debug)]
+pub(super) struct Budget {
+    state: Mutex<LruState>,
+}
 
-fn measure(
-    root: &Path,
-    start: &Path,
-    mut eviction: Option<&mut Vec<Candidate>>,
-) -> io::Result<u64> {
-    let mut total = 0u64;
-    let mut dirs = vec![start.to_path_buf()];
-    let now = SystemTime::now();
+impl Budget {
+    pub(super) fn new(root: &Path, max_bytes: u64) -> io::Result<Self> {
+        let files = scan_initial(root)?;
+        Ok(Self {
+            state: Mutex::new(LruState::from_initial(max_bytes, files)),
+        })
+    }
+
+    pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, LruState>> {
+        self.state
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))
+    }
+
+    pub(super) fn touch(&self, path: &Path, size: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.touch(path, size);
+        }
+    }
+}
+
+fn case_dir_for(root: &Path, path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(root).ok()?;
+    let first = rel.components().next()?;
+    Some(root.join(first))
+}
+
+fn cleanup_orphaned_temps(root: &Path, case_dir: &Path, now: SystemTime) -> io::Result<()> {
+    let entries = match fs::read_dir(case_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(CACHE_TMP_PREFIX.as_bytes())
+        {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if meta.is_file() && orphaned(&meta, now) {
+            remove(root, &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn scan_initial(root: &Path) -> io::Result<Vec<(SystemTime, PathBuf, u64)>> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let entries = match fs::read_dir(&dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -99,20 +202,14 @@ fn measure(
                         .as_encoded_bytes()
                         .starts_with(CACHE_TMP_PREFIX.as_bytes())
                 {
-                    if eviction.is_some() && orphaned(&meta, now) {
-                        remove(root, &entry.path())?;
-                    }
                     continue;
                 }
-                let size = meta.len();
-                total = total.saturating_add(size);
-                if let Some(files) = &mut eviction {
-                    files.push((meta.modified()?, entry.path(), size));
-                }
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                files.push((modified, entry.path(), meta.len()));
             }
         }
     }
-    Ok(total)
+    Ok(files)
 }
 
 fn orphaned(meta: &Metadata, now: SystemTime) -> bool {

@@ -4,8 +4,9 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use docket_spec::{ArtifactState, CaseId, Classification, EventSpan, RevisionNumber, SnapshotId};
-use rusqlite::{Transaction, params};
+use rusqlite::{Statement, params};
 
+use super::reader::clamp_keyset_limit;
 use super::{
     ReadOnlySqliteIndex, SqliteIndex, classification, data_rights_to_str, fts, link_conf_to_str,
     sensitivity_to_str,
@@ -146,7 +147,7 @@ fn validate_and_ratchet(
 }
 
 fn insert_rebuilt_case_row(
-    tx: &Transaction<'_>,
+    case_stmt: &mut Statement<'_>,
     first: &RebuiltRevisionInput,
     latest: &RebuiltRevisionInput,
     latest_verified_revision: Option<u32>,
@@ -166,33 +167,25 @@ fn insert_rebuilt_case_row(
                 latest_manifest.provenance().parent_session_id.as_deref(),
             )
         };
-    let inserted = tx.execute(
-        "INSERT INTO cases (case_id, latest_revision, latest_verified_revision,
-            data_rights, sensitivity, allow_export, benchmark_candidate,
-            parent_session_id, link_confidence, repo_id, outcome, title,
-            created_at, updated_at, card_json, error_tags_json, sanitized_excerpt)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-         ON CONFLICT(case_id) DO NOTHING",
-        params![
-            case_id.as_str(),
-            latest_manifest.revision().get(),
-            latest_verified_revision,
-            data_rights_to_str(policy.classification.data_rights()),
-            sensitivity_to_str(policy.classification.sensitivity()),
-            policy.allow_export,
-            latest_manifest.signals().benchmark_candidate,
-            parent_session_id,
-            link_conf_to_str(latest_manifest.link_confidence()),
-            latest_manifest.project().repo_id,
-            latest.write.card.outcome,
-            title,
-            first.write.created_at,
-            latest.write.updated_at,
-            card_json,
-            error_tags_json,
-            excerpt,
-        ],
-    )?;
+    let inserted = case_stmt.execute(params![
+        case_id.as_str(),
+        latest_manifest.revision().get(),
+        latest_verified_revision,
+        data_rights_to_str(policy.classification.data_rights()),
+        sensitivity_to_str(policy.classification.sensitivity()),
+        policy.allow_export,
+        latest_manifest.signals().benchmark_candidate,
+        parent_session_id,
+        link_conf_to_str(latest_manifest.link_confidence()),
+        latest_manifest.project().repo_id,
+        latest.write.card.outcome,
+        title,
+        first.write.created_at,
+        latest.write.updated_at,
+        card_json,
+        error_tags_json,
+        excerpt,
+    ])?;
     if inserted == 0 {
         return Err(IndexError::ImmutableRevision(format!(
             "{case_id} already recorded in rebuilt index"
@@ -202,23 +195,12 @@ fn insert_rebuilt_case_row(
 }
 
 fn insert_rebuilt_revisions(
-    tx: &Transaction<'_>,
+    rev_stmt: &mut Statement<'_>,
+    art_stmt: &mut Statement<'_>,
     case_id: &CaseId,
     revisions: &[RebuiltRevisionInput],
     policy: RebuiltCasePolicy,
 ) -> Result<(), IndexError> {
-    let mut rev_stmt = tx.prepare(
-        "INSERT INTO revisions (case_id, revision, data_rights, sensitivity, allow_export,
-            original_data_rights, original_sensitivity, link_confidence, state,
-            snapshot_id, manifest_sha256, sanitized_objects_json, created_at, verified_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-    )?;
-    let mut art_stmt = tx.prepare(
-        "INSERT INTO artifacts (artifact_id, case_id, revision, source, storage_kind,
-            source_path, raw_sha256, size_bytes, state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-    )?;
-
     for rev in revisions {
         let manifest = &rev.write.manifest;
         let rev_num: RevisionNumber = manifest.revision();
@@ -293,9 +275,132 @@ impl ReadOnlySqliteIndex {
         }
         Ok(policies)
     }
+
+    /// Keyset-paginated case policy scan ordered deterministically by `case_id ASC`.
+    ///
+    /// `limit` is clamped to `1..=5_000`.
+    pub fn list_case_policies_after(
+        &self,
+        after: Option<&CaseId>,
+        limit: usize,
+    ) -> Result<BTreeMap<CaseId, RebuiltCasePolicy>, IndexError> {
+        let conn = self.lock_conn()?;
+        let limit = clamp_keyset_limit(limit);
+        let map_row = |row: &rusqlite::Row<'_>| -> Result<(CaseId, RebuiltCasePolicy), IndexError> {
+            let case_id = CaseId::parse(row.get::<_, String>(0)?)?;
+            let class = classification(row, 1)?;
+            let allow_export = row.get::<_, Option<bool>>(3)? == Some(true);
+            Ok((case_id, RebuiltCasePolicy::new(class, allow_export)))
+        };
+        let mut policies = BTreeMap::new();
+        if let Some(after) = after {
+            let sql = format!(
+                "SELECT c.case_id, {EFFECTIVE_POLICY}
+                 FROM (
+                     SELECT case_id, data_rights, sensitivity, allow_export
+                     FROM cases
+                     WHERE case_id > ?1
+                     ORDER BY case_id ASC
+                     LIMIT ?2
+                 ) c
+                 LEFT JOIN revisions h ON h.case_id = c.case_id
+                 GROUP BY c.case_id
+                 ORDER BY c.case_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for row in stmt.query_and_then(params![after.as_str(), limit], map_row)? {
+                let (case_id, policy) = row?;
+                policies.insert(case_id, policy);
+            }
+        } else {
+            let sql = format!(
+                "SELECT c.case_id, {EFFECTIVE_POLICY}
+                 FROM (
+                     SELECT case_id, data_rights, sensitivity, allow_export
+                     FROM cases
+                     ORDER BY case_id ASC
+                     LIMIT ?1
+                 ) c
+                 LEFT JOIN revisions h ON h.case_id = c.case_id
+                 GROUP BY c.case_id
+                 ORDER BY c.case_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for row in stmt.query_and_then(params![limit], map_row)? {
+                let (case_id, policy) = row?;
+                policies.insert(case_id, policy);
+            }
+        }
+        Ok(policies)
+    }
 }
 
 impl SqliteIndex {
+    /// Inserts a batch of complete cases with all of their CAS revisions inside a single
+    /// publication lock and `IMMEDIATE` transaction.
+    ///
+    /// Computes the monotonic cross-revision policy ratchet (including any preserved
+    /// local policy floor) for every case BEFORE writing any rows, so `vault_only` cases
+    /// never touch FTS5 tables or store unblanked searchable fields even transiently.
+    pub fn record_rebuilt_cases_batch(
+        &self,
+        cases: &[(&[RebuiltRevisionInput], Option<RebuiltCasePolicy>)],
+    ) -> Result<Vec<RebuiltCasePolicy>, IndexError> {
+        if cases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(cases.len());
+        for &(revisions, existing_policy) in cases {
+            let (first, latest, policy) = validate_and_ratchet(revisions, existing_policy)?;
+            let latest_verified_revision = revisions
+                .iter()
+                .filter(|rev| rev.verified.is_some())
+                .map(|rev| rev.write.manifest.revision().get())
+                .max();
+            prepared.push((first, latest, revisions, latest_verified_revision, policy));
+        }
+
+        self.write(|tx| {
+            let mut case_stmt = tx.prepare(
+                "INSERT INTO cases (case_id, latest_revision, latest_verified_revision,
+                    data_rights, sensitivity, allow_export, benchmark_candidate,
+                    parent_session_id, link_confidence, repo_id, outcome, title,
+                    created_at, updated_at, card_json, error_tags_json, sanitized_excerpt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ON CONFLICT(case_id) DO NOTHING",
+            )?;
+            let mut rev_stmt = tx.prepare(
+                "INSERT INTO revisions (case_id, revision, data_rights, sensitivity, allow_export,
+                    original_data_rights, original_sensitivity, link_confidence, state,
+                    snapshot_id, manifest_sha256, sanitized_objects_json, created_at, verified_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )?;
+            let mut art_stmt = tx.prepare(
+                "INSERT INTO artifacts (artifact_id, case_id, revision, source, storage_kind,
+                    source_path, raw_sha256, size_bytes, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            let mut policies = Vec::with_capacity(prepared.len());
+            for (first, latest, revisions, latest_verified_revision, policy) in prepared {
+                let case_id = first.write.manifest.case_id();
+                insert_rebuilt_case_row(
+                    &mut case_stmt,
+                    first,
+                    latest,
+                    latest_verified_revision,
+                    policy,
+                )?;
+                insert_rebuilt_revisions(&mut rev_stmt, &mut art_stmt, case_id, revisions, policy)?;
+                if !policy.classification.is_vault_only() {
+                    fts::insert_search_data(tx, &latest.write)?;
+                    let _ = fts::insert_event_search_data(tx, case_id, &latest.events)?;
+                }
+                policies.push(policy);
+            }
+            Ok(policies)
+        })
+    }
+
     /// Inserts a complete case with all of its CAS revisions in a single transaction.
     ///
     /// Computes the monotonic cross-revision policy ratchet (including any preserved
@@ -306,23 +411,12 @@ impl SqliteIndex {
         revisions: &[RebuiltRevisionInput],
         existing_policy: Option<RebuiltCasePolicy>,
     ) -> Result<Classification, IndexError> {
-        let (first, latest, policy) = validate_and_ratchet(revisions, existing_policy)?;
-        let case_id = first.write.manifest.case_id();
-        let latest_verified_revision = revisions
-            .iter()
-            .filter(|rev| rev.verified.is_some())
-            .map(|rev| rev.write.manifest.revision().get())
-            .max();
-
-        self.write(|tx| {
-            insert_rebuilt_case_row(tx, first, latest, latest_verified_revision, policy)?;
-            insert_rebuilt_revisions(tx, case_id, revisions, policy)?;
-            if !policy.classification.is_vault_only() {
-                fts::insert_search_data(tx, &latest.write)?;
-                let _ = fts::insert_event_search_data(tx, case_id, &latest.events)?;
-            }
-            Ok(policy.classification)
-        })
+        let policies = self.record_rebuilt_cases_batch(&[(revisions, existing_policy)])?;
+        policies
+            .into_iter()
+            .next()
+            .map(|policy| policy.classification)
+            .ok_or_else(|| IndexError::Storage("rebuilt batch returned no case policy".into()))
     }
 
     /// Flushes WAL frames, switches to standalone `DELETE` journal mode, verifies integrity,

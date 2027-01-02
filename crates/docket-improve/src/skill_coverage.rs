@@ -1,12 +1,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 use docket_index::SearchableCardSource;
 use docket_spec::{CaseCard, EventSpan, EventType};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cards::authorized_cards;
+use crate::cards::for_each_authorized_card;
 use crate::trajectory::bps;
 use crate::waste::{
     SanitizedEventSource, WasteConfig, analyze_case_waste, extract_read_paths, normalize_tool_name,
@@ -203,12 +204,12 @@ pub fn analyze_skill_coverage(
     config: &SkillCoverageConfig,
 ) -> Result<SkillCoverageReport, ImproveError> {
     config.validate()?;
-    let cards = authorized_cards(source, filter)?;
     let mut acc = SkillCoverageAccumulator::new(config.clone())?;
-    for card in &cards {
+    for_each_authorized_card(source, filter, |card| {
         let spans = events.load_sanitized_events(&card.case_id)?;
-        acc.observe_case(card, spans.as_deref())?;
-    }
+        acc.observe_case(&card, spans.as_deref())?;
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(acc.finish())
 }
 
