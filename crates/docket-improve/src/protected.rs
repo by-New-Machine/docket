@@ -45,7 +45,7 @@ pub struct ProtectedBaseline {
     files: BTreeMap<String, [u8; 32]>,
 }
 
-fn valid_path(path: &str) -> bool {
+pub(crate) fn valid_path(path: &str) -> bool {
     path.len() <= MAX_PATH
         && !path.trim().is_empty()
         && !path.contains(':')
@@ -57,7 +57,7 @@ fn valid_path(path: &str) -> bool {
 
 // Wildcards operate on characters within one component. The only cross-directory
 // wildcard is a complete ** component. Neither matcher recurses or backtracks.
-fn component(pattern: &str, name: &str) -> bool {
+pub(crate) fn component(pattern: &str, name: &str) -> bool {
     if !pattern.contains(['*', '?']) {
         return pattern == name;
     }

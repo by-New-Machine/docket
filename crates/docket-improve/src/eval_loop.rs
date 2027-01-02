@@ -1,14 +1,19 @@
 use crate::{
-    DriverError, ExpectedToolCall, ImproveError, ImproveFilter, LlmDriver, LlmRequest, LlmRole,
-    MatchMode, ProtectedBaseline, ProtectedPaths, TamperError, TrajectoryScore,
-    checkpoint::Checkpoint, evaluate_trajectory, trajectory::bps,
+    DriverError, EditableSurface, EvalScope, ExpectedToolCall, ImproveError, ImproveFilter,
+    LlmDriver, LlmRequest, LlmRole, MatchMode, ProtectedBaseline, ProtectedPaths,
+    SurfaceAttribution, TamperError, TrajectoryScore,
+    checkpoint::{Checkpoint, SurfaceCheckpointBinding},
+    evaluate_trajectory,
+    scope::verify_proposer_matches_scope,
+    trajectory::bps,
 };
 use docket_index::SearchableCardSource;
+use docket_index::directory::{MissingDirectory, checked_directory};
 use docket_spec::{CaseId, EventSpan, neutralize_untrusted_tags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +29,7 @@ pub struct EvalLoopConfig {
     pub require_distinct_models: bool,
     pub max_scenarios: usize,
     pub checkpoint_path: Option<PathBuf>,
+    pub scope: Option<EvalScope>,
 }
 
 impl Default for EvalLoopConfig {
@@ -32,6 +38,7 @@ impl Default for EvalLoopConfig {
             require_distinct_models: true,
             max_scenarios: 100,
             checkpoint_path: None,
+            scope: None,
         }
     }
 }
@@ -109,6 +116,10 @@ pub struct EvalLoopReport {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub outcomes: Vec<ScenarioRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<EvalScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_attribution: Option<SurfaceAttribution>,
 }
 
 impl EvalLoopReport {
@@ -165,6 +176,17 @@ struct Judgment {
     passed: bool,
     score_bps: u32,
     rationale: String,
+}
+
+struct SurfaceRun<'a> {
+    surface: &'a EditableSurface,
+    repo_root: &'a Path,
+    base_ref: &'a str,
+}
+
+struct VerifiedSurface {
+    canonical_repo_root: PathBuf,
+    base_oid: String,
 }
 
 fn invalid_response() -> DriverError {
@@ -260,6 +282,33 @@ impl EvalLoop<'_> {
         Ok(())
     }
 
+    fn preflight_surface(
+        &self,
+        surface_run: &SurfaceRun<'_>,
+    ) -> Result<VerifiedSurface, ImproveError> {
+        let canonical_repo_root =
+            checked_directory(surface_run.repo_root, MissingDirectory::Reject)
+                .map_err(|e| ImproveError::EvalFailed(format!("invalid repo root: {e}")))?;
+        if let Some(base) = self.baseline
+            && canonical_repo_root != base.root
+        {
+            return Err(ImproveError::EvalFailed(
+                "surface repo root does not match protected baseline root".into(),
+            ));
+        }
+        let pre = surface_run
+            .surface
+            .attribute_git_diff(&canonical_repo_root, surface_run.base_ref, self.protected)
+            .map_err(|e| ImproveError::EvalFailed(e.to_string()))?;
+        let base_oid = pre
+            .base_oid
+            .ok_or_else(|| ImproveError::EvalFailed("missing resolved base commit OID".into()))?;
+        Ok(VerifiedSurface {
+            canonical_repo_root,
+            base_oid,
+        })
+    }
+
     /// The checkpoint contains a completed prefix, including neutral faults.
     /// A larger input may append scenarios but cannot replace completed inputs.
     pub fn run(
@@ -267,8 +316,41 @@ impl EvalLoop<'_> {
         config: &EvalLoopConfig,
         inputs: &[ScenarioInput],
     ) -> Result<EvalLoopReport, ImproveError> {
+        self.run_inner(config, inputs, None)
+    }
+
+    /// Runs the evaluation loop while verifying actual `git diff` edits against `surface`
+    /// before and after scenarios, ignoring agent self-reported path claims.
+    pub fn run_with_surface(
+        &self,
+        config: &EvalLoopConfig,
+        inputs: &[ScenarioInput],
+        surface: &EditableSurface,
+        repo_root: &Path,
+        base_ref: &str,
+    ) -> Result<EvalLoopReport, ImproveError> {
+        self.run_inner(
+            config,
+            inputs,
+            Some(&SurfaceRun {
+                surface,
+                repo_root,
+                base_ref,
+            }),
+        )
+    }
+
+    fn run_inner(
+        &self,
+        config: &EvalLoopConfig,
+        inputs: &[ScenarioInput],
+        surface_run: Option<&SurfaceRun<'_>>,
+    ) -> Result<EvalLoopReport, ImproveError> {
         let cards = self.filter.cards(self.source)?;
         self.validate_drivers(config.require_distinct_models)?;
+        if let Some(scope) = config.scope.as_ref() {
+            verify_proposer_matches_scope(scope, self.proposer.identity())?;
+        }
         if config.max_scenarios == 0 || inputs.len() > config.max_scenarios {
             return Err(ImproveError::EvalFailed("invalid scenario count".into()));
         }
@@ -281,10 +363,30 @@ impl EvalLoop<'_> {
             }
         }
         cards.evidence(&inputs.iter().map(|s| s.case_id.clone()).collect::<Vec<_>>())?;
+
+        let verified_surface = surface_run
+            .map(|ctx| self.preflight_surface(ctx))
+            .transpose()?;
+        let surface_binding = surface_run
+            .zip(verified_surface.as_ref())
+            .map(|(ctx, verified)| SurfaceCheckpointBinding {
+                surface: ctx.surface,
+                canonical_repo_root: &verified.canonical_repo_root,
+                base_oid: &verified.base_oid,
+            });
+
         let checkpoint = config
             .checkpoint_path
             .as_ref()
-            .map(|path| Checkpoint::new(path, self, config.require_distinct_models))
+            .map(|path| {
+                Checkpoint::new(
+                    path,
+                    self,
+                    config.require_distinct_models,
+                    config.scope.as_ref(),
+                    surface_binding.as_ref(),
+                )
+            })
             .transpose()?;
         let mut records = if let Some(store) = &checkpoint {
             store.load(inputs)?
@@ -309,7 +411,22 @@ impl EvalLoop<'_> {
                 store.save(inputs, &records)?;
             }
         }
-        Ok(EvalLoopReport::summarize(records))
+
+        let mut report = EvalLoopReport::summarize(records);
+        report.scope.clone_from(&config.scope);
+        if let (Some(ctx), Some(verified)) = (surface_run, verified_surface.as_ref()) {
+            let post = ctx
+                .surface
+                .attribute_git_diff(&verified.canonical_repo_root, ctx.base_ref, self.protected)
+                .map_err(|e| ImproveError::EvalFailed(e.to_string()))?;
+            if post.base_oid.as_deref() != Some(verified.base_oid.as_str()) {
+                return Err(ImproveError::EvalFailed(
+                    "base git ref changed during evaluation".into(),
+                ));
+            }
+            report.surface_attribution = Some(post);
+        }
+        Ok(report)
     }
 
     fn evaluate(
