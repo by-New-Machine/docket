@@ -4,6 +4,10 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ## [Unreleased]
 
+### Added
+
+- **Executable held-out regression gate & git-diff editable surface guard (`docket-improve`, #26, #27):** Added `EditableSurface` (strict git-diff attribution enforcing allowlisted modules, denylisted `ProtectedPaths`, and sanitized git metadata/index checks), `EvalScope` (binding proposals, `EvalLoopReport`, and gate reports to an exact model/domain pair), and `PairedEvalGate` (fresh paired incumbent-vs-candidate evaluation over disjoint train/held-out splits with equal retry budgets, `InfraFault` anti-dodge, floor-divided signed deltas, critical-regression veto, and fail-closed rollback enforcement).
+
 ## [0.4.2] - 2027-01-03
 
 ### Added

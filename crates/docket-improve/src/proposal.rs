@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cluster::{repo, summary, tags};
-use crate::{FailureCluster, FixLadderLevel, ImproveError, ImproveFilter, ProposalDraft};
+use crate::{
+    EvalScope, FailureCluster, FixLadderLevel, ImproveError, ImproveFilter, ProposalDraft,
+};
 
 /// Deterministic anti-spam gate settings for Fix Ladder proposals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +147,7 @@ fn target(cards: &[CaseCard]) -> String {
         .map_or_else(|| "shared".into(), |(name, _)| name.into())
 }
 
-fn proposal_id(tag: &str, cards: &[CaseCard]) -> String {
+fn proposal_id(tag: &str, cards: &[CaseCard], scope: Option<&EvalScope>) -> String {
     let mut slug = tag
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -160,6 +162,12 @@ fn proposal_id(tag: &str, cards: &[CaseCard]) -> String {
     for card in cards {
         hash.update(b"\0");
         hash.update(card.case_id.as_str().as_bytes());
+    }
+    if let Some(scope) = scope {
+        hash.update(b"\0\0scope\0");
+        hash.update(scope.model_id().as_bytes());
+        hash.update(b"\0");
+        hash.update(scope.domain().as_bytes());
     }
     let bytes = hash.finalize();
     let suffix = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -218,9 +226,17 @@ fn markdown(
     level: FixLadderLevel,
     target_repo: &str,
     cards: &[CaseCard],
+    scope: Option<&EvalScope>,
 ) -> String {
     let title = code(tag);
     let repo_code = code(target_repo);
+    let scope_lines = scope.map_or_else(String::new, |s| {
+        format!(
+            "\n- Target model: {}\n- Target domain: {}",
+            code(s.model_id()),
+            code(s.domain())
+        )
+    });
     let case_count = cards.len();
     let unique_repo_count = cards.iter().filter_map(repo).collect::<BTreeSet<_>>().len();
     let verification_command_count =
@@ -242,7 +258,7 @@ fn markdown(
 
 - Proposal ID: `{id}`
 - Fix Ladder level: `{level:?}`
-- Target repo: {repo_code}
+- Target repo: {repo_code}{scope_lines}
 
 ## Signal Summary
 
@@ -311,17 +327,25 @@ fn load_verified_evidence<'a>(
     Ok((tag, cards))
 }
 
-fn build_draft(tag: &str, cards: &[CaseCard]) -> ProposalDraft {
-    let proposal_id = proposal_id(tag, cards);
+fn build_draft(tag: &str, cards: &[CaseCard], scope: Option<&EvalScope>) -> ProposalDraft {
+    let proposal_id = proposal_id(tag, cards, scope);
     let fix_ladder_level = ladder(tag);
     let target_repo = target(cards);
-    let markdown = markdown(&proposal_id, tag, fix_ladder_level, &target_repo, cards);
+    let markdown = markdown(
+        &proposal_id,
+        tag,
+        fix_ladder_level,
+        &target_repo,
+        cards,
+        scope,
+    );
     ProposalDraft {
         proposal_id,
         error_tag: tag.into(),
         fix_ladder_level,
         target_repo,
         markdown,
+        scope: scope.cloned(),
     }
 }
 
@@ -332,7 +356,21 @@ pub fn draft_proposal(
     filter: &ImproveFilter,
 ) -> Result<ProposalDraft, ImproveError> {
     let (tag, cards) = load_verified_evidence(source, cluster, filter)?;
-    Ok(build_draft(tag, &cards))
+    Ok(build_draft(tag, &cards, None))
+}
+
+/// Drafts a proposal bound to an explicit evaluation scope.
+pub fn draft_proposal_scoped(
+    source: &dyn SearchableCardSource,
+    cluster: &FailureCluster,
+    filter: &ImproveFilter,
+    scope: &EvalScope,
+) -> Result<ProposalDraft, ImproveError> {
+    scope
+        .validate()
+        .map_err(|error| ImproveError::EvalFailed(error.to_string()))?;
+    let (tag, cards) = load_verified_evidence(source, cluster, filter)?;
+    Ok(build_draft(tag, &cards, Some(scope)))
 }
 
 /// Evaluates a failure cluster against the anti-spam proposal gate using verified cards.
@@ -395,7 +433,7 @@ pub fn evaluate_proposal_gate(
         }
     }
 
-    Ok(ProposalDisposition::Draft(build_draft(tag, &cards)))
+    Ok(ProposalDisposition::Draft(build_draft(tag, &cards, None)))
 }
 
 /// Evaluates a slice of failure clusters through the anti-spam proposal gate.

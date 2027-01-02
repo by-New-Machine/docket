@@ -7,11 +7,18 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    EvalLoop, ImproveError, ScenarioInput, ScenarioRecord, output::write_atomic,
-    protected::open_regular,
+    EditableSurface, EvalLoop, EvalScope, ImproveError, ScenarioInput, ScenarioRecord,
+    output::write_atomic, protected::open_regular,
 };
 
 const LIMIT: u64 = 8 * 1024 * 1024;
+
+#[derive(Serialize)]
+pub(crate) struct SurfaceCheckpointBinding<'a> {
+    pub(crate) surface: &'a EditableSurface,
+    pub(crate) canonical_repo_root: &'a Path,
+    pub(crate) base_oid: &'a str,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,11 +56,22 @@ fn digest(value: impl Serialize) -> Result<[u8; 32], ImproveError> {
     Ok(hash.0.finalize().into())
 }
 
+fn reject_inside_root(dir: &Path, name: &str, root: &Path) -> Result<(), ImproveError> {
+    if dir.starts_with(root) || dir.join(name).starts_with(root) {
+        return Err(ImproveError::EvalFailed(
+            "store checkpoint outside candidate workspace".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Checkpoint {
     pub(crate) fn new(
         path: &Path,
         runner: &EvalLoop<'_>,
         distinct: bool,
+        eval_scope: Option<&EvalScope>,
+        surface_binding: Option<&SurfaceCheckpointBinding<'_>>,
     ) -> Result<Self, ImproveError> {
         let name = path
             .file_name()
@@ -72,20 +90,18 @@ impl Checkpoint {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let preview_dir = checked_directory(parent, MissingDirectory::Allow)?;
-        if let Some(b) = runner.baseline
-            && (preview_dir.starts_with(&b.root) || preview_dir.join(name).starts_with(&b.root))
-        {
-            return Err(ImproveError::EvalFailed(
-                "store checkpoint outside candidate workspace".into(),
-            ));
+        if let Some(b) = runner.baseline {
+            reject_inside_root(&preview_dir, name, &b.root)?;
+        }
+        if let Some(binding) = surface_binding {
+            reject_inside_root(&preview_dir, name, binding.canonical_repo_root)?;
         }
         let dir = checked_directory(parent, MissingDirectory::CreatePrivate)?;
-        if let Some(b) = runner.baseline
-            && (dir.starts_with(&b.root) || dir.join(name).starts_with(&b.root))
-        {
-            return Err(ImproveError::EvalFailed(
-                "store checkpoint outside candidate workspace".into(),
-            ));
+        if let Some(b) = runner.baseline {
+            reject_inside_root(&dir, name, &b.root)?;
+        }
+        if let Some(binding) = surface_binding {
+            reject_inside_root(&dir, name, binding.canonical_repo_root)?;
         }
         #[cfg(unix)]
         {
@@ -96,18 +112,35 @@ impl Checkpoint {
                 ));
             }
         }
-        let scope = digest((
-            "docket-improve-v1",
-            runner.proposer.identity(),
-            runner.rollout.identity(),
-            runner.evaluator.identity(),
-            distinct,
-            &runner.filter.allowed_rights,
-            &runner.filter.repo_id,
-            runner.filter.include_subagents,
-            runner.protected,
-            runner.baseline,
-        ))?;
+        let scope = if eval_scope.is_none() && surface_binding.is_none() {
+            digest((
+                "docket-improve-v1",
+                runner.proposer.identity(),
+                runner.rollout.identity(),
+                runner.evaluator.identity(),
+                distinct,
+                &runner.filter.allowed_rights,
+                &runner.filter.repo_id,
+                runner.filter.include_subagents,
+                runner.protected,
+                runner.baseline,
+            ))?
+        } else {
+            digest((
+                "docket-improve-v2",
+                runner.proposer.identity(),
+                runner.rollout.identity(),
+                runner.evaluator.identity(),
+                distinct,
+                &runner.filter.allowed_rights,
+                &runner.filter.repo_id,
+                runner.filter.include_subagents,
+                runner.protected,
+                runner.baseline,
+                eval_scope,
+                surface_binding,
+            ))?
+        };
         Ok(Self {
             path: dir.join(name),
             dir,

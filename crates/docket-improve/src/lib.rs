@@ -5,11 +5,14 @@ mod cluster;
 mod driver;
 mod eval;
 mod eval_loop;
+mod gate;
 mod output;
 mod proposal;
 mod protected;
+mod scope;
 mod skill_coverage;
 mod skill_reach;
+mod surface;
 mod trajectory;
 mod waste;
 
@@ -35,17 +38,25 @@ pub use eval_loop::{
     EvalLoop, EvalLoopConfig, EvalLoopReport, LoopStage, ScenarioInput, ScenarioOutcome,
     ScenarioRecord,
 };
+pub use gate::{
+    GateDecision, GateRejectionReason, GateStage, PairedArm, PairedEvalGate, PairedGateConfig,
+    PairedGateReport, SplitComparison, SurfaceCheck,
+};
 pub use output::write_proposal_atomic;
 pub use proposal::{
     NoChangeReason, ProposalDisposition, ProposalGateConfig, ProposalGateReport, ProposalRejection,
-    draft_proposal, draft_proposals_checked, evaluate_proposal_gate,
+    draft_proposal, draft_proposal_scoped, draft_proposals_checked, evaluate_proposal_gate,
 };
 pub use protected::{ProtectedBaseline, ProtectedPaths, TamperError};
+pub use scope::{
+    EvalScope, ScopeError, verify_paired_gate_scope, verify_proposal_scope, verify_report_scope,
+};
 pub use skill_coverage::{
     SkillCoverageAccumulator, SkillCoverageConfig, SkillCoverageReport, SkillCoverageRow,
     analyze_skill_coverage, detect_case_skills,
 };
 pub use skill_reach::{LabeledTrajectory, SkillReachReport, TriggerSpec, measure_skill_reach};
+pub use surface::{EditableModuleSpec, EditableSurface, SurfaceAttribution, SurfaceError};
 pub use trajectory::{
     ActualToolCall, ExpectedToolCall, MatchMode, TrajectoryScore, evaluate_trajectory,
     extract_tool_calls,
@@ -120,6 +131,8 @@ pub struct ProposalDraft {
     pub fix_ladder_level: FixLadderLevel,
     pub target_repo: String,
     pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<EvalScope>,
 }
 
 pub trait ProposalEngine: Send + Sync {
