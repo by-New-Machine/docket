@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 use serde_json::Value;
 
-use crate::{AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES};
+use docket_pipeline::{AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES};
 
 const HEADER_BYTES: u64 = 64 * 1024;
 

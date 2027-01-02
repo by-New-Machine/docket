@@ -7,9 +7,9 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 
-use crate::codex::RolloutLimits;
-use crate::hash::truncate_chars;
-use crate::{AdapterError, RawAdapterEvent, RawArtifactData, open_regular_source_file};
+use docket_pipeline::RolloutLimits;
+use docket_pipeline::hash::truncate_chars;
+use docket_pipeline::{AdapterError, RawAdapterEvent, RawArtifactData, open_regular_source_file};
 
 pub(crate) use super::capture::{AcpPeek, peek_acp_stream};
 use super::capture::{Capture, read_line_bounded};
@@ -865,7 +865,7 @@ fn parse_stream_reader(
         match serde_json::from_slice::<Value>(&line) {
             Ok(Value::Object(record)) => {
                 valid_lines += 1;
-                let unambiguous = crate::unique_keys::unambiguous(&line);
+                let unambiguous = docket_pipeline::unique_keys::unambiguous(&line);
                 if !unambiguous && serde_json::from_slice::<AcpEnvelopeIdentity>(&line).is_err() {
                     state.ambiguous_identity = true;
                 }

@@ -5,8 +5,9 @@ use std::path::Path;
 use docket_index::directory::{MissingDirectory, checked_directory};
 use docket_index::{DEFAULT_CACHE_MAX_BYTES, SecureCache, SqliteIndex};
 use docket_vault::{
-    AgeRawKeyRing, AgeSanitizedKeyRing, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
+    AgeSanitizedKeyRing, SanitizedVaultReader, VaultBackend, VaultError, VaultMeta,
 };
+use docket_vault_raw::AgeRawKeyRing;
 
 use super::VaultPaths;
 use crate::backend::Backend;

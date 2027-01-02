@@ -44,11 +44,11 @@ exclude_paths = []
 > [!TIP]
 > **Prefer explicit repository IDs over `github.com/<owner>/*` when an account hosts client forks.** Git remote URLs in `.git/config` are local metadata; Docket inspects every `[remote "..."]` section (and fails closed on symlinks or malformed configs), and pairing `allow_repos` with `path_rules` protects client worktree directories even if they share a personal remote.
 
-The [parser](../crates/docket-spec/src/policy.rs) rejects unknown fields, unsupported schema versions, and blank or NUL-containing array entries; [`exclusions.rs`](../crates/docket-adapters/src/packager/exclusions.rs) and `docket doctor` validate `exclude_paths` glob syntax. Policy files must be regular files; symlinks at the policy file path are rejected.
+The [parser](../crates/docket-spec/src/policy.rs) rejects unknown fields, unsupported schema versions, and blank or NUL-containing array entries; [`exclusions.rs`](../crates/docket-pipeline/src/packager/exclusions.rs) and `docket doctor` validate `exclude_paths` glob syntax. Policy files must be regular files; symlinks at the policy file path are rejected.
 
 ### How `exclude_paths` is enforced
 
-During staging, [`exclusions.rs`](../crates/docket-adapters/src/packager/exclusions.rs) compiles every glob from both the merged project `.archive-policy.toml` and `<vault_home>/policy.toml` using `globset` (normalizing relative entries with a leading `**/`):
+During staging, [`exclusions.rs`](../crates/docket-pipeline/src/packager/exclusions.rs) compiles every glob from both the merged project `.archive-policy.toml` and `<vault_home>/policy.toml` using `globset` (normalizing relative entries with a leading `**/`):
 
 - **Excluded workspace (`cwd`):** Before redacting or staging anything, Docket checks every linked session's `cwd`. If any matches an excluded glob, collection aborts with an `ExcludedPath` error before staging this case. Earlier steps such as initializing an archive or reading a plugin input may already have run. This refusal leaves [existing cases](#what-changes-for-existing-cases) unchanged.
 - **Excluded tool paths:** For `tool_call`, `tool_result`, and `error` events, Docket inspects JSON payloads, shell commands, unified/patch diffs, and `file:` URLs (resolving relative paths against the session `cwd`). Any matching tool event — and tool events in the same source session with a directly matching `span_id` or `parent_span_id` — has its sanitized content replaced with `[REDACTED:EXCLUDED_PATH]` (clearing `reasoning`) and **escalates the case's sensitivity to `secret`**.
@@ -69,7 +69,7 @@ flowchart TD
 
 1. **Project lookup.** [Path resolution](../crates/docket-bin/src/paths.rs) inspects each distinct nonempty working directory recorded in the linked sessions. For each directory, it checks the starting path and walks up at most **16 directories**, stopping after checking the directory containing `.git`. A session with no working directory contributes no project policy.
 2. **Multi-project merge.** [Collection](../crates/docket-bin/src/commands/collect_cmd.rs) merges multiple discovered project policies across their explicit (`Option`) axes: taking the strictest explicit `data_rights` and `default_sensitivity`, taking the minimum explicit `allow_export` (so any explicit `false` vetoes export while omitted fields stay neutral), and unioning `redact_extra_patterns` and `exclude_paths`. The redactor and path-exclusion matcher receive entries from both user and project policies.
-3. **Monotonic combination.** The [packager](../crates/docket-adapters/src/packager.rs) combines explicit axes from project policies, `<vault_home>/policy.toml`, any existing indexed classification/export veto, and explicit CLI flags. Values can only move right along each axis:
+3. **Monotonic combination.** The [packager](../crates/docket-pipeline/src/packager.rs) combines explicit axes from project policies, `<vault_home>/policy.toml`, any existing indexed classification/export veto, and explicit CLI flags. Values can only move right along each axis:
 
 ```text
 data_rights:   own_open  <  own_private  <  client_nda
@@ -77,7 +77,7 @@ sensitivity:   normal    <  secret
 allow_export:  allowed   ->  vetoed (false)
 ```
 
-- A new case defaults to `own_private` and `normal` only on axes left unset by every layer. The [collector](../crates/docket-adapters/src/packager.rs) treats omitted `allow_export` as neutral. The [export command](../crates/docket-bin/src/commands/export_cmd.rs) checks the home policy separately.
+- A new case defaults to `own_private` and `normal` only on axes left unset by every layer. The [collector](../crates/docket-pipeline/src/packager.rs) treats omitted `allow_export` as neutral. The [export command](../crates/docket-bin/src/commands/export_cmd.rs) checks the home policy separately.
 - **CLI spelling:** CLI flags use hyphens (`own-open`, `own-private`, `client-nda`), whereas TOML policies use underscores (`own_open`, `own_private`, `client_nda`).
 - **No downgrades:** Once any policy, prior revision, or escalation applies, the strictest value wins. Neither `--sensitivity normal` nor editing a `.archive-policy.toml` later can downgrade a `secret` case or clear a persisted `allow_export = false` veto on recollection. `client_nda` always forces `secret`, and both unclosed PEM keys and excluded tool paths raise sensitivity to `secret`.
 
@@ -112,10 +112,10 @@ The [redaction engine](../crates/docket-redact/src/engine.rs) runs before card d
 | Stage | Mechanism & limits | Replacement & escalation |
 | --- | --- | --- |
 | 1. Built-in rules | Patterns cover provider tokens (age secret keys, JWTs, Anthropic, OpenAI, GitHub, AWS access/secret keys, Google API/OAuth, Slack), PEM private keys (`65,536`-byte closed body limit), HTTP secret headers (`Authorization` with `Bearer`/`Basic`/`Token`/`ApiKey`, plus `X-API-Key`, `X-Auth-Token`, `access-token`, `client-secret`), hyphenated CLI flags (`--api-key`, `--token`, `--password`, `--passwd`, `--secret`, `--auth-token`, `--access-token`, `--client-secret`, ignoring `$VAR` references), `curl -u` / `--user` `user:password` values, URL credentials, and JSON / environment secret assignments (including JSON-serialized / escaped tool-call strings). | Masks matched secrets (`[REDACTED:<KIND>]`). An unclosed PEM private-key match outputs `[REDACTED:PRIVATE_KEY_UNCLOSED]` and **escalates sensitivity to `secret`**. |
-| 2. Custom patterns | `redact_extra_patterns` from user and project policies; each Rust regex has a `1 MiB` compiled size limit (invalid patterns fail redactor creation). | Outputs `[REDACTED:CUSTOM_SECRET]`. Does **not** automatically raise sensitivity. |
+| 2. Custom patterns | `redact_extra_patterns` from user and project policies (capped at `64` patterns per engine); each Rust regex has a `1 MiB` compiled size limit (invalid patterns fail redactor creation). | Outputs `[REDACTED:CUSTOM_SECRET]`. Does **not** automatically raise sensitivity. |
 | 3. Entropy & 64-hex check ([`entropy.rs`](../crates/docket-redact/src/entropy.rs)) | Evaluates tokens of `>= 32` characters containing uppercase, lowercase, and digits with Shannon entropy `>= 4.4` bits/byte. Also masks **unlabeled 64-character hex secrets** unless preceded by an explicit digest context (`sha256`, `sha-256`, `blake3`, `digest`, `blob_ref`, `commit`, `revision`, `checksum`, `tree`, `parent`, `git rev-parse HEAD`) or inside stored blob/object paths (`blobs/`, `objects/raw/`, `objects/sanitized/`). Exempts `7–40` char git hex SHAs, `[REDACTED:...]` placeholders, and safe Unix paths. | Outputs `[REDACTED:HIGH_ENTROPY]`. |
 | 4. Optional [per-case pseudonyms](#per-case-pseudonyms) | Recognizes email addresses, IP addresses and usernames in home paths after secret masking. | Preserves existing masks and sensitivity. |
-| 5. Blob offload ([`blobs.rs`](../crates/docket-adapters/src/blobs.rs)) | Runs on redacted event content exceeding `8,192` UTF-8 bytes. Stores full redacted text separately under `sanitized/blobs/<sha256>.txt`. | Keeps the first `500` and last `500` characters, an offload marker, and a SHA-256 `blob_ref` in the event. |
+| 5. Blob offload ([`blobs.rs`](../crates/docket-pipeline/src/blobs.rs)) | Runs on redacted event content exceeding `8,192` UTF-8 bytes. Stores full redacted text separately under `sanitized/blobs/<sha256>.txt`. | Keeps the first `500` and last `500` characters, an offload marker, and a SHA-256 `blob_ref` in the event. |
 
 The [regression suite](../crates/docket-redact/tests/redaction_suite.rs) exercises adversarial inputs. Test custom expressions on representative logs. [Repeated matches](https://docs.rs/regex/latest/regex/#iterating-over-matches) can be expensive.
 

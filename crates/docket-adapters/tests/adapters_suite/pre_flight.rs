@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use docket_adapters::{
-    ClaudeAdapter, CompiledPolicyRules, OpenCodeAdapter, PluginAdapter, PolicySessionTarget,
-    SourceAdapter, T3Adapter, infer_repo_id_from_cwd, normalize_repo_id,
+use docket_adapters::{ClaudeAdapter, OpenCodeAdapter, T3Adapter};
+use docket_pipeline::{
+    CompiledPolicyRules, PluginAdapter, PolicySessionTarget, SourceAdapter, infer_repo_id_from_cwd,
+    normalize_repo_id,
 };
 use docket_spec::{ArchivePolicy, DataRights, Sensitivity, strip_verbatim_disk};
 use rusqlite::Connection;
@@ -90,7 +91,7 @@ fn git_origin_resolves_standard_worktree_submodule_and_rejects_symlinks() -> Tes
     ] {
         fs::write(unc_wt.join(".git"), bad_gitdir)?;
         assert_eq!(infer_repo_id_from_cwd(&unc_wt), None);
-        assert!(docket_adapters::inspect_cwd_origins(&unc_wt).rejected);
+        assert!(docket_pipeline::inspect_cwd_origins(&unc_wt).rejected);
     }
 
     let sub_root = tmp.path().join("super/submod");
@@ -110,7 +111,7 @@ fn git_origin_resolves_standard_worktree_submodule_and_rejects_symlinks() -> Tes
     assert_eq!(infer_repo_id_from_cwd(Path::new("relative/path")), None);
     assert_eq!(infer_repo_id_from_cwd(Path::new(".")), None);
     assert_eq!(
-        docket_adapters::collect_repo_ids_for_cwd(Path::new(".")),
+        docket_pipeline::collect_repo_ids_for_cwd(Path::new(".")),
         Vec::<String>::new()
     );
 
@@ -505,7 +506,7 @@ fn opencode_large_live_wal_uses_mvcc_without_copy() -> TestResult {
     let default_adapter = OpenCodeAdapter::new(wal_oc);
     assert_eq!(
         default_adapter.backup_max_bytes(),
-        docket_adapters::DEFAULT_BACKUP_MAX_BYTES
+        docket_pipeline::DEFAULT_BACKUP_MAX_BYTES
     );
     let mvcc_adapter = default_adapter.with_backup_max_bytes(1);
     assert_eq!(mvcc_adapter.discover()?.len(), 1);
@@ -780,7 +781,7 @@ data_rights = "client_nda"
         );
 
         symlink(&decoy_git, bad_git_in_own.join(".git"))?;
-        assert!(docket_adapters::inspect_cwd_origins(&bad_git_in_own).rejected);
+        assert!(docket_pipeline::inspect_cwd_origins(&bad_git_in_own).rejected);
         assert_eq!(
             compiled
                 .resolve_for_sessions(
@@ -926,7 +927,7 @@ data_rights = "client_nda"
         let dir = tmp.path().join(label.replace(' ', "-"));
         fs::create_dir_all(dir.join(".git"))?;
         fs::write(dir.join(".git/config"), cfg)?;
-        let scan = docket_adapters::inspect_cwd_origins(&dir);
+        let scan = docket_pipeline::inspect_cwd_origins(&dir);
         if expect_rejected {
             assert!(scan.rejected, "expected rejected=true for: {label}");
         } else {
@@ -946,7 +947,7 @@ data_rights = "client_nda"
         "[remote \"origin\"]\n\turl = https://github.com/loutab4k/own.git\n",
     )?;
     fs::write(wt_cfg_dir.join(".git/config.worktree"), "[core]\n")?;
-    assert!(docket_adapters::inspect_cwd_origins(&wt_cfg_dir).rejected);
+    assert!(docket_pipeline::inspect_cwd_origins(&wt_cfg_dir).rejected);
 
     let deny_subgroup = ArchivePolicy::parse_toml(
         "[[repo_rules]]\npattern = \"gitlab.com/bikspliff/*\"\ndata_rights = \"client_nda\"\n",
@@ -973,7 +974,7 @@ data_rights = "client_nda"
         .ok_or("expected compile error")?
         .to_string();
     assert!(!err.contains("TopSecret"), "{err}");
-    assert!(docket_adapters::inspect_cwd_origins(Path::new("relative")).rejected);
+    assert!(docket_pipeline::inspect_cwd_origins(Path::new("relative")).rejected);
     Ok(())
 }
 
@@ -1036,7 +1037,7 @@ fn windows_path_allowlist_codex_unc_and_plugin_id_hardening() -> TestResult {
             .err()
             .ok_or("expected UNC rollout refusal")?;
         assert!(
-            matches!(err, docket_adapters::AdapterError::SourceIo(_))
+            matches!(err, docket_pipeline::AdapterError::SourceIo(_))
                 && err.to_string().contains("refusing non-local"),
             "expected explicit non-local refusal for {id}, got: {err}"
         );
@@ -1071,7 +1072,7 @@ fn windows_path_allowlist_codex_unc_and_plugin_id_hardening() -> TestResult {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn unsupported_plugin_paths_are_refused_before_resolution() -> TestResult {
-    use docket_adapters::{AdapterError, PluginSandboxConfig};
+    use docket_pipeline::{AdapterError, PluginSandboxConfig};
     for path in [
         r"\\example.invalid\share\adapter.exe",
         r"\\.\NUL",

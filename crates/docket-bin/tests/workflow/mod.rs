@@ -652,3 +652,106 @@ fn doctor_reports_archive_classification_and_preserves_legacy_json_contract() ->
     assert!(!text.contains("SUPER_SECRET_CLIENT_TITLE_MARKER"));
     Ok(())
 }
+
+#[test]
+fn status_json_fails_on_corrupt_vault_meta_but_allows_uninitialized() -> TestResult {
+    let cli = CliFixture::new()?;
+    cli.run(&["init"], 0)?;
+    let meta_path = cli.path("home/vault/vault.meta.json");
+
+    // Missing vault.meta.json keeps soft uninitialized status with null metadata.
+    fs::remove_file(&meta_path)?;
+    let uninit = cli.json(&["status"])?;
+    assert!(uninit["vault_meta"].is_null());
+
+    // Corrupt vault.meta.json must fail instead of masking corruption behind null.
+    fs::write(&meta_path, "{corrupt json")?;
+    let err = cli.run(&["--json", "status"], 1)?;
+    assert!(
+        err.to_ascii_lowercase().contains("vault"),
+        "expected vault metadata error, got: {err}"
+    );
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> TestResult {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_detects_linked_codex_update_when_t3_updated_at_is_unchanged() -> TestResult {
+    let cli = CliFixture::new()?;
+    let inputs = cli.path("inputs");
+    copy_dir_recursive(
+        &workspace_root().join("fixtures/t3-codex-basic/inputs"),
+        &inputs,
+    )?;
+
+    // Swap compressed rollout for plain JSONL so the test needs no external zstd binary.
+    let archived = inputs.join("codex/archived_sessions");
+    let stem = "rollout-2026-12-03T08-54-52-00000000-0000-4000-8000-000000000001";
+    fs::remove_file(archived.join(format!("{stem}.jsonl.zst")))?;
+    let rollout = archived.join(format!("{stem}.jsonl"));
+    let first_line = serde_json::json!({
+        "timestamp": "2026-12-03T08:55:00Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Initial Codex child message"}]
+        }
+    });
+    fs::write(&rollout, format!("{first_line}\n"))?;
+
+    let t3_db = inputs
+        .join("t3/statev2.sqlite")
+        .to_string_lossy()
+        .into_owned();
+    let codex_dir = inputs.join("codex").to_string_lossy().into_owned();
+    let sync_args = [
+        "sync",
+        "--source",
+        "t3",
+        "--t3-db",
+        &t3_db,
+        "--codex-dir",
+        &codex_dir,
+    ];
+
+    let first = cli.json(&sync_args)?;
+    assert_eq!(first["collected"], 1, "{first}");
+    assert_eq!(cli.json(&["status"])?["total_revisions"], 1);
+
+    // Unchanged second run skips via payload equality.
+    let second = cli.json(&sync_args)?;
+    assert_eq!(second["collected"], 0, "{second}");
+    assert_eq!(second["skipped"], 1, "{second}");
+    assert_eq!(cli.json(&["status"])?["total_revisions"], 1);
+
+    // Mutate only the linked Codex rollout while leaving T3 updated_at untouched.
+    let second_line = serde_json::json!({
+        "timestamp": "2026-12-03T08:56:00Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Updated Codex child message"}]
+        }
+    });
+    fs::write(&rollout, format!("{first_line}\n{second_line}\n"))?;
+
+    let third = cli.json(&sync_args)?;
+    assert_eq!(third["collected"], 1, "{third}");
+    assert_eq!(cli.json(&["status"])?["total_revisions"], 2);
+    Ok(())
+}

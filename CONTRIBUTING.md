@@ -53,7 +53,7 @@ Always test manually against a fresh temporary `DOCKET_HOME` and synthetic input
 | **File size cap** | Keep every Rust source file under `crates/*/src/` at `<= 1000` lines (enforced by CI hygiene). Split modules cleanly along responsibilities. |
 | **Purposeful comments only** | Concise `///` doc comments on public items and brief `//` comments explaining non-obvious security invariants or design constraints are welcome; omit filler or line-by-line narration. |
 | **Deterministic tests** | Cover failure paths cleanly without flaky timing assumptions or real user state. Assemble synthetic secret patterns with `concat!` so CI hygiene and static secret scanners stay clean. |
-| **Raw-custody isolation** | Keep raw key operations behind `docket-vault`'s non-default `raw-custody` feature. Only `docket-bin` enables it; agent-facing crates use `SanitizedVaultReader`. |
+| **Raw-custody isolation** | Keep raw key operations in the dedicated [`docket-vault-raw`](crates/docket-vault-raw/Cargo.toml) crate. Only `docket-bin` depends on it; `docket-vault`, `docket-daemon`, and agent-facing crates use `SanitizedVaultReader`. |
 
 ---
 
@@ -63,15 +63,13 @@ Run [`./scripts/check`](scripts/check) from the repository root before a pull re
 
 For deep local assurance, `./scripts/check --deep` adds available checks such as mutation testing, coverage and a container smoke test. Review the script before running it. Some steps need network access and a local container engine.
 
-To reproduce the core Rust steps individually, use the commands below. The second Clippy and test passes explicitly exercise `docket-vault` with `raw-custody`.
+To reproduce the core Rust steps individually, use the commands below. Workspace checks and tests cover `docket-vault-raw` directly alongside all other crates.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
 cargo run --locked -p docket-spec --bin emit-schemas -- --check
 cargo test --locked --workspace
-cargo test --locked -p docket-vault --features raw-custody
 cargo test --locked --workspace --doc
 ```
 
@@ -130,16 +128,16 @@ cargo run --locked -p docket-spec --bin emit-schemas
 
 ## Verify release isolation
 
-Check that none of the four non-raw crates depend on `raw-custody`, and that `docket-daemon` never pulls in cloud or SSH transport crates (every invocation must print a non-empty tree with zero forbidden matches):
+Check that none of the five non-raw crates depend on `docket-vault-raw` (or legacy `raw-custody`), and that `docket-daemon` never pulls in cloud or SSH transport crates (every invocation must print a non-empty tree with zero forbidden matches):
 
 ```bash
 (
   set -euo pipefail
-  for package in docket-gateway docket-export docket-improve docket-daemon; do
+  for package in docket-vault docket-gateway docket-export docket-improve docket-daemon; do
     echo "Checking $package"
     cargo tree --locked -p "$package" -e features -f '{p} {f}' |
       awk -v package="$package" '
-        /raw-custody/ { print; bad = 1 }
+        /docket-vault-raw|raw-custody/ { print; bad = 1 }
         package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
         END { exit bad || !NR }
       '
@@ -148,7 +146,7 @@ Check that none of the four non-raw crates depend on `raw-custody`, and that `do
 ```
 
 > [!IMPORTANT]
-> **Build `docket-bin` and `docket-daemon` in separate Cargo invocations.** A combined workspace or multi-package release build can unify `docket-vault` features and link `raw-custody` into `docketd`. Workspace checks and tests are fine for development, but their build artifacts are unsuitable for distribution. Keep this separation in [`.github/workflows/release.yml`](.github/workflows/release.yml) and any downstream packaging.
+> **Raw custody is isolated structurally via `docket-vault-raw`, and release packaging keeps separate `docket-bin` and `docket-daemon` builds as defense in depth.** Only `docket-bin` depends on `docket-vault-raw`, so Cargo feature unification cannot link raw-key code into `docketd`. Release workflows ([`.github/workflows/release.yml`](.github/workflows/release.yml)) still build each binary separately and run unstripped symbol checks.
 
 ```sh
 cargo build --release --locked -p docket-bin
@@ -166,7 +164,7 @@ Then run the [`nm -C` and `strings` checks](SECURITY.md#release-isolation) on th
 - [ ] Run `./scripts/check` and record any skipped checks. Include the documentation tests when changing commands, examples or the bundled guide.
 - [ ] Run `cargo kani -p docket-spec` and/or `cargo mutants -p docket-spec -p docket-redact -p docket-gateway` when modifying policy, state transitions, redaction, or gateway code.
 - [ ] Verify `0 unsafe`, `0 #[allow]`/`#[expect]`, `0` `.unwrap()`/`.expect()`/`panic!`/`dbg!`, and `<= 1000` LOC per source file under `crates/*/src/`.
-- [ ] Verify all four non-raw dependency trees and inspect the separately built unstripped `docketd` binary.
+- [ ] Verify all five non-raw dependency trees (`docket-vault`, `docket-gateway`, `docket-export`, `docket-improve`, `docket-daemon`) and inspect the unstripped `docketd` binary.
 - [ ] Confirm fixtures, tests, and diagnostics contain only synthetic, non-identifying data (assemble synthetic token patterns with `concat!`).
 - [ ] Update affected docs, JSON schemas, and [`CHANGELOG.md`](CHANGELOG.md).
 - [ ] Call out compatibility, migration, key-custody, or [data-rights](docs/privacy-and-data-rights.md) impacts.

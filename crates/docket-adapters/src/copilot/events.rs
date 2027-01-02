@@ -4,8 +4,10 @@ use std::path::Path;
 use docket_spec::{Actor, CheckBasis, EventType, HexDigest64};
 use serde_json::{Map, Value, json};
 
-use crate::jsonl_stream::{event_memory_bytes, load_jsonl_stream, scan_jsonl_stream};
-use crate::{AdapterError, RawAdapterEvent, RawArtifactData, RolloutLimits, numeric_exit_code};
+use docket_pipeline::jsonl_stream::{event_memory_bytes, load_jsonl_stream, scan_jsonl_stream};
+use docket_pipeline::{
+    AdapterError, RawAdapterEvent, RawArtifactData, RolloutLimits, numeric_exit_code,
+};
 
 const AUX_ENTRY_OVERHEAD: usize = 32;
 
@@ -410,7 +412,7 @@ impl ParserState {
         let kind = non_empty_str(record, "type").unwrap_or("");
         let event_id = non_empty_str(record, "id")
             .map_or_else(|| format!("line-{line_number}"), str::to_owned);
-        let duplicate = !crate::unique_keys::unambiguous(line);
+        let duplicate = !docket_pipeline::unique_keys::unambiguous(line);
 
         match kind {
             "session.start" => record_session_start(data, &ts, &mut self.meta),

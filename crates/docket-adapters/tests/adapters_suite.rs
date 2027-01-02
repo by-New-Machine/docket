@@ -3,10 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use docket_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, OpenCodeAdapter, PluginAdapter, RawAdapterEvent,
-    RawArtifactPayload, SourceAdapter, SourceSession, StageOptions, StagedCase, T3Adapter,
-    link_sessions, make_case_id, normalize_repo_id, stage_case, with_readonly_sqlite_snapshot,
+use docket_adapters::{ClaudeAdapter, CodexAdapter, OpenCodeAdapter, T3Adapter};
+use docket_pipeline::{
+    AdapterError, PluginAdapter, RawAdapterEvent, RawArtifactPayload, SourceAdapter, SourceSession,
+    StageOptions, StagedCase, link_sessions, make_case_id, normalize_repo_id, stage_case,
+    with_readonly_sqlite_snapshot,
 };
 use proptest::prelude::*;
 use rusqlite::Connection;
@@ -52,10 +53,10 @@ fn assert_portable_manifest(staged: &StagedCase, fixture: &std::path::Path) -> T
     assert_eq!(portable.files_sha256.len(), portable.files_blake3.len());
     for (name, digest) in &portable.files_sha256 {
         let bytes = fs::read(staged.stage_dir.join(name.as_str()))?;
-        assert_eq!(&docket_adapters::hash::sha256_digest(&bytes)?, digest);
+        assert_eq!(&docket_pipeline::hash::sha256_digest(&bytes)?, digest);
         assert_eq!(
             portable.files_blake3.get(name),
-            Some(&docket_adapters::hash::blake3_digest(&bytes)?)
+            Some(&docket_pipeline::hash::blake3_digest(&bytes)?)
         );
     }
     let canonical_fixture = docket_spec::strip_verbatim_disk(fs::canonicalize(fixture)?);
@@ -233,7 +234,7 @@ fn readonly_sqlite_snapshot_preserves_wal_and_creates_no_sidecars_on_idle_db() -
 
     let live_val: String = with_readonly_sqlite_snapshot(&db_path, 64 * 1024 * 1024, |c| {
         c.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))
-            .map_err(|e| docket_adapters::AdapterError::SourceIo(e.to_string()))
+            .map_err(|e| docket_pipeline::AdapterError::SourceIo(e.to_string()))
     })?;
     assert_eq!(live_val, "committed_live");
     drop(live_conn);
@@ -242,7 +243,7 @@ fn readonly_sqlite_snapshot_preserves_wal_and_creates_no_sidecars_on_idle_db() -
     assert!(!shm.exists());
     let idle_val: String = with_readonly_sqlite_snapshot(&db_path, 64 * 1024 * 1024, |c| {
         c.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))
-            .map_err(|e| docket_adapters::AdapterError::SourceIo(e.to_string()))
+            .map_err(|e| docket_pipeline::AdapterError::SourceIo(e.to_string()))
     })?;
     assert_eq!(idle_val, "committed_live");
     assert!(!shm.exists());
@@ -366,7 +367,7 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
             storage_kind: "sqlite_export".to_owned(),
             source_path: PathBuf::from("/tmp/none"),
             raw_filename: SafeFilename::parse("t3_utf8.json")?,
-            raw_data: docket_adapters::RawArtifactData::Single(bytes::Bytes::from_static(b"{}")),
+            raw_data: docket_pipeline::RawArtifactData::Single(bytes::Bytes::from_static(b"{}")),
             raw_sha256: HexDigest64::parse("sha256", "a".repeat(64))?,
         },
         extra_raw_artifacts: Vec::new(),
@@ -383,7 +384,7 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
     live_conn.execute("INSERT INTO items VALUES (1, 'live_wal_ok')", [])?;
     let val: String = with_readonly_sqlite_snapshot(&db_path, 1, |c| {
         c.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))
-            .map_err(|e| docket_adapters::AdapterError::SourceIo(e.to_string()))
+            .map_err(|e| docket_pipeline::AdapterError::SourceIo(e.to_string()))
     })?;
     assert_eq!(val, "live_wal_ok");
     drop(live_conn);
@@ -391,7 +392,7 @@ fn make_case_id_handles_utf8_created_at_and_large_db_live_wal_and_plugin_hardeni
     fs::write(tmp.path().join("big.sqlite-wal"), b"uncheckpointed")?;
     let idle_with_wal: Result<String, _> = with_readonly_sqlite_snapshot(&db_path, 1, |c| {
         c.query_row("SELECT val FROM items WHERE id = 1", [], |r| r.get(0))
-            .map_err(|e| docket_adapters::AdapterError::SourceIo(e.to_string()))
+            .map_err(|e| docket_pipeline::AdapterError::SourceIo(e.to_string()))
     });
     assert!(idle_with_wal.is_err());
 
@@ -431,13 +432,13 @@ fn live_wal_large_db_snapshot_is_isolated_and_packager_refuses_existing_stage_di
         with_readonly_sqlite_snapshot(&db_path, 1, |conn| {
             let v1: String = conn
                 .query_row("SELECT v FROM kv WHERE k = 1", [], |r| r.get(0))
-                .map_err(|e| docket_adapters::AdapterError::SourceIo(e.to_string()))?;
+                .map_err(|e| docket_pipeline::AdapterError::SourceIo(e.to_string()))?;
             writer
                 .execute("UPDATE kv SET v = 'v2' WHERE k = 1", [])
-                .map_err(|e| docket_adapters::AdapterError::SourceIo(e.to_string()))?;
+                .map_err(|e| docket_pipeline::AdapterError::SourceIo(e.to_string()))?;
             let v2: String = conn
                 .query_row("SELECT v FROM kv WHERE k = 1", [], |r| r.get(0))
-                .map_err(|e| docket_adapters::AdapterError::SourceIo(e.to_string()))?;
+                .map_err(|e| docket_pipeline::AdapterError::SourceIo(e.to_string()))?;
             Ok((v1, v2))
         })?;
     assert_eq!(first_val, "v1");
@@ -446,7 +447,7 @@ fn live_wal_large_db_snapshot_is_isolated_and_packager_refuses_existing_stage_di
 
     let idle_val: String = with_readonly_sqlite_snapshot(&db_path, 1, |conn| {
         conn.query_row("SELECT v FROM kv WHERE k = 1", [], |r| r.get(0))
-            .map_err(|e| docket_adapters::AdapterError::SourceIo(e.to_string()))
+            .map_err(|e| docket_pipeline::AdapterError::SourceIo(e.to_string()))
     })?;
     assert_eq!(idle_val, "v2");
 
@@ -513,8 +514,8 @@ fn sample_session() -> Result<SourceSession, docket_spec::SpecError> {
             storage_kind: "file".into(),
             source_path: PathBuf::from("sample.json"),
             raw_filename: SafeFilename::parse("sample.json")?,
-            raw_data: docket_adapters::RawArtifactData::Single(bytes::Bytes::from_static(b"{}")),
-            raw_sha256: docket_adapters::hash::sha256_digest(b"{}")?,
+            raw_data: docket_pipeline::RawArtifactData::Single(bytes::Bytes::from_static(b"{}")),
+            raw_sha256: docket_pipeline::hash::sha256_digest(b"{}")?,
         },
         extra_raw_artifacts: Vec::new(),
         events: Vec::new(),
@@ -770,7 +771,7 @@ fn metadata_is_redacted_before_distillation_and_publication() -> TestResult {
 fn oversized_raw_data_is_refused_before_staging() -> TestResult {
     let mut sample = sample_session()?;
     sample.raw_artifact.raw_data =
-        docket_adapters::RawArtifactData::Single(bytes::Bytes::from(vec![
+        docket_pipeline::RawArtifactData::Single(bytes::Bytes::from(vec![
             0;
             128 * 1024 * 1024 + 1
         ]));
@@ -796,8 +797,8 @@ fn chunked_raw_artifact_stages_as_ordered_parts_and_validates_bounds() -> TestRe
     let part2 = bytes::Bytes::from_static(b"chunk-two");
     let full = [part1.as_ref(), part2.as_ref()].concat();
     sample.raw_artifact.raw_data =
-        docket_adapters::RawArtifactData::Chunked(vec![part1.clone(), part2.clone()]);
-    sample.raw_artifact.raw_sha256 = docket_adapters::hash::sha256_digest(&full)?;
+        docket_pipeline::RawArtifactData::Chunked(vec![part1.clone(), part2.clone()]);
+    sample.raw_artifact.raw_sha256 = docket_pipeline::hash::sha256_digest(&full)?;
     let linked = link_sessions(sample, vec![], LinkConfidence::Exact)?;
     let tmp = TempDir::new()?;
     let staged = stage_case(
@@ -809,7 +810,7 @@ fn chunked_raw_artifact_stages_as_ordered_parts_and_validates_bounds() -> TestRe
     assert_eq!(staged.manifest.artifacts()[0].size_bytes, full.len() as u64);
     assert_eq!(
         staged.manifest.artifacts()[0].raw_sha256,
-        docket_adapters::hash::sha256_digest(&full)?
+        docket_pipeline::hash::sha256_digest(&full)?
     );
     assert_eq!(
         fs::read(staged.stage_dir.join("raw/sample.json.part-0001"))?,
@@ -823,7 +824,7 @@ fn chunked_raw_artifact_stages_as_ordered_parts_and_validates_bounds() -> TestRe
 
     let mut empty_chunk = sample_session()?;
     empty_chunk.raw_artifact.raw_data =
-        docket_adapters::RawArtifactData::Chunked(vec![bytes::Bytes::new()]);
+        docket_pipeline::RawArtifactData::Chunked(vec![bytes::Bytes::new()]);
     let empty_linked = link_sessions(empty_chunk, vec![], LinkConfidence::Exact)?;
     assert!(matches!(
         stage_case(
@@ -856,7 +857,7 @@ fn chunked_raw_artifact_stages_as_ordered_parts_and_validates_bounds() -> TestRe
     chunked_dup.raw_artifact.artifact_id = "demo:sample-2".into();
     chunked_dup.raw_artifact.raw_filename = SafeFilename::parse("SAMPLE.json")?;
     chunked_dup.raw_artifact.raw_data =
-        docket_adapters::RawArtifactData::Chunked(vec![part1, part2]);
+        docket_pipeline::RawArtifactData::Chunked(vec![part1, part2]);
     let dup_linked = link_sessions(single_session, vec![chunked_dup], LinkConfidence::Exact)?;
     assert!(matches!(
         stage_case(
@@ -870,7 +871,7 @@ fn chunked_raw_artifact_stages_as_ordered_parts_and_validates_bounds() -> TestRe
 
     // Individual chunk > 128 MiB is rejected as OversizedRecord.
     let mut huge_chunk = sample_session()?;
-    huge_chunk.raw_artifact.raw_data = docket_adapters::RawArtifactData::Chunked(vec![
+    huge_chunk.raw_artifact.raw_data = docket_pipeline::RawArtifactData::Chunked(vec![
         bytes::Bytes::from(vec![0; 128 * 1024 * 1024 + 1]),
     ]);
     let huge_linked = link_sessions(huge_chunk, vec![], LinkConfidence::Exact)?;
@@ -908,7 +909,8 @@ fn published_directories_and_files_are_private() -> TestResult {
         assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
     }
     for file in staged
-        .files_content
+        .manifest
+        .files_blake3()
         .keys()
         .map(docket_spec::SafeRelPath::as_str)
         .chain(["manifest.json"])

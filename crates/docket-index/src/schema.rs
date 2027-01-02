@@ -107,14 +107,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     tokenize='unicode61'
 );
 
-CREATE TABLE IF NOT EXISTS patterns (
-    pattern_id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
 CREATE INDEX IF NOT EXISTS idx_artifacts_case_rev ON artifacts(case_id, revision);
 CREATE INDEX IF NOT EXISTS idx_case_error_tags_case ON case_error_tags(case_id);
 CREATE INDEX IF NOT EXISTS idx_cases_updated ON cases(updated_at DESC);

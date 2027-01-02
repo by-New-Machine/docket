@@ -2,9 +2,9 @@ use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
-use docket_adapters::{
-    AdapterError, ClaudeAdapter, CodexAdapter, OpenCodeAdapter, SourceAdapter, T3Adapter,
-};
+use docket_adapters::{ClaudeAdapter, CodexAdapter, OpenCodeAdapter, T3Adapter};
+use docket_pipeline::AdapterError;
+use docket_pipeline::SourceAdapter;
 use docket_spec::EventType;
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -149,7 +149,7 @@ fn codex_probes_numeric_versions_and_preserves_compressed_rollouts() -> TestResu
     );
     assert_eq!(
         session.raw_artifact.raw_sha256,
-        docket_adapters::hash::sha256_digest(&compressed)?
+        docket_pipeline::hash::sha256_digest(&compressed)?
     );
     write_codex_db(&tmp.path().join("state_10.sqlite"), &path)?;
     fs::write(&version, b"superseded")?;
@@ -189,15 +189,15 @@ fn codex_rejects_malformed_interior_records_and_enforces_streaming_and_chunking_
     assert!(!big.raw_artifact.raw_data.is_chunked());
     assert_eq!(
         big.raw_artifact.raw_sha256,
-        docket_adapters::hash::sha256_digest(&fs::read(&path)?)?
+        docket_pipeline::hash::sha256_digest(&fs::read(&path)?)?
     );
 
     // Enforcing stream, line, extracted-content, and raw limits via RolloutLimits.
     let stream_capped = adapter
         .clone()
-        .with_rollout_limits(docket_adapters::RolloutLimits {
+        .with_rollout_limits(docket_pipeline::RolloutLimits {
             max_stream_bytes: 64 * 1024,
-            ..docket_adapters::RolloutLimits::default()
+            ..docket_pipeline::RolloutLimits::default()
         });
     assert!(matches!(
         stream_capped.load_session("test"),
@@ -213,7 +213,7 @@ fn codex_rejects_malformed_interior_records_and_enforces_streaming_and_chunking_
 
     // Chunked raw artifact: file > single_object_bytes splits cleanly into deterministic chunks with whole-file SHA-256.
     let chunked_adapter = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
-        docket_adapters::RolloutLimits {
+        docket_pipeline::RolloutLimits {
             single_object_bytes: 64,
             chunk_bytes: 50,
             max_raw_bytes: 1024,
@@ -235,14 +235,14 @@ fn codex_rejects_malformed_interior_records_and_enforces_streaming_and_chunking_
     assert_eq!(chunked.raw_artifact.total_bytes(), body.len() as u64);
     assert_eq!(
         chunked.raw_artifact.raw_sha256,
-        docket_adapters::hash::sha256_digest(body.as_bytes())?
+        docket_pipeline::hash::sha256_digest(body.as_bytes())?
     );
 
     // Per-line cap rejects a single oversized line without newline.
     let line_capped = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
-        docket_adapters::RolloutLimits {
+        docket_pipeline::RolloutLimits {
             max_line_bytes: 32,
-            ..docket_adapters::RolloutLimits::default()
+            ..docket_pipeline::RolloutLimits::default()
         },
     );
     assert!(matches!(
@@ -252,9 +252,9 @@ fn codex_rejects_malformed_interior_records_and_enforces_streaming_and_chunking_
 
     // Extracted events cap rejects dense event streams cleanly.
     let extracted_capped = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
-        docket_adapters::RolloutLimits {
+        docket_pipeline::RolloutLimits {
             max_extracted_events_bytes: 4,
-            ..docket_adapters::RolloutLimits::default()
+            ..docket_pipeline::RolloutLimits::default()
         },
     );
     assert!(matches!(
@@ -264,9 +264,9 @@ fn codex_rejects_malformed_interior_records_and_enforces_streaming_and_chunking_
 
     // Raw file cap rejects files larger than max_raw_bytes immediately.
     let raw_capped = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
-        docket_adapters::RolloutLimits {
+        docket_pipeline::RolloutLimits {
             max_raw_bytes: 32,
-            ..docket_adapters::RolloutLimits::default()
+            ..docket_pipeline::RolloutLimits::default()
         },
     );
     assert!(matches!(
@@ -288,10 +288,10 @@ fn codex_bounds_extracted_metadata_chunk_edges_and_long_rollout_filenames() -> T
 
     // Exact boundary: file == single_object_bytes stays Single, and exact multiple of chunk_bytes splits cleanly without empty trailing chunk.
     let exact_single = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
-        docket_adapters::RolloutLimits {
+        docket_pipeline::RolloutLimits {
             single_object_bytes: body.len() as u64,
             chunk_bytes: 50,
-            ..docket_adapters::RolloutLimits::default()
+            ..docket_pipeline::RolloutLimits::default()
         },
     );
     assert!(
@@ -304,10 +304,10 @@ fn codex_bounds_extracted_metadata_chunk_edges_and_long_rollout_filenames() -> T
 
     let half = body.len() / 2;
     let exact_two_chunks = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
-        docket_adapters::RolloutLimits {
+        docket_pipeline::RolloutLimits {
             single_object_bytes: half as u64,
             chunk_bytes: half,
-            ..docket_adapters::RolloutLimits::default()
+            ..docket_pipeline::RolloutLimits::default()
         },
     );
     let split = exact_two_chunks.load_session("test")?;
@@ -323,9 +323,9 @@ fn codex_bounds_extracted_metadata_chunk_edges_and_long_rollout_filenames() -> T
     fs::write(&call_path, format!("{call_line}\n"))?;
     write_codex_db(&tmp.path().join("state_7.sqlite"), &call_path)?;
     let meta_capped = CodexAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(
-        docket_adapters::RolloutLimits {
+        docket_pipeline::RolloutLimits {
             max_extracted_events_bytes: 1024,
-            ..docket_adapters::RolloutLimits::default()
+            ..docket_pipeline::RolloutLimits::default()
         },
     );
     assert!(matches!(

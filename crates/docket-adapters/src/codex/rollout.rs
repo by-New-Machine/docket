@@ -13,42 +13,10 @@ use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{
-    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_EXTRACTED_EVENTS_BYTES,
-    DEFAULT_MAX_RAW_ARTIFACT_BYTES, DEFAULT_MAX_ROLLOUT_STREAM_BYTES, RAW_ARTIFACT_CHUNK_BYTES,
-    RawAdapterEvent, RawArtifactData, is_zstd_window_too_large, numeric_exit_code,
-    open_regular_source_file,
+use docket_pipeline::{
+    AdapterError, DEFAULT_MAX_DECOMPRESSED_BYTES, RawAdapterEvent, RawArtifactData, RolloutLimits,
+    is_zstd_window_too_large, numeric_exit_code, open_regular_source_file,
 };
-
-/// Bounded memory and size limits for reading and streaming Codex rollout files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RolloutLimits {
-    /// Files up to this raw size stay a single CAS object; larger files split into chunks.
-    pub single_object_bytes: u64,
-    /// Size of each chunk when splitting raw files larger than `single_object_bytes`.
-    pub chunk_bytes: usize,
-    /// Maximum total raw rollout file size accepted (compressed size for `.jsonl.zst`).
-    pub max_raw_bytes: u64,
-    /// Maximum total decompressed JSONL bytes streamed while extracting events.
-    pub max_stream_bytes: u64,
-    /// Maximum size of a single JSONL line before rejecting without allocating unbounded memory.
-    pub max_line_bytes: usize,
-    /// Maximum cumulative extracted event memory (structs, metadata, content, reasoning, call spans) retained per session.
-    pub max_extracted_events_bytes: u64,
-}
-
-impl Default for RolloutLimits {
-    fn default() -> Self {
-        Self {
-            single_object_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
-            chunk_bytes: RAW_ARTIFACT_CHUNK_BYTES,
-            max_raw_bytes: DEFAULT_MAX_RAW_ARTIFACT_BYTES,
-            max_stream_bytes: DEFAULT_MAX_ROLLOUT_STREAM_BYTES,
-            max_line_bytes: usize::try_from(DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap_or(usize::MAX),
-            max_extracted_events_bytes: DEFAULT_MAX_EXTRACTED_EVENTS_BYTES,
-        }
-    }
-}
 
 struct Capture {
     file: File,
@@ -410,7 +378,7 @@ fn parse_events(
                         .filter(|s| !s.is_empty())
                         .map(PathBuf::from);
                 }
-                let duplicate = !crate::unique_keys::unambiguous(&line);
+                let duplicate = !docket_pipeline::unique_keys::unambiguous(&line);
                 if duplicate && serde_json::from_slice::<RecordIdentity>(&line).is_err() {
                     ambiguous_identity = true;
                 }

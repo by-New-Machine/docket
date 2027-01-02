@@ -23,4 +23,4 @@ Execute the rename in phases. Ship the user-facing layer first (`docket`/`docket
 - Package names stay `tv-*` temporarily until Phase 3 (`docket-bin`, `docket-daemon`, `docket-vault`, etc.).
 
 Enforced by: crates/docket-bin/tests/workflow/mod.rs, crates/docket-daemon/tests/cases/cli.rs, crates/docket-bin/tests/sources/mod.rs
-Code: crates/docket-bin/src/paths.rs, crates/docket-daemon/src/config.rs, crates/docket-adapters/src/plugin/sandbox/snapshot.rs
+Code: crates/docket-bin/src/paths.rs, crates/docket-daemon/src/config.rs, crates/docket-pipeline/src/plugin/sandbox/snapshot.rs

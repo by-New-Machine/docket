@@ -2,16 +2,18 @@ use std::collections::BTreeSet;
 
 use chrono::{SecondsFormat, Utc};
 use clap::Args;
-use docket_adapters::hash::sha256_digest;
 use docket_adapters::{
-    AcpAdapter, AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter,
-    GeminiCliAdapter, GrokAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, PolicySessionTarget,
-    SourceAdapter, StageOptions, T3Adapter, ZedAdapter, find_heuristic_codex_match, link_sessions,
-    stage_case,
+    AcpAdapter, AgyAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter, GeminiCliAdapter,
+    GrokAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, T3Adapter, ZedAdapter,
 };
 use docket_index::{
     DEFAULT_CACHE_MAX_BYTES, DistilledRevisionWrite, IndexReader, IndexedEventInput,
     MAX_INDEXED_EVENTS_PER_CASE, SecureCache, SqliteIndex,
+};
+use docket_pipeline::hash::sha256_digest;
+use docket_pipeline::{
+    AdapterError, PolicySessionTarget, SourceAdapter, StageOptions, find_heuristic_codex_match,
+    link_sessions, stage_case,
 };
 use docket_spec::{ArchivePolicy, LinkConfidence, RevisionNumber};
 use serde_json::json;
@@ -156,7 +158,7 @@ fn select_source(args: &CollectArgs) -> Result<SelectedSource<'_>, (u8, String)>
 fn resolve_linked_case(
     paths: &VaultPaths,
     args: &CollectArgs,
-) -> Result<docket_adapters::LinkedCase, (u8, String)> {
+) -> Result<docket_pipeline::LinkedCase, (u8, String)> {
     let inputs = &args.inputs;
     let (source, id): (Box<dyn SourceAdapter>, &str) = match select_source(args)? {
         SelectedSource::T3(id) => (Box::new(T3Adapter::new(inputs.t3_db())), id),
@@ -288,7 +290,7 @@ pub(super) fn load_linked_case(
     inputs: &SourcePaths,
     heuristic_link: bool,
     skip_malformed_linked: bool,
-) -> Result<docket_adapters::LinkedCase, LoadCaseError> {
+) -> Result<docket_pipeline::LinkedCase, LoadCaseError> {
     let session = source.load_session(id).map_err(|err| match err {
         AdapterError::MalformedRecord(_) => LoadCaseError::Skippable("malformed source record"),
         AdapterError::OversizedRecord(_) => {
@@ -347,7 +349,7 @@ pub(super) fn load_linked_case(
 }
 
 fn load_effective_repo_policy(
-    linked: &docket_adapters::LinkedCase,
+    linked: &docket_pipeline::LinkedCase,
 ) -> Result<Option<ArchivePolicy>, String> {
     let mut seen_cwds = BTreeSet::new();
     let mut found = Vec::new();
@@ -381,10 +383,10 @@ pub(super) async fn cmd_collect(
 pub(super) fn collect_linked(
     paths: &VaultPaths,
     index: &SqliteIndex,
-    linked: &docket_adapters::LinkedCase,
+    linked: &docket_pipeline::LinkedCase,
     rights: Option<CliDataRights>,
     sensitivity: Option<CliSensitivity>,
-) -> Result<(docket_adapters::StagedCase, docket_spec::Classification), CollectError> {
+) -> Result<(docket_pipeline::StagedCase, docket_spec::Classification), CollectError> {
     let user_policy = match paths
         .load_validated_policy()
         .map_err(|e| CollectError::Command(2, e))?
@@ -479,8 +481,8 @@ pub(super) fn collect_linked(
 
 fn record_staged(
     index: &SqliteIndex,
-    linked: &docket_adapters::LinkedCase,
-    staged: &docket_adapters::StagedCase,
+    linked: &docket_pipeline::LinkedCase,
+    staged: &docket_pipeline::StagedCase,
 ) -> CommandResult<docket_spec::Classification> {
     let dir = checked_directory(&staged.stage_dir, MissingDirectory::Reject).map_err(failure)?;
     let manifest_bytes = staging::read_file(
@@ -488,13 +490,7 @@ fn record_staged(
         &docket_spec::SafeRelPath::parse("manifest.json").map_err(failure)?,
     )?;
     let manifest_sha256 = sha256_digest(&manifest_bytes).map_err(|e| (1, e.to_string()))?;
-    let excerpt = staged
-        .events
-        .iter()
-        .take(12)
-        .map(|e| e.content.chars().take(240).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let excerpt = docket_index::build_sanitized_excerpt(&staged.events);
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let primary = linked
         .sessions
@@ -539,7 +535,7 @@ fn record_staged(
 }
 
 fn format_collect_output(
-    staged: &docket_adapters::StagedCase,
+    staged: &docket_pipeline::StagedCase,
     effective: docket_spec::Classification,
     as_json: bool,
 ) -> CommandResult {

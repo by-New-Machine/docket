@@ -672,3 +672,13 @@ fn classification_stats_handles_frozen_legacy_schema_and_ratcheted_v3_privacy_sa
     );
     Ok(())
 }
+
+#[test]
+fn fresh_index_omits_unused_patterns_table() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("index.sqlite");
+    let _index = SqliteIndex::open(&path)?;
+    let db = Connection::open(&path)?;
+    assert!(!db.table_exists(None, "patterns")?);
+    Ok(())
+}

@@ -2,10 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use docket_adapters::{
-    AcpAdapter, AdapterError, CheckObserver, GrokAdapter, RawArtifactData, RawArtifactPayload,
-    RolloutLimits, SourceAdapter, SourceSession, StageOptions, StagedCase, hash::sha256_digest,
-    link_sessions, stage_case,
+use docket_adapters::{AcpAdapter, GrokAdapter};
+use docket_pipeline::{
+    AdapterError, CheckObserver, RawArtifactData, RawArtifactPayload, RolloutLimits, SourceAdapter,
+    SourceSession, StageOptions, StagedCase, hash::sha256_digest, link_sessions, stage_case,
 };
 use docket_redact::RedactionEngine;
 use docket_spec::{
@@ -490,7 +490,13 @@ fn grok_loads_summary_signals_updates_artifacts_and_preserves_watermark_parity()
         "raw/grok_grok-sess-1_summary.json",
         "raw/grok_grok-sess-1_signals.json",
     ] {
-        assert!(staged.files_content.keys().any(|p| p.as_str() == expected));
+        assert!(
+            staged
+                .manifest
+                .files_blake3()
+                .keys()
+                .any(|p| p.as_str() == expected)
+        );
     }
 
     let d2 = discovered
@@ -714,7 +720,7 @@ fn preserves_windows_and_special_unix_cwds_for_policy_enforcement() -> TestResul
 
     #[cfg(unix)]
     {
-        use docket_adapters::{CompiledPolicyRules, PolicySessionTarget};
+        use docket_pipeline::{CompiledPolicyRules, PolicySessionTarget};
         // Local Unix paths containing `%`, `//`, or `.` stay intact for policy_rules/exclude_paths.
         let nda_policy = ArchivePolicy::parse_toml(
             "exclude_paths = [\"/Users/alice/client-nda/**\"]\n\

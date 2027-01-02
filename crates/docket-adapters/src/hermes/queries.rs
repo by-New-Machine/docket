@@ -5,10 +5,10 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{HermesMessageRow, HermesSessionRow, LoadedHermes, SOURCE, non_empty};
-use crate::AdapterError;
-use crate::DiscoveredSession;
-use crate::hash::truncate_chars;
-use crate::sqlite_snapshot::TableColumns;
+use docket_pipeline::AdapterError;
+use docket_pipeline::DiscoveredSession;
+use docket_pipeline::hash::truncate_chars;
+use docket_pipeline::sqlite_snapshot::TableColumns;
 
 const SESSION_FRAMING_OVERHEAD_BYTES: u64 = 512;
 const MESSAGE_ROW_FRAMING_OVERHEAD_BYTES: u64 = 512;
@@ -277,8 +277,8 @@ pub(super) fn resolve_repo_id(session: &HermesSessionRow) -> Option<String> {
     let from_path = |raw: Option<&str>| {
         non_empty(raw)
             .map(Path::new)
-            .and_then(crate::infer_repo_id_from_cwd)
-            .filter(|id| !crate::has_unsafe_repo_path(id))
+            .and_then(docket_pipeline::infer_repo_id_from_cwd)
+            .filter(|id| !docket_pipeline::has_unsafe_repo_path(id))
     };
     from_path(session.cwd.as_deref()).or_else(|| from_path(session.git_repo_root.as_deref()))
 }

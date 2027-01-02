@@ -20,7 +20,8 @@ pub use publication::PublicationLock;
 pub use sqlite::{
     ArchiveClassificationStats, EvidenceRevision, IndexChangeToken, IndexStats,
     IndexedArtifactRecord, IndexedRevisionSummary, LatestArtifactWatermark, MigrationState,
-    ReadOnlySqliteIndex, SqliteIndex,
+    ReadOnlySqliteIndex, RebuiltCasePolicy, RebuiltRevisionInput, RebuiltVerification, SqliteIndex,
+    build_sanitized_excerpt,
 };
 
 /// Maximum number of sanitized events indexed per case in `events_fts`.

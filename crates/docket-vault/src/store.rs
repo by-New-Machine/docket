@@ -9,8 +9,9 @@ use crate::{
 };
 
 pub(crate) const VAULT_META_PATH: &str = "vault.meta.json";
-pub(crate) const MAX_CIPHERTEXT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_CIPHERTEXT_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_META_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_PROOF_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Entry<'a> {
@@ -33,7 +34,8 @@ impl Entry<'_> {
     pub(crate) fn limit(self) -> u64 {
         match self {
             Self::Meta => MAX_META_BYTES,
-            _ => MAX_CIPHERTEXT_BYTES,
+            Self::Proof(..) => MAX_PROOF_BYTES,
+            Self::Object(..) | Self::Ref(..) => MAX_CIPHERTEXT_BYTES,
         }
     }
 }
@@ -109,6 +111,14 @@ impl<T: Store> SanitizedVaultReader for T {
         revision: RevisionNumber,
     ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
         Box::pin(async move { self.read(Entry::Ref(case_id, revision)).await })
+    }
+
+    fn get_proof<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> BoxFuture<'a, Result<Bytes, VaultError>> {
+        Box::pin(async move { self.read(Entry::Proof(case_id, revision)).await })
     }
 
     fn list_refs<'a>(

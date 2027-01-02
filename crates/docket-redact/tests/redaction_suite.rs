@@ -846,6 +846,20 @@ fn dense_matches_scale_from_25kb_to_100kb() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn redaction_engine_caps_extra_patterns() -> TestResult {
+    let ok_patterns: Vec<String> = (0..64).map(|i| format!("CUSTOM_{i}_[0-9]+")).collect();
+    let _engine = RedactionEngine::new(&ok_patterns)?;
+
+    let too_many: Vec<String> = (0..65).map(|i| format!("CUSTOM_{i}_[0-9]+")).collect();
+    let err = RedactionEngine::new(&too_many);
+    assert!(
+        matches!(err, Err(docket_redact::RedactionError::InvalidPattern(_))),
+        "expected InvalidPattern error for 65 extra patterns, got: {err:?}"
+    );
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn prefixed_tokens_never_survive_arbitrary_context(

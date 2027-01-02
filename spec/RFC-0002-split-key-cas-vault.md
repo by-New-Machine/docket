@@ -40,7 +40,7 @@ The gateway frames agent-facing results as untrusted data. A read that passes a 
 
 ## 4. Verification and replication
 
-The [primary workflow](../crates/docket-vault/src/workflow.rs) checks existing objects before reuse and reads back newly uploaded objects before publishing the reference. It decrypts and checks the restored bytes against the manifest. It then writes the encrypted manifest reference, checks it on read-back and writes the proof. Only after successful verification does the workstation record `RestoredVerified`. A later `scrub` checks the stored reference and objects again.
+The [primary workflow](../crates/docket-vault-raw/src/workflow.rs) checks existing objects before reuse and reads back newly uploaded objects before publishing the reference. It decrypts and checks the restored bytes against the manifest. It then writes the encrypted manifest reference, checks it on read-back and writes the proof. Only after successful verification does the workstation record `RestoredVerified`. A later `scrub` checks the stored reference and objects again.
 
 [Secondary replication](../docs/self-hosting.md#replicate-a-revision) uses the sanitized identity to read the manifest. The copier transfers ciphertext for both domains and the encrypted reference, then checks the copy. It needs no raw identity. Only the workstation replication command advances its own index to `ReplicatedSecondary`. A server-side report leaves the workstation index unchanged.
 
@@ -52,7 +52,7 @@ Use the [Rust traits](../crates/docket-vault/src/lib.rs) for signatures and retu
 
 - `SanitizedVaultReader` exposes sanitized object reads, references, metadata and backend health. It cannot fetch raw objects or write.
 - `VaultBackend` extends it with writes, access to ciphertext in both domains and storage identity checks. Ciphertext access alone does not grant decryption.
-- `RawKeyRing` and raw encryption and decryption are gated by `docket-vault/raw-custody`. Only `docket-bin` enables this feature. [Build each binary separately](../SECURITY.md#release-isolation).
+- `RawKeyRing` and raw encryption and decryption live in the dedicated `docket-vault-raw` crate ([ADR-0003](../docs/adr/0003-dedicated-raw-custody-crate.md)). Only `docket-bin` depends on it; release workflows also [build each binary separately and verify symbols](../SECURITY.md#release-isolation).
 
 ## 6. Deployment and deferred work
 

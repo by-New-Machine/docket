@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 use docket_adapters::{
-    AcpAdapter, AdapterError, AgyAdapter, ClaudeAdapter, CodexAdapter, CompiledPolicyRules,
-    CopilotAdapter, DiscoveredSession, GeminiCliAdapter, GrokAdapter, HermesAdapter,
-    OpenCodeAdapter, PiAdapter, PluginAdapter, PluginSandboxConfig, PolicySessionTarget,
-    SourceAdapter, T3Adapter, ZedAdapter, discover_plugin_adapters,
+    AcpAdapter, AgyAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter, GeminiCliAdapter,
+    GrokAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter, T3Adapter, ZedAdapter,
+};
+use docket_pipeline::{
+    AdapterError, CompiledPolicyRules, DiscoveredSession, PluginAdapter, PluginSandboxConfig,
+    PolicySessionTarget, SourceAdapter, discover_plugin_adapters,
 };
 use docket_redact::{RedactionEngine, Redactor};
 use docket_spec::{ArchivePolicy, Classification};

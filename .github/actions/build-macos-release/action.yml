@@ -28,18 +28,16 @@ runs:
         INSTA_UPDATE: "no"
       run: |
         cargo clippy --locked --workspace --all-targets -- -D warnings
-        cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
         cargo nextest run --profile ci --locked --workspace
         cargo test --locked --workspace --doc
-        cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
     - name: Check each dependency tree in isolation
       shell: bash
       run: |
-        for package in docket-gateway docket-export docket-improve docket-daemon; do
+        for package in docket-vault docket-gateway docket-export docket-improve docket-daemon; do
           echo "Checking $package"
           cargo tree --locked -p "$package" --target "$TARGET" -e features -f '{p} {f}' |
             awk -v package="$package" '
-              /raw-custody/ { print; bad = 1 }
+              /docket-vault-raw|raw-custody/ { print; bad = 1 }
               package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
               END { exit bad || !NR }
             '

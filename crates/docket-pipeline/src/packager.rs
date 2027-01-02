@@ -108,7 +108,6 @@ pub struct StagedCase {
     pub events: Vec<EventSpan>,
     pub blobs: BTreeMap<HexDigest64, Bytes>,
     pub redaction_counts: BTreeMap<String, usize>,
-    pub files_content: BTreeMap<SafeRelPath, Bytes>,
 }
 
 struct Redactions<'a> {
@@ -540,6 +539,5 @@ pub fn stage_case(
         events,
         blobs,
         redaction_counts: redactions.counts,
-        files_content,
     })
 }

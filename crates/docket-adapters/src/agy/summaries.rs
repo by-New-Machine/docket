@@ -10,10 +10,10 @@ use rusqlite::types::ValueRef;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use url::Url;
 
-use crate::hash::truncate_chars;
-use crate::jsonl_stream::valid_native_id;
-use crate::sqlite_snapshot::{TableColumns, with_readonly_sqlite_snapshot};
-use crate::{AdapterError, has_unsafe_repo_path};
+use docket_pipeline::hash::truncate_chars;
+use docket_pipeline::jsonl_stream::valid_native_id;
+use docket_pipeline::sqlite_snapshot::{TableColumns, with_readonly_sqlite_snapshot};
+use docket_pipeline::{AdapterError, has_unsafe_repo_path};
 
 const MAX_ID_BYTES: usize = 1024;
 const MAX_TITLE_BYTES: usize = 4096;

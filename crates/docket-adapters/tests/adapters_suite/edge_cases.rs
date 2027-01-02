@@ -1,10 +1,8 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
-use docket_adapters::{
-    AdapterError, OpenCodeAdapter, SourceAdapter, StageOptions, T3Adapter, link_sessions,
-    stage_case,
-};
+use docket_adapters::{OpenCodeAdapter, T3Adapter};
+use docket_pipeline::{AdapterError, SourceAdapter, StageOptions, link_sessions, stage_case};
 use docket_redact::RedactionEngine;
 use docket_spec::{ArchivePolicy, DataRights, LinkConfidence, RevisionNumber, Sensitivity};
 use proptest::prelude::*;
@@ -216,7 +214,7 @@ fn plugin_cannot_evade_its_deadline_by_closing_both_pipes() -> TestResult {
         "#!/usr/bin/perl\nuse POSIX ();\nPOSIX::close(1);\nPOSIX::close(2);\nselect(undef, undef, undef, 3);\n",
     )?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
-    let plugin = docket_adapters::PluginAdapter::new("silent", binary)?
+    let plugin = docket_pipeline::PluginAdapter::new("silent", binary)?
         .with_timeout(Duration::from_millis(300));
     let started = Instant::now();
     let result = plugin.discover();

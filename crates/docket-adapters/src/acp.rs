@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use docket_spec::{Actor, OutcomeOrigin, SafeFilename};
 
-use crate::codex::RolloutLimits;
-use crate::hash::{safe_id_part, truncate_chars};
-use crate::{
+use docket_pipeline::RolloutLimits;
+use docket_pipeline::hash::{safe_id_part, truncate_chars};
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawArtifactPayload, SourceAdapter, SourceSession,
     outcome_from_events,
 };
@@ -60,7 +60,10 @@ impl SourceAdapter for AcpAdapter {
             .into_iter()
             .filter(|item| !item.invalid_cwd)
             .map(|item| {
-                let repo_id = item.cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+                let repo_id = item
+                    .cwd
+                    .as_deref()
+                    .and_then(docket_pipeline::infer_repo_id_from_cwd);
                 DiscoveredSession {
                     source: SOURCE.to_owned(),
                     native_id: item.native_id,
@@ -84,7 +87,7 @@ impl SourceAdapter for AcpAdapter {
         };
         if let Some(non_regular) = find_direct_nonregular_target(&checked_root, native_id) {
             // Delegate to open_regular_source_file so symlink/FIFO errors are surfaced consistently.
-            let _ = crate::open_regular_source_file(&non_regular)
+            let _ = docket_pipeline::open_regular_source_file(&non_regular)
                 .map_err(|e| AdapterError::SourceIo(format!("open ACP stream failed: {e}")))?;
         }
         let candidates = scan_acp_sessions(&checked_root, self.limits)?;
@@ -115,7 +118,7 @@ impl SourceAdapter for AcpAdapter {
         let repo_id = parsed
             .cwd
             .as_deref()
-            .and_then(crate::infer_repo_id_from_cwd);
+            .and_then(docket_pipeline::infer_repo_id_from_cwd);
         let outcome = outcome_from_events(&parsed.events);
         let raw_filename = SafeFilename::parse(format!("acp_{}.jsonl", safe_id_part(native_id)))?;
 

@@ -9,7 +9,7 @@ COPY --exclude=** --exclude=!**/Cargo.toml --exclude=!**/src/**/*.rs crates/ cra
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 RUN <<'BUILD'
 cargo tree --locked -p docket-daemon -e features -f '{p} {f}' |
-    awk '/raw-custody|russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 } END { exit bad || !NR }'
+    awk '/docket-vault-raw|raw-custody|russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 } END { exit bad || !NR }'
 CARGO_PROFILE_RELEASE_TRIM_PATHS=object cargo build --release --locked -p docket-daemon --bin docketd
 export LC_ALL=C
 nm -C target/release/docketd | awk '

@@ -8,9 +8,9 @@ use docket_spec::HexDigest64;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::codex::RolloutLimits;
-use crate::hash::truncate_chars;
-use crate::{AdapterError, RawArtifactData, open_regular_source_file};
+use docket_pipeline::RolloutLimits;
+use docket_pipeline::hash::truncate_chars;
+use docket_pipeline::{AdapterError, RawArtifactData, open_regular_source_file};
 
 use super::discover::{file_mtime_iso, validate_cwd_values};
 use super::extract::{

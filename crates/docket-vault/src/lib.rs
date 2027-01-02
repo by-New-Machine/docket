@@ -8,8 +8,6 @@ pub mod local_fs;
 pub mod replicate;
 mod revision;
 mod store;
-#[cfg(feature = "raw-custody")]
-pub mod workflow;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -29,11 +27,7 @@ pub use crypto::AgeSanitizedKeyRing;
 pub use http_backend::*;
 pub use local_fs::LocalFsVault;
 pub use replicate::{ReplicationOutcome, ReplicationReport, replicate_revision_opaque};
-
-#[cfg(feature = "raw-custody")]
-mod custody;
-#[cfg(feature = "raw-custody")]
-pub use custody::*;
+pub use store::MAX_CIPHERTEXT_BYTES;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -197,6 +191,12 @@ pub trait SanitizedVaultReader: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<u64>, VaultError>>;
 
     fn get_ref<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> BoxFuture<'a, Result<Bytes, VaultError>>;
+
+    fn get_proof<'a>(
         &'a self,
         case_id: &'a CaseId,
         revision: RevisionNumber,

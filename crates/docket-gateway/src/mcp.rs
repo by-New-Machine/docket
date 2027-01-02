@@ -22,6 +22,8 @@ use serde_json::{Map, Value};
 use crate::gateway::MAX_BLOB_CHARS;
 use crate::{Gateway, GatewayError, ReadCaseRequest};
 
+const MAX_CASE_SEARCH_OFFSET: u32 = MAX_EVENT_SEARCH_OFFSET;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchCasesArgs {
@@ -39,6 +41,8 @@ struct SearchCasesArgs {
     date_to: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -184,6 +188,14 @@ impl<G: Gateway + 'static> DocketMcpServer<G> {
             ErrorData::new(ErrorCode::INVALID_PARAMS, "invalid tool arguments", None)
         })?;
         validate_fts_query(&parsed.query)?;
+        let offset = parsed.offset.unwrap_or(0);
+        if offset > MAX_CASE_SEARCH_OFFSET {
+            return Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                "invalid tool arguments",
+                None,
+            ));
+        }
         let query = SearchQuery {
             query: parsed.query,
             repo_id: parsed.repo_id,
@@ -192,7 +204,7 @@ impl<G: Gateway + 'static> DocketMcpServer<G> {
             date_from: parsed.date_from,
             date_to: parsed.date_to,
             limit: parsed.limit.unwrap_or(20).clamp(1, 100),
-            offset: 0,
+            offset,
         };
         let hits = self
             .gateway

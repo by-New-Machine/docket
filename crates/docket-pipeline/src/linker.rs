@@ -4,9 +4,8 @@ use std::path::Path;
 
 use docket_spec::{CaseId, LinkConfidence, SpecError};
 
-use crate::SourceSession;
-use crate::codex::CodexThreadSummary;
 use crate::hash::{parse_iso_epoch_ms, sha256_hex_string};
+use crate::{CodexThreadSummary, SourceSession};
 
 pub const HEURISTIC_TIME_WINDOW_SEC: i64 = 300;
 pub const HEURISTIC_MIN_JACCARD: f64 = 0.25;

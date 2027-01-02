@@ -6,13 +6,13 @@ use bytes::Bytes;
 use docket_spec::{Actor, EventType, SafeFilename};
 use serde_json::{Map, Value};
 
-use crate::hash::{safe_id_part, sha256_digest, truncate_chars};
-use crate::{
+use docket_pipeline::hash::{safe_id_part, sha256_digest, truncate_chars};
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
     SourceSession, numeric_exit_code, outcome_from_events,
 };
 
-const MAX_CLAUDE_FILE_BYTES: u64 = crate::DEFAULT_MAX_DECOMPRESSED_BYTES;
+const MAX_CLAUDE_FILE_BYTES: u64 = docket_pipeline::DEFAULT_MAX_DECOMPRESSED_BYTES;
 const HEAD_BYTES: u64 = 512 * 1024;
 const HEAD_LINES: usize = 64;
 const TAIL_BYTES: u64 = 64 * 1024;
@@ -317,7 +317,7 @@ fn discover_file(path: &Path, stem: &str) -> io::Result<DiscoveredSession> {
 fn load_transcript(path: &Path) -> Result<Bytes, AdapterError> {
     let source_error = |e| AdapterError::SourceIo(format!("read claude session failed: {e}"));
     let too_large = || AdapterError::OversizedRecord("Claude session exceeds 128 MiB".to_owned());
-    let (file, len) = crate::open_regular_source_file(path).map_err(source_error)?;
+    let (file, len) = docket_pipeline::open_regular_source_file(path).map_err(source_error)?;
     if len > MAX_CLAUDE_FILE_BYTES {
         return Err(too_large());
     }
@@ -456,7 +456,9 @@ impl SourceAdapter for ClaudeAdapter {
             push_record(&rec, idx, ts, &mut events, &mut models);
         }
 
-        let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+        let repo_id = cwd
+            .as_deref()
+            .and_then(docket_pipeline::infer_repo_id_from_cwd);
 
         let first_user_text = events
             .iter()
@@ -494,7 +496,7 @@ impl SourceAdapter for ClaudeAdapter {
                 storage_kind: "file".to_owned(),
                 source_path: path,
                 raw_filename,
-                raw_data: crate::RawArtifactData::Single(raw_bytes),
+                raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
             extra_raw_artifacts: Vec::new(),

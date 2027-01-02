@@ -1,20 +1,13 @@
 use super::{ModelCatalog, has_unsafe_text, invalid};
 use crate::{ImproveError, output::write_atomic};
 use docket_index::directory::{MissingDirectory, checked_directory};
+use docket_spec::looks_like_short_8_3_name;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, path::Path};
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_ETAG_BYTES: usize = 1024;
-
-fn looks_like_short_8_3_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    let Some((prefix, digits)) = stem.rsplit_once('~') else {
-        return false;
-    };
-    !prefix.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
 
 fn validate_catalog_filename(name: &str) -> Result<(), ImproveError> {
     if name.is_empty()

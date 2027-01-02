@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 
 use self::entry::{PiHeader, parse_header_obj, read_line_bounded, valid_session_id};
 use self::parse::{discover_stream, parse_stream};
-use crate::codex::RolloutLimits;
-use crate::hash::{safe_id_part, truncate_chars};
-use crate::{
+use docket_pipeline::RolloutLimits;
+use docket_pipeline::hash::{safe_id_part, truncate_chars};
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawArtifactData, RawArtifactPayload, SourceAdapter,
     SourceSession, open_regular_source_file, outcome_from_events,
 };
@@ -133,8 +133,8 @@ impl PiAdapter {
         let cwd = parsed.header.cwd;
         let repo_id = cwd
             .as_deref()
-            .and_then(crate::infer_repo_id_from_cwd)
-            .filter(|id| !crate::has_unsafe_repo_path(id));
+            .and_then(docket_pipeline::infer_repo_id_from_cwd)
+            .filter(|id| !docket_pipeline::has_unsafe_repo_path(id));
         let parent_session_id = parsed
             .header
             .parent_session
@@ -240,8 +240,8 @@ fn discover_file(path: &Path, limits: RolloutLimits) -> Option<DiscoveredSession
         .header
         .cwd
         .as_deref()
-        .and_then(crate::infer_repo_id_from_cwd)
-        .filter(|id| !crate::has_unsafe_repo_path(id));
+        .and_then(docket_pipeline::infer_repo_id_from_cwd)
+        .filter(|id| !docket_pipeline::has_unsafe_repo_path(id));
 
     Some(DiscoveredSession {
         source: SOURCE.to_owned(),

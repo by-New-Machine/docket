@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use clap::Args;
-use docket_adapters::hash::sha256_digest;
 use docket_index::directory::{MissingDirectory, checked_directory};
 use docket_index::{IndexedRevisionRecord, SqliteIndex};
+use docket_pipeline::hash::sha256_digest;
 use docket_spec::{ArtifactState, CaseId, HexDigest64};
 use docket_vault::{
     AgeSanitizedKeyRing, LocalFsVault, ReplicationReport, SanitizedKeyRing, VaultBackend,

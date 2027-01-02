@@ -3,6 +3,7 @@ mod audit_pack;
 mod documentation;
 mod evidence;
 mod explorer;
+mod index_rebuild;
 mod pipeline;
 mod pre_flight;
 mod protection;

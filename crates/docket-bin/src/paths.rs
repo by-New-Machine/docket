@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::backend::VaultOptions;
-use docket_adapters::{CompiledPolicyRules, PluginSandboxConfig};
 use docket_index::directory::{MissingDirectory, checked_directory};
+use docket_pipeline::{CompiledPolicyRules, PluginSandboxConfig};
 use docket_spec::{ArchivePolicy, is_allowed_local_disk_path, strip_verbatim_disk};
 pub use initialization::ensure_vault_initialized;
 pub(crate) use initialization::{ensure_private_dir, initialize};
@@ -429,7 +429,7 @@ pub fn load_repo_policy(cwd: Option<&Path>) -> Result<Option<ArchivePolicy>, Str
     if let Some(policy) = find_repo_policy_from(&start_norm)? {
         found.push(policy);
     }
-    if let Some(canonical) = docket_adapters::canonicalize_deepest_ancestor(start)
+    if let Some(canonical) = docket_pipeline::canonicalize_deepest_ancestor(start)
         && canonical != start_norm
         && let Some(policy) = find_repo_policy_from(&canonical)?
     {

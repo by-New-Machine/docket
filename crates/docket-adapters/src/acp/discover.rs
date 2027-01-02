@@ -7,9 +7,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use docket_spec::SafeFilename;
 use serde_json::Value;
 
-use crate::AdapterError;
-use crate::codex::RolloutLimits;
-use crate::hash::{safe_id_part, sha256_hex_string};
+use docket_pipeline::AdapterError;
+use docket_pipeline::RolloutLimits;
+use docket_pipeline::hash::{safe_id_part, sha256_hex_string};
 
 use super::stream::peek_acp_stream;
 

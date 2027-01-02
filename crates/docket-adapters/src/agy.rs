@@ -11,10 +11,10 @@ use docket_spec::{OutcomeOrigin, SafeFilename};
 
 use self::summaries::{ConversationSummary, load_summaries, load_summary_for_id};
 use self::transcript::{TranscriptMeta, load_transcript, scan_transcript_meta};
-use crate::hash::{safe_id_part, truncate_chars};
-use crate::jsonl_stream::{compare_timestamps, newer_timestamp, valid_native_id};
-use crate::sqlite_snapshot::DEFAULT_BACKUP_MAX_BYTES;
-use crate::{
+use docket_pipeline::hash::{safe_id_part, truncate_chars};
+use docket_pipeline::jsonl_stream::{compare_timestamps, newer_timestamp, valid_native_id};
+use docket_pipeline::sqlite_snapshot::DEFAULT_BACKUP_MAX_BYTES;
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawArtifactPayload, RolloutLimits, SourceAdapter,
     SourceSession, outcome_from_events,
 };
@@ -143,7 +143,9 @@ fn resolve_metadata(
     tr: &TranscriptMeta,
 ) -> (String, Option<PathBuf>, Option<String>, String, String) {
     let cwd = db.and_then(|s| s.cwd.clone());
-    let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+    let repo_id = cwd
+        .as_deref()
+        .and_then(docket_pipeline::infer_repo_id_from_cwd);
     let title = db
         .map(|s| s.title.trim())
         .filter(|s| !s.is_empty())
@@ -339,7 +341,7 @@ impl AgyAdapter {
 
 fn derive_outcome(
     db: Option<&ConversationSummary>,
-    events: &[crate::RawAdapterEvent],
+    events: &[docket_pipeline::RawAdapterEvent],
 ) -> (String, OutcomeOrigin) {
     if let Some(summary) = db
         && (summary.killed

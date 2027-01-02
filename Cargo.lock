@@ -1030,12 +1030,11 @@ dependencies = [
 name = "docket-adapters"
 version = "0.4.1"
 dependencies = [
- "blake3",
  "bytes",
  "chrono",
+ "docket-pipeline",
  "docket-redact",
  "docket-spec",
- "globset",
  "proptest",
  "regex",
  "rusqlite",
@@ -1044,7 +1043,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
  "url",
  "zstd",
 ]
@@ -1064,9 +1062,11 @@ dependencies = [
  "docket-gateway",
  "docket-improve",
  "docket-index",
+ "docket-pipeline",
  "docket-redact",
  "docket-spec",
  "docket-vault",
+ "docket-vault-raw",
  "insta",
  "ratatui",
  "rusqlite",
@@ -1176,6 +1176,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "docket-pipeline"
+version = "0.4.1"
+dependencies = [
+ "blake3",
+ "bytes",
+ "chrono",
+ "docket-redact",
+ "docket-spec",
+ "globset",
+ "proptest",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "docket-redact"
 version = "0.4.1"
 dependencies = [
@@ -1206,19 +1227,33 @@ dependencies = [
  "age",
  "blake3",
  "bytes",
- "chrono",
  "docket-spec",
  "opendal",
  "reqwest",
  "secrecy",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
  "zstd",
+]
+
+[[package]]
+name = "docket-vault-raw"
+version = "0.4.1"
+dependencies = [
+ "bytes",
+ "chrono",
+ "docket-spec",
+ "docket-vault",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

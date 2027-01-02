@@ -75,21 +75,17 @@ jobs:
           Remove-Item Env:HOME -ErrorAction SilentlyContinue
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --profile ci --locked --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --workspace --doc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check each dependency tree in isolation
         run: |
-          for package in docket-gateway docket-export docket-improve docket-daemon; do
+          for package in docket-vault docket-gateway docket-export docket-improve docket-daemon; do
             echo "Checking $package"
             cargo tree --locked -p "$package" --target "$TARGET" -e features -f '{p} {f}' |
               awk -v package="$package" '
-                /raw-custody/ { print; bad = 1 }
+                /docket-vault-raw|raw-custody/ { print; bad = 1 }
                 package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
                 END { exit bad || !NR }
               '

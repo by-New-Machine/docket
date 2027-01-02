@@ -44,10 +44,11 @@ fn sqlite_error(operation: &'static str, error: &rusqlite::Error) -> AdapterErro
     AdapterError::SourceIo(message)
 }
 
-pub(crate) struct TableColumns(BTreeSet<String>);
+#[derive(Debug)]
+pub struct TableColumns(BTreeSet<String>);
 
 impl TableColumns {
-    pub(crate) fn inspect(conn: &Connection, table: &'static str) -> Result<Self, AdapterError> {
+    pub fn inspect(conn: &Connection, table: &'static str) -> Result<Self, AdapterError> {
         let mut stmt = conn.prepare("SELECT lower(name) FROM pragma_table_info(?1)")?;
         let columns = stmt
             .query_map([table], |row| row.get::<_, String>(0))?
@@ -55,20 +56,24 @@ impl TableColumns {
         Ok(Self(columns))
     }
 
-    pub(crate) fn has(&self, name: &str) -> bool {
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
         self.0.contains(name)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub(crate) fn optional(&self, column: &'static str) -> &'static str {
+    #[must_use]
+    pub fn optional(&self, column: &'static str) -> &'static str {
         let name = column.rsplit_once('.').map_or(column, |(_, name)| name);
         if self.has(name) { column } else { "NULL" }
     }
 
-    pub(crate) fn projection(&self, names: &[&'static str]) -> String {
+    #[must_use]
+    pub fn projection(&self, names: &[&'static str]) -> String {
         names
             .iter()
             .map(|name| self.optional(name))
@@ -166,7 +171,7 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Format a local-disk SQLite path as an immutable `file:` URI (`file:///...`).
-pub(crate) fn sqlite_immutable_uri(path: &Path) -> Result<String, AdapterError> {
+pub fn sqlite_immutable_uri(path: &Path) -> Result<String, AdapterError> {
     let raw = path
         .to_str()
         .ok_or_else(|| AdapterError::SourceIo("SQLite database path must be valid UTF-8".into()))?;

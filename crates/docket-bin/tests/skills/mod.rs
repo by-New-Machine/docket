@@ -77,7 +77,7 @@ fn skills_get_prints_spec_compliant_skill_without_creating_vault() -> TestResult
         "clamped to `1`–`100`",
         "has_more",
         "blob_ref",
-        "`search_cases` has **no `offset` parameter**",
+        "both `search_cases` and `search_events`",
         "`search_events`",
         "docket search --events",
         "64-character lowercase",

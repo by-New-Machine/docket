@@ -18,11 +18,10 @@ use serde::Deserialize;
 pub use sandbox::PluginSandboxConfig;
 use sandbox::Sandbox;
 
-use crate::codex::normalize_repo_id;
 use crate::hash::{safe_id_part, sha256_digest};
 use crate::{
     AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
-    SourceSession,
+    SourceSession, normalize_repo_id,
 };
 
 const PLUGIN_PREFIX: &str = "docket-adapter-";

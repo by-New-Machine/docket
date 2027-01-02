@@ -9,9 +9,9 @@ use docket_spec::{Actor, CheckBasis, EventType, SafeFilename};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::hash::{safe_id_part, sha256_digest, sort_json_keys};
-use crate::sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
-use crate::{
+use docket_pipeline::hash::{safe_id_part, sha256_digest, sort_json_keys};
+use docket_pipeline::sqlite_snapshot::{DEFAULT_BACKUP_MAX_BYTES, with_readonly_sqlite_snapshot};
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawAdapterEvent, RawArtifactPayload, SourceAdapter,
     SourceSession,
 };
@@ -336,7 +336,7 @@ fn build_t3_events(items: &[T3TurnItemRow], messages: &[T3MessageRow]) -> Vec<Ra
                             .and_then(Value::as_str)
                             .is_some_and(|s| !s.trim().is_empty() && !s.contains(['\n', '\r']))
                     {
-                        if !crate::unique_keys::unambiguous(row.payload_json.as_bytes()) {
+                        if !docket_pipeline::unique_keys::unambiguous(row.payload_json.as_bytes()) {
                             CheckBasis::Ambiguous
                         } else if parts.exit_code.is_none() && completed.is_some() {
                             CheckBasis::ToolStatus
@@ -492,7 +492,7 @@ impl SourceAdapter for T3Adapter {
                 storage_kind: "sqlite_export".to_owned(),
                 source_path: self.db_path.clone(),
                 raw_filename,
-                raw_data: crate::RawArtifactData::Single(raw_bytes),
+                raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
                 raw_sha256,
             },
             extra_raw_artifacts: Vec::new(),

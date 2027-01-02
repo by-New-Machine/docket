@@ -14,9 +14,9 @@ use crate::acp::discover::{
 use crate::acp::stream::{
     MAX_DISTINCT_MODELS, MAX_MODEL_ID_CHARS, load_acp_stream, peek_acp_stream,
 };
-use crate::codex::RolloutLimits;
-use crate::hash::{safe_id_part, sha256_digest, sha256_hex_string, truncate_chars};
-use crate::{
+use docket_pipeline::RolloutLimits;
+use docket_pipeline::hash::{safe_id_part, sha256_digest, sha256_hex_string, truncate_chars};
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawArtifactData, RawArtifactPayload, SourceAdapter,
     SourceSession, open_regular_source_file, outcome_from_events,
 };
@@ -551,7 +551,9 @@ impl SourceAdapter for GrokAdapter {
                         cwd = peek.cwd;
                     }
                 }
-                let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+                let repo_id = cwd
+                    .as_deref()
+                    .and_then(docket_pipeline::infer_repo_id_from_cwd);
                 Some(DiscoveredSession {
                     source: SOURCE.to_owned(),
                     native_id: entry.native_id.clone(),
@@ -611,7 +613,9 @@ impl SourceAdapter for GrokAdapter {
             .or(parsed.first_ts)
             .unwrap_or_else(|| updated_at.clone());
         let cwd = summary.as_ref().and_then(|s| s.cwd.clone()).or(parsed.cwd);
-        let repo_id = cwd.as_deref().and_then(crate::infer_repo_id_from_cwd);
+        let repo_id = cwd
+            .as_deref()
+            .and_then(docket_pipeline::infer_repo_id_from_cwd);
         let first_user_text = parsed
             .events
             .iter()

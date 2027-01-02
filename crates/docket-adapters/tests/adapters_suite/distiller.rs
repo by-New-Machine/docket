@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use docket_adapters::{CardDistiller, DeterministicCardDistiller, DistillInput};
+use docket_pipeline::{CardDistiller, DeterministicCardDistiller, DistillInput};
 use docket_spec::{Actor, CaseCard, CaseId, EventSpan, EventType, SpecError};
 
 use super::TestResult;

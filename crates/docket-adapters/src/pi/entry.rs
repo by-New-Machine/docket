@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
-use crate::hash::truncate_chars;
-use crate::{AdapterError, numeric_exit_code};
+use docket_pipeline::hash::truncate_chars;
+use docket_pipeline::{AdapterError, numeric_exit_code};
 
 #[derive(Debug, Clone)]
 pub(super) struct PiHeader {

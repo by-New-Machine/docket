@@ -11,8 +11,8 @@ use docket_spec::SafeFilename;
 use serde_json::Value;
 
 use self::replay::Conversation;
-use crate::hash::{safe_id_part, sha256_digest, truncate_chars};
-use crate::{
+use docket_pipeline::hash::{safe_id_part, sha256_digest, truncate_chars};
+use docket_pipeline::{
     AdapterError, DiscoveredSession, RawArtifactPayload, SourceAdapter, SourceSession,
     outcome_from_events,
 };
@@ -122,12 +122,12 @@ impl Recording {
             ))?,
             source_path: path,
             raw_sha256: sha256_digest(&raw_bytes)?,
-            raw_data: crate::RawArtifactData::Single(raw_bytes),
+            raw_data: docket_pipeline::RawArtifactData::Single(raw_bytes),
         };
         let repo_id = summary
             .cwd
             .as_deref()
-            .and_then(crate::infer_repo_id_from_cwd);
+            .and_then(docket_pipeline::infer_repo_id_from_cwd);
         Ok(SourceSession {
             source: summary.source,
             native_id: summary.native_id,

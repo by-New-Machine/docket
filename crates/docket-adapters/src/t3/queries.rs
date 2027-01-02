@@ -6,8 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use super::{
     LoadedT3, T3MessageRow, T3ProjectRow, T3ProviderThreadRow, T3RunRow, T3ThreadRow, T3TurnItemRow,
 };
-use crate::sqlite_snapshot::TableColumns;
-use crate::{AdapterError, DiscoveredSession};
+use docket_pipeline::sqlite_snapshot::TableColumns;
+use docket_pipeline::{AdapterError, DiscoveredSession};
 
 const THREADS: &str = "orchestration_v2_projection_threads";
 const PROJECTS: &str = "projection_projects";
@@ -61,7 +61,7 @@ pub(super) fn discover(conn: &Connection) -> Result<Vec<DiscoveredSession>, Adap
             let repo_id = cwd.as_ref().and_then(|path| {
                 repo_cache
                     .entry(path.clone())
-                    .or_insert_with(|| crate::infer_repo_id_from_cwd(path))
+                    .or_insert_with(|| docket_pipeline::infer_repo_id_from_cwd(path))
                     .clone()
             });
             Ok(DiscoveredSession {

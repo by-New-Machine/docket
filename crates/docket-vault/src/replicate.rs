@@ -176,6 +176,26 @@ where
     }
     secondary.put_ref(case_id, revision, encrypted).await?;
     expected_ref.verify(&secondary.get_ref(case_id, revision).await?)?;
+    match primary.get_proof(case_id, revision).await {
+        Ok(proof_bytes) => {
+            if proof_bytes.is_empty() || proof_bytes.len() as u64 > crate::store::MAX_PROOF_BYTES {
+                return Err(VaultError::Backend("invalid proof length".into()));
+            }
+            let expected_hash = blake3::hash(&proof_bytes);
+            let expected_len = proof_bytes.len();
+            secondary.put_proof(case_id, revision, proof_bytes).await?;
+            let readback = secondary.get_proof(case_id, revision).await?;
+            let actual_hash = blake3::hash(&readback);
+            if readback.len() != expected_len || actual_hash != expected_hash {
+                return Err(VaultError::IntegrityMismatch {
+                    expected: expected_hash.to_hex().to_string(),
+                    actual: actual_hash.to_hex().to_string(),
+                });
+            }
+        }
+        Err(VaultError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
 
     let verified_objects = manifest.files_blake3().len();
     let proof = SecondaryReplicationProof::new(

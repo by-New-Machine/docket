@@ -36,16 +36,13 @@ warn_skip() {
 step "Rust formatting, clippy, and schema sync"
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p docket-vault --features raw-custody --all-targets -- -D warnings
 cargo run --locked -p docket-spec --bin emit-schemas -- --check
 
-step "Workspace test suite (nextest + doctests + raw-custody)"
+step "Workspace test suite (nextest + doctests)"
 if command -v cargo-nextest >/dev/null 2>&1; then
   cargo nextest run --profile ci --locked --workspace
-  cargo nextest run --profile ci --locked -p docket-vault --features raw-custody
 else
   cargo test --locked --workspace
-  cargo test --locked -p docket-vault --features raw-custody
 fi
 cargo test --locked --workspace --doc
 
@@ -227,16 +224,18 @@ else
   warn_skip duckdb
 fi
 
+step "Dependency isolation (docket-vault-raw and daemon transport crates)"
+for package in docket-vault docket-gateway docket-export docket-improve docket-daemon; do
+  cargo tree --locked -p "$package" -e features -f '{p} {f}' |
+    awk -v package="$package" '
+      /docket-vault-raw|raw-custody/ { print; bad = 1 }
+      package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
+      END { exit bad || !NR }
+    '
+done
+
 if [[ "$MODE" == "deep" ]]; then
-  step "Deep assurance: release isolation"
-  for package in docket-gateway docket-export docket-improve docket-daemon; do
-    cargo tree --locked -p "$package" -e features -f '{p} {f}' |
-      awk -v package="$package" '
-        /raw-custody/ { print; bad = 1 }
-        package == "docket-daemon" && /russh|ssh-key|services-sftp|services-s3|aws-lc/ { print; bad = 1 }
-        END { exit bad || !NR }
-      '
-  done
+  step "Deep assurance: release binary symbol isolation"
   CARGO_PROFILE_RELEASE_TRIM_PATHS=object CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p docket-bin
   CARGO_PROFILE_RELEASE_TRIM_PATHS=object CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p docket-daemon
   LC_ALL=C nm -C target/release/docket | awk '/RawKeyRing/ { found = 1 } END { exit !found }'

@@ -1,5 +1,3 @@
-#![cfg(feature = "raw-custody")]
-
 mod fault_sim;
 use bytes::Bytes;
 use docket_spec::{
@@ -7,10 +5,12 @@ use docket_spec::{
     SecondaryReplicationProof, SnapshotId,
 };
 use docket_vault::{
-    AgeRawKeyRing, AgeSanitizedKeyRing, LocalFsVault, OpenDalVault, RawKeyRing, ReplicationOutcome,
-    SanitizedKeyRing, SanitizedVaultReader, UploadVerifyReport, VaultBackend, VaultError,
-    VaultMeta, blake3_of, domain_for_staged_path, replicate_revision_opaque, scrub_revision,
-    upload_and_verify_revision,
+    AgeSanitizedKeyRing, LocalFsVault, OpenDalVault, ReplicationOutcome, SanitizedKeyRing,
+    SanitizedVaultReader, VaultBackend, VaultError, VaultMeta, blake3_of, domain_for_staged_path,
+    replicate_revision_opaque,
+};
+use docket_vault_raw::{
+    AgeRawKeyRing, RawKeyRing, UploadVerifyReport, scrub_revision, upload_and_verify_revision,
 };
 use fault_sim::{Fault, FaultInjectingVault, Op, damage};
 use sha2::{Digest, Sha256};

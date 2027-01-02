@@ -1042,3 +1042,198 @@ async fn unframed_reads_verify_cached_bytes_and_purge_on_denial() -> TestResult 
     assert!(!cached.exists());
     Ok(())
 }
+
+struct TamperedOriginalClassification(docket_index::ReadOnlySqliteIndex, Classification);
+
+impl IndexReader for TamperedOriginalClassification {
+    fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
+        self.0.search_fts(query)
+    }
+
+    fn search_events(
+        &self,
+        query: &docket_index::EventSearchQuery,
+    ) -> Result<Vec<docket_index::EventSearchHit>, IndexError> {
+        self.0.search_events(query)
+    }
+
+    fn get_case(&self, id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError> {
+        self.0.get_case(id)
+    }
+
+    fn get_revision(
+        &self,
+        id: &CaseId,
+        revision: Option<RevisionNumber>,
+    ) -> Result<Option<IndexedRevisionRecord>, IndexError> {
+        let mut record = self.0.get_revision(id, revision)?;
+        if let Some(ref mut rec) = record {
+            rec.original_classification = self.1;
+        }
+        Ok(record)
+    }
+}
+
+#[tokio::test]
+async fn gateway_denies_and_purges_cache_when_original_classification_is_vault_only() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let (gw, id, _) = seed_gateway(&tmp).await?;
+    let request = card_request(&id);
+    gw.read_case(&request).await?;
+    let cached = gw.cache().root().join(id.as_str());
+    assert!(cached.exists());
+
+    let tampered = AgentReadGateway::new(
+        GatewayDeps {
+            index: TamperedOriginalClassification(
+                SqliteIndex::open_readonly(&tmp.path().join("index.sqlite"))?,
+                Classification::new(DataRights::ClientNda, Sensitivity::Secret),
+            ),
+            vault: OpenDalVault::memory("empty")?,
+            key_ring: AgeSanitizedKeyRing::generate(),
+        },
+        gw.cache().clone(),
+    );
+    assert!(matches!(
+        tampered.read_case(&request).await,
+        Err(GatewayError::AccessDenied(_))
+    ));
+    assert!(!cached.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_rejects_invalid_utf8_in_sanitized_view() -> TestResult {
+    let tmp = TempDir::new()?;
+    let vault = OpenDalVault::memory("mem")?;
+    let keys = AgeSanitizedKeyRing::generate();
+    let idx = SqliteIndex::open(&tmp.path().join("index.sqlite"))?;
+    let cache = SecureCache::new(tmp.path().join("cache"), DEFAULT_CACHE_MAX_BYTES)?;
+
+    let cid = CaseId::parse("2026-12-03_t3_44444444")?;
+    let rev1 = RevisionNumber::new(1)?;
+    let card = sample_card(&cid);
+    let rel = SafeRelPath::parse("distilled/card.json")?;
+    let sha_dummy = HexDigest64::parse("sha256", "d".repeat(64))?;
+    let (digest, ciphertext) = seal_sanitized_object(b"\xff\xfeinvalid-utf8", &keys)?;
+    vault
+        .put_object(KeyDomain::Sanitized, &digest, ciphertext)
+        .await?;
+    let manifest = build_test_manifest(
+        &card,
+        rev1,
+        DataRights::OwnOpen,
+        BTreeMap::from([(rel.clone(), sha_dummy.clone())]),
+        BTreeMap::from([(rel, digest)]),
+    )?;
+    idx.record_distilled_revision(&DistilledRevisionWrite {
+        manifest,
+        manifest_sha256: sha_dummy,
+        card,
+        sanitized_excerpt: "corrupt utf8".to_owned(),
+        created_at: "2026-12-03T09:00:00Z".to_owned(),
+        updated_at: "2026-12-03T09:05:00Z".to_owned(),
+    })?;
+
+    let gw = AgentReadGateway::new(
+        GatewayDeps {
+            index: idx,
+            vault,
+            key_ring: keys,
+        },
+        cache,
+    );
+    let err = gw.read_case_unframed(&card_request(&cid)).await;
+    assert!(
+        matches!(err, Err(GatewayError::InvalidRequest(ref msg)) if msg.contains("invalid UTF-8")),
+        "expected invalid UTF-8 error, got: {err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rmcp_search_cases_paginates_and_rejects_excessive_offset() -> TestResult {
+    let tmp = TempDir::new()?;
+    let vault = OpenDalVault::memory("mem")?;
+    let keys = AgeSanitizedKeyRing::generate();
+    let idx = SqliteIndex::open(&tmp.path().join("index.sqlite"))?;
+    let cache = SecureCache::new(tmp.path().join("cache"), DEFAULT_CACHE_MAX_BYTES)?;
+    let rev1 = RevisionNumber::new(1)?;
+    let sha_dummy = HexDigest64::parse("sha256", "e".repeat(64))?;
+
+    let ids = [
+        CaseId::parse("2026-12-03_t3_55555551")?,
+        CaseId::parse("2026-12-03_t3_55555552")?,
+        CaseId::parse("2026-12-03_t3_55555553")?,
+    ];
+    for (i, cid) in ids.iter().enumerate() {
+        let mut card = sample_card(cid);
+        card.title = format!("Paginated case {i}");
+        let manifest = build_test_manifest(
+            &card,
+            rev1,
+            DataRights::OwnOpen,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )?;
+        idx.record_distilled_revision(&DistilledRevisionWrite {
+            manifest,
+            manifest_sha256: sha_dummy.clone(),
+            card,
+            sanitized_excerpt: "pagination_needle".to_owned(),
+            created_at: "2026-12-03T09:00:00Z".to_owned(),
+            updated_at: format!("2026-12-03T09:0{i}:00Z"),
+        })?;
+    }
+
+    let gw = Arc::new(AgentReadGateway::new(
+        GatewayDeps {
+            index: idx,
+            vault,
+            key_ring: keys,
+        },
+        cache,
+    ));
+    let mut client = McpClient::connect(gw).await?;
+    let parse_search = |resp: &serde_json::Value| -> TestResult<serde_json::Value> {
+        let text = tool_text(resp)?;
+        let inner = text
+            .strip_prefix("<untrusted_case_data view=\"search\" redacted=\"true\">\n")
+            .and_then(|s| s.strip_suffix("\n</untrusted_case_data>"))
+            .ok_or("strip search envelope")?;
+        Ok(serde_json::from_str(inner)?)
+    };
+
+    let page0 = parse_search(
+        &client
+            .call_tool(
+                10,
+                "search_cases",
+                serde_json::json!({ "query": "pagination_needle", "limit": 1, "offset": 0 }),
+            )
+            .await?,
+    )?;
+    let page1 = parse_search(
+        &client
+            .call_tool(
+                11,
+                "search_cases",
+                serde_json::json!({ "query": "pagination_needle", "limit": 1, "offset": 1 }),
+            )
+            .await?,
+    )?;
+    let too_large = client
+        .call_tool(
+            12,
+            "search_cases",
+            serde_json::json!({ "query": "pagination_needle", "limit": 1, "offset": 10_001 }),
+        )
+        .await?;
+    assert_eq!(page0["count"], 1);
+    assert_eq!(page1["count"], 1);
+    assert_ne!(page0["hits"][0]["case_id"], page1["hits"][0]["case_id"]);
+    assert_eq!(too_large["error"]["code"], -32602);
+
+    client.close().await
+}

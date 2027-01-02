@@ -1,13 +1,16 @@
-use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
-use docket_adapters::hash::sha256_digest;
 use docket_index::{IndexReader, IndexedRevisionRecord, ReadOnlySqliteIndex, SqliteIndex};
+use docket_pipeline::hash::sha256_digest;
 use docket_spec::{CaseId, CaseManifest, RevisionNumber, SafeRelPath};
 use docket_vault::{
-    AgeRawKeyRing, AgeSanitizedKeyRing, SanitizedKeyRing, SanitizedVaultReader, UploadVerifyReport,
-    VaultMeta, scrub_revision, upload_and_verify_revision_with_manifest_bytes,
+    AgeSanitizedKeyRing, SanitizedKeyRing, SanitizedVaultReader, VaultError, VaultMeta,
+};
+use docket_vault_raw::{
+    AgeRawKeyRing, StagedFileSource, UploadVerifyReport, scrub_revision,
+    upload_and_verify_revision_from_source,
 };
 use serde_json::json;
 
@@ -133,16 +136,28 @@ pub(super) fn validate_manifest_binding(
     Ok(())
 }
 
-struct StagedBundle {
-    manifest: CaseManifest,
-    manifest_bytes: Vec<u8>,
-    files: BTreeMap<SafeRelPath, Bytes>,
+struct DirStagedFileSource {
+    dir: PathBuf,
 }
 
-fn load_staged_bundle(
+impl StagedFileSource for DirStagedFileSource {
+    fn read_file(&self, rel: &SafeRelPath) -> Result<Bytes, VaultError> {
+        staging::read_file(&self.dir, rel)
+            .map(Bytes::from)
+            .map_err(|(_, message)| VaultError::Backend(message))
+    }
+}
+
+struct StagedRevision {
+    dir: PathBuf,
+    manifest: CaseManifest,
+    manifest_bytes: Vec<u8>,
+}
+
+fn load_staged_revision(
     paths: &VaultPaths,
     rev_rec: &IndexedRevisionRecord,
-) -> CommandResult<StagedBundle> {
+) -> CommandResult<StagedRevision> {
     let dir = staging::required_directory(paths, rev_rec)?;
     let (manifest, manifest_bytes) = staging::read_manifest(&dir, rev_rec)?;
     if manifest.classification() != rev_rec.original_classification
@@ -153,14 +168,10 @@ fn load_staged_bundle(
         ));
     }
     staging::validate_tree(&dir, &manifest)?;
-    let mut files = BTreeMap::new();
-    for rel in manifest.files_blake3().keys() {
-        files.insert(rel.clone(), Bytes::from(staging::read_file(&dir, rel)?));
-    }
-    Ok(StagedBundle {
+    Ok(StagedRevision {
+        dir,
         manifest,
         manifest_bytes,
-        files,
     })
 }
 
@@ -197,21 +208,22 @@ pub(super) async fn upload(
             record.state.as_str()
         )));
     }
-    let StagedBundle {
+    let StagedRevision {
+        dir,
         manifest,
         manifest_bytes,
-        files,
-    } = load_staged_bundle(paths, record)?;
+    } = load_staged_revision(paths, record)?;
+    let source = DirStagedFileSource { dir };
     let (vault, san_keys) = super::open_primary(paths)?;
     let raw_keys = AgeRawKeyRing::load_file(&paths.raw_key).map_err(failure)?;
     verify_vault_split_keys(&vault, &san_keys, &raw_keys).await?;
-    let (report, proof) = upload_and_verify_revision_with_manifest_bytes(
+    let (report, proof) = upload_and_verify_revision_from_source(
         &vault,
         &san_keys,
         &raw_keys,
         &manifest,
         &manifest_bytes,
-        &files,
+        &source,
     )
     .await
     .map_err(failure)?;

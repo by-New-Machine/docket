@@ -275,7 +275,7 @@ If you upload without the CLI, use a trusted client over TLS or a private tunnel
 1. **`PUT /v1/vault/meta`** — Upload `vault.meta.json`. Verify the recipients match the trusted workstation before uploading objects.
 2. **`PUT /v1/objects/{domain}/{digest}`** — Upload each age-encrypted object using `raw` or `sanitized` as `{domain}` and the filename without `.zst.age` as `{digest}`. Read each object back with `GET` and compare the ciphertext.
 3. **`PUT /v1/refs/{case_id}/{revision}`** — Upload the encrypted reference last (atomic commit point). Read its bytes back with `GET` and confirm the revision appears in `GET /v1/refs`. A successful `PUT` returns `204`.
-4. **`PUT /v1/proofs/{case_id}/{revision}`** — Optionally store the `<= 64 KiB` JSON verification proof.
+4. **`GET` / `PUT /v1/proofs/{case_id}/{revision}`** — Optionally store or retrieve the `<= 64 KiB` JSON verification proof.
 
 ## Enable read-only MCP
 
@@ -311,7 +311,7 @@ sudo install -o docket -g docket -m 0600 sanitized.agekey /var/lib/docket/keys/
 sudo install -o docket -g docket -m 0600 index.sqlite /var/lib/docket/
 ```
 
-**Hot-reloading `index.sqlite` without restart (systemd):** Once MCP is active, `docketd` tracks `(device, inode, mtime)` of `index.sqlite` and automatically reloads a fresh standalone snapshot (`PRAGMA journal_mode=DELETE`) when replaced atomically by rename—with no service restart:
+**Hot-reloading `index.sqlite` without restart (systemd):** Once MCP is active, `docketd` tracks `(device, inode, mtime)` of `index.sqlite` and automatically reloads a fresh standalone snapshot (`PRAGMA journal_mode=DELETE`, such as one built with `docket index rebuild --output index.sqlite`) when replaced atomically by rename—with no service restart and a clean single retry if a swap occurs mid-read:
 
 ```bash
 sudo install -o docket -g docket -m 0600 index.sqlite /var/lib/docket/index.sqlite.next

@@ -556,7 +556,7 @@ fn sync_and_collect_report_oversized_records_distinct_from_malformed() -> TestRe
         &mut oversized,
         br#"{"type":"user","cwd":"/work","message":{"content":"secret-oversized-marker"},"timestamp":"2026-12-01T10:00:00Z"}"#,
     )?;
-    oversized.set_len(docket_adapters::DEFAULT_MAX_DECOMPRESSED_BYTES + 1)?;
+    oversized.set_len(docket_pipeline::DEFAULT_MAX_DECOMPRESSED_BYTES + 1)?;
     drop(oversized);
 
     let strict_err = cli.run(&["sync", "--source", "claude", "--claude-dir", "claude"], 1)?;
