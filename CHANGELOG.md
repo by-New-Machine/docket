@@ -4,9 +4,15 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ## [Unreleased]
 
+## [0.4.3] - 2027-01-03
+
 ### Added
 
 - **Executable held-out regression gate & git-diff editable surface guard (`docket-improve`, #26, #27):** Added `EditableSurface` (strict git-diff attribution enforcing allowlisted modules, denylisted `ProtectedPaths`, and sanitized git metadata/index checks), `EvalScope` (binding proposals, `EvalLoopReport`, and gate reports to an exact model/domain pair), and `PairedEvalGate` (fresh paired incumbent-vs-candidate evaluation over disjoint train/held-out splits with equal retry budgets, `InfraFault` anti-dodge, floor-divided signed deltas, critical-regression veto, and fail-closed rollback enforcement).
+
+### Fixed
+
+- **Bounded WAL purge retry budget & shared plugin pipe-join deadline (`docket-index`, `docket-pipeline`, #41):** Bounded `checkpoint_purge` `PRAGMA wal_checkpoint(TRUNCATE)` retries to a 1-second wall-clock budget while preserving fail-closed `pending_purges` retention on busy writers, shared a single `PIPE_JOIN_GRACE` (`200ms`) deadline across stdout/stderr in `PluginAdapter` so timed-out plugins with detached grandchildren never double-wait, and stabilized slow macOS/Windows test fixtures.
 
 ## [0.4.2] - 2027-01-03
 
