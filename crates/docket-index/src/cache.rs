@@ -254,7 +254,7 @@ impl SecureCache {
             return Err(err);
         }
         touch_modified(&path, file);
-        self.budget.touch(&path, size);
+        self.budget.touch(&path);
         Ok(Some(Bytes::from(bytes)))
     }
 
@@ -374,12 +374,50 @@ impl SecureCache {
         guard.record_put(&self.root, path.to_path_buf(), size)
     }
 
+    pub fn cached_case_ids(&self) -> Result<Vec<CaseId>, IndexError> {
+        checked_directory(&self.root, MissingDirectory::Allow)?;
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut case_ids = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            if file_name
+                .as_encoded_bytes()
+                .starts_with(CACHE_TMP_PREFIX.as_bytes())
+            {
+                continue;
+            }
+            let meta = match entry.path().symlink_metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            if let Some(name) = file_name.to_str()
+                && let Ok(case_id) = CaseId::parse(name)
+            {
+                case_ids.push(case_id);
+            }
+        }
+        case_ids.sort();
+        Ok(case_ids)
+    }
+
     pub fn purge_case(&self, case_id: &CaseId) -> Result<(), IndexError> {
         let mut guard = self.budget.lock()?;
         let dir = self.root.join(case_id.as_str());
         match checked_directory(&dir, MissingDirectory::Reject) {
             Ok(_) => guard.purge(&self.root, &dir).map_err(IndexError::from),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                guard.forget_dir(&dir);
+                Ok(())
+            }
             Err(e) => Err(e.into()),
         }
     }

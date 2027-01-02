@@ -1,5 +1,5 @@
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -165,13 +165,14 @@ impl SpoolArtifact {
 }
 
 fn create_private_spool_dir() -> io::Result<TempDir> {
-    let dir = tempfile::Builder::new().prefix("docket-spool-").tempdir()?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("docket-spool-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    Ok(dir)
+    builder.tempdir()
 }
 
 fn create_private_chunk_file(dir: &Path, index: usize) -> io::Result<File> {
@@ -253,6 +254,7 @@ impl ActiveChunk {
 pub struct SpoolWriter {
     limits: RolloutLimits,
     chunk_cap: usize,
+    spool_on_first_write: bool,
     total_bytes: u64,
     hasher: Sha256,
     single_buf: Vec<u8>,
@@ -286,7 +288,8 @@ impl SpoolWriter {
             .max(1)
             .min(single_cap.max(1))
             .min(max_part);
-        let initial_cap = if hint_total_bytes > limits.single_object_bytes {
+        let spool_on_first_write = hint_total_bytes > limits.single_object_bytes;
+        let initial_cap = if spool_on_first_write {
             0
         } else {
             usize::try_from(hint_total_bytes)
@@ -297,6 +300,7 @@ impl SpoolWriter {
         Self {
             limits,
             chunk_cap,
+            spool_on_first_write,
             total_bytes: 0,
             hasher: Sha256::new(),
             single_buf: Vec::with_capacity(initial_cap),
@@ -393,11 +397,22 @@ impl SpoolWriter {
         }
         self.total_bytes = next_total;
         self.hasher.update(data);
-        if self.spool_dir.is_none() && self.total_bytes > self.limits.single_object_bytes {
-            self.ensure_spool_started()?;
+        if self.spool_dir.is_none()
+            && (self.spool_on_first_write || self.total_bytes > self.limits.single_object_bytes)
+            && let Err(err) = self.ensure_spool_started()
+        {
+            if err.kind() == io::ErrorKind::FileTooLarge {
+                self.oversized = true;
+            }
+            return Err(err);
         }
         if self.spool_dir.is_some() {
-            self.write_spooled(data)?;
+            if let Err(err) = self.write_spooled(data) {
+                if err.kind() == io::ErrorKind::FileTooLarge {
+                    self.oversized = true;
+                }
+                return Err(err);
+            }
         } else {
             self.single_buf.extend_from_slice(data);
         }
@@ -505,5 +520,38 @@ impl Read for SpoolReader {
         }
         self.writer.push_io(&buf[..n])?;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exceeding_max_spool_chunks_sets_oversized_flag() -> Result<(), Box<dyn std::error::Error>> {
+        let limits = RolloutLimits {
+            single_object_bytes: 16,
+            chunk_bytes: 8,
+            max_raw_bytes: 1024 * 1024,
+            ..RolloutLimits::default()
+        };
+        let mut writer = SpoolWriter::new(64, limits);
+        let dummy_sha = HexDigest64::parse("sha256", "a".repeat(64))?;
+        let dummy_b3 = Blake3Digest::parse("b".repeat(64))?;
+        writer.finished_chunks = (1..=MAX_SPOOL_CHUNKS)
+            .map(|index| SpoolChunkMeta {
+                index,
+                size_bytes: 8,
+                sha256: dummy_sha.clone(),
+                blake3: dummy_b3.clone(),
+            })
+            .collect();
+        let err = writer
+            .push_io(b"overflow")
+            .err()
+            .ok_or("expected FileTooLarge when exceeding MAX_SPOOL_CHUNKS")?;
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        assert!(writer.is_oversized());
+        Ok(())
     }
 }

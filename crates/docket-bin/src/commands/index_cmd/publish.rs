@@ -114,6 +114,8 @@ fn capture_index_stamp(path: &Path) -> CommandResult<Option<IndexFileStamp>> {
     }))
 }
 
+const POLICY_MERGE_PAGE_SIZE: usize = 1_000;
+
 fn merge_policies_from_file(
     path: &Path,
     policies: &mut BTreeMap<CaseId, RebuiltCasePolicy>,
@@ -124,17 +126,30 @@ fn merge_policies_from_file(
             path.display()
         ))
     })?;
-    let loaded = existing.list_case_policies().map_err(|err| {
-        failure(format!(
-            "failed to load existing index policies at {} (pass --fresh to discard local ratchets): {err}",
-            path.display()
-        ))
-    })?;
-    for (case_id, policy) in loaded {
-        policies
-            .entry(case_id)
-            .and_modify(|curr| *curr = curr.ratchet(policy))
-            .or_insert(policy);
+    let mut cursor: Option<CaseId> = None;
+    loop {
+        let loaded = existing
+            .list_case_policies_after(cursor.as_ref(), POLICY_MERGE_PAGE_SIZE)
+            .map_err(|err| {
+                failure(format!(
+                    "failed to load existing index policies at {} (pass --fresh to discard local ratchets): {err}",
+                    path.display()
+                ))
+            })?;
+        if loaded.is_empty() {
+            break;
+        }
+        let page_len = loaded.len();
+        cursor = loaded.keys().next_back().cloned();
+        for (case_id, policy) in loaded {
+            policies
+                .entry(case_id)
+                .and_modify(|curr| *curr = curr.ratchet(policy))
+                .or_insert(policy);
+        }
+        if page_len < POLICY_MERGE_PAGE_SIZE {
+            break;
+        }
     }
     Ok(())
 }
@@ -200,24 +215,24 @@ pub(super) fn validate_target(
     let name = target
         .file_name()
         .ok_or_else(|| invalid_argument("rebuild target must include a filename"))?;
+    #[cfg(unix)]
     if require_private_parent {
-        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        if parent
+            .symlink_metadata()
+            .map_err(failure)?
+            .permissions()
+            .mode()
+            & 0o077
+            != 0
         {
-            use std::os::unix::fs::PermissionsExt;
-            if parent
-                .symlink_metadata()
-                .map_err(failure)?
-                .permissions()
-                .mode()
-                & 0o077
-                != 0
-            {
-                return Err(failure(
-                    "index rebuild --apply requires a private vault home (0700)",
-                ));
-            }
+            return Err(failure(
+                "index rebuild --apply requires a private vault home (0700)",
+            ));
         }
     }
+    #[cfg(not(unix))]
+    let _ = require_private_parent;
     let resolved = parent.join(name);
     match resolved.symlink_metadata() {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {

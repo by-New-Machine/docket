@@ -485,3 +485,118 @@ fn lru_eviction_scales_over_1200_entries_without_budget_drift() -> TestResult {
     assert!(!paths[0].1.exists());
     Ok(())
 }
+
+#[test]
+fn read_verified_racing_with_purge_cannot_resurrect_phantom_budget() -> TestResult {
+    let dir = TempDir::new()?;
+    let rel = SafeRelPath::parse("distilled/card.json")?;
+    let rev = RevisionNumber::new(1)?;
+    let payload = [b'p'; 32];
+    let digest = Blake3Digest::parse(blake3::hash(&payload).to_hex().to_string())?;
+    // Budget fits exactly two 32-byte entries.
+    let cache = SecureCache::new(dir.path().join("cache"), 64)?;
+
+    let victim = CaseId::parse("race-victim")?;
+    let keep_a = CaseId::parse("race-keep-a")?;
+    let keep_b = CaseId::parse("race-keep-b")?;
+
+    for round in 0..32_u32 {
+        let rev_n = RevisionNumber::new(round + 1)?;
+        cache.write_verified_atomic(&victim, rev_n, &rel, &payload, Some(&digest), None)?;
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> TestResult {
+            let reader = scope.spawn(|| {
+                barrier.wait();
+                let _ = cache.read_verified(&victim, rev_n, &rel, Some(&digest), None);
+            });
+            let purger = scope.spawn(|| {
+                barrier.wait();
+                cache.purge_case(&victim)
+            });
+            reader.join().map_err(|_| "reader panicked")?;
+            purger.join().map_err(|_| "purger panicked")??;
+            Ok(())
+        })?;
+    }
+
+    assert!(!cache.root().join(victim.as_str()).exists());
+    // If any racing `touch` resurrected phantom bytes for `victim`, writing two 32-byte entries
+    // into a 64-byte budget would evict `keep_a`. Both must stay resident.
+    let path_a = cache.write_verified_atomic(&keep_a, rev, &rel, &payload, Some(&digest), None)?;
+    let path_b = cache.write_verified_atomic(&keep_b, rev, &rel, &payload, Some(&digest), None)?;
+    assert!(path_a.exists());
+    assert!(path_b.exists());
+    Ok(())
+}
+
+#[test]
+fn external_deletion_followed_by_purge_or_eviction_succeeds_with_accurate_budget() -> TestResult {
+    let dir = TempDir::new()?;
+    let rel = SafeRelPath::parse("distilled/card.json")?;
+    let rev = RevisionNumber::new(1)?;
+    let payload = [b'e'; 16];
+    let digest = Blake3Digest::parse(blake3::hash(&payload).to_hex().to_string())?;
+
+    // Part A: external deletion + purge_case must still drop in-memory budget accounting.
+    let cache_a = SecureCache::new(dir.path().join("cache-a"), 32)?;
+    let id1 = CaseId::parse("ext-purge-1")?;
+    let id2 = CaseId::parse("ext-purge-2")?;
+    let id3 = CaseId::parse("ext-purge-3")?;
+    let p1 = cache_a.write_verified_atomic(&id1, rev, &rel, &payload, Some(&digest), None)?;
+    let p2 = cache_a.write_verified_atomic(&id2, rev, &rel, &payload, Some(&digest), None)?;
+    assert!(p1.exists() && p2.exists());
+    std::fs::remove_dir_all(cache_a.root().join(id1.as_str()))?;
+    cache_a.purge_case(&id1)?;
+    let p3 = cache_a.write_verified_atomic(&id3, rev, &rel, &payload, Some(&digest), None)?;
+    assert!(
+        p2.exists() && p3.exists(),
+        "purge_case on an already-deleted dir must reclaim its in-memory budget"
+    );
+
+    // Part B: external deletion + write triggering evict_lru must succeed without NotFound.
+    let cache_b = SecureCache::new(dir.path().join("cache-b"), 32)?;
+    let e1 = CaseId::parse("ext-evict-1")?;
+    let e2 = CaseId::parse("ext-evict-2")?;
+    let e3 = CaseId::parse("ext-evict-3")?;
+    let ep1 = cache_b.write_verified_atomic(&e1, rev, &rel, &payload, Some(&digest), None)?;
+    let ep2 = cache_b.write_verified_atomic(&e2, rev, &rel, &payload, Some(&digest), None)?;
+    assert!(ep1.exists() && ep2.exists());
+    std::fs::remove_dir_all(cache_b.root().join(e1.as_str()))?;
+    let ep3 = cache_b.write_verified_atomic(&e3, rev, &rel, &payload, Some(&digest), None)?;
+    assert!(ep2.exists() && ep3.exists());
+    Ok(())
+}
+
+#[test]
+fn startup_scan_cleans_aged_orphan_temps_and_lists_cached_case_ids() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path().join("cache");
+    let valid_case = CaseId::parse("2026-12-03_t3_12345678")?;
+    let rev = RevisionNumber::new(1)?;
+    let rel = SafeRelPath::parse("distilled/card.json")?;
+    let data = b"{\"ok\":true}";
+    let digest = Blake3Digest::parse(blake3::hash(data).to_hex().to_string())?;
+
+    {
+        let initial = SecureCache::new(&root, 1024)?;
+        initial.write_verified_atomic(&valid_case, rev, &rel, data, Some(&digest), None)?;
+    }
+
+    let old_time = SystemTime::now() - Duration::from_secs(7200);
+    let root_orphan = root.join(".tmp-cache-root-orphan");
+    let case_orphan = root
+        .join(valid_case.as_str())
+        .join(".tmp-cache-case-orphan");
+    let fresh_tmp = root.join(valid_case.as_str()).join(".tmp-cache-fresh");
+    File::create(&root_orphan)?.set_modified(old_time)?;
+    File::create(&case_orphan)?.set_modified(old_time)?;
+    File::create(&fresh_tmp)?;
+    std::fs::create_dir(root.join("not a valid case id"))?;
+
+    let reopened = SecureCache::new(&root, 1024)?;
+    assert!(!root_orphan.exists());
+    assert!(!case_orphan.exists());
+    assert!(fresh_tmp.exists());
+    assert_eq!(reopened.cached_case_ids()?, vec![valid_case]);
+    Ok(())
+}

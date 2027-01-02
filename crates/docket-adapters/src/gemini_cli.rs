@@ -187,7 +187,7 @@ impl GeminiCliAdapter {
         select: impl Fn(Recording) -> T,
     ) -> Result<Vec<T>, AdapterError> {
         let mut selected = BTreeMap::new();
-        let mut oversized = false;
+        let mut oversized_reason: Option<String> = None;
         files::visit(
             &self.root_dir,
             requested,
@@ -199,7 +199,9 @@ impl GeminiCliAdapter {
                     record,
                 } = data
                 else {
-                    oversized = true;
+                    if let files::Transcript::Oversized(reason) = data {
+                        oversized_reason.get_or_insert(reason);
+                    }
                     return;
                 };
                 let Some(id) = record.field("sessionId") else {
@@ -220,10 +222,10 @@ impl GeminiCliAdapter {
                 }
             },
         )?;
-        if oversized && selected.is_empty() {
-            return Err(AdapterError::OversizedRecord(
-                "Gemini CLI session exceeds 128 MiB".to_owned(),
-            ));
+        if let Some(reason) = oversized_reason
+            && selected.is_empty()
+        {
+            return Err(AdapterError::OversizedRecord(reason));
         }
         Ok(selected.into_values().map(|(_, item)| item).collect())
     }

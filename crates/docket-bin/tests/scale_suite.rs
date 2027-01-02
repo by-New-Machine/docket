@@ -514,3 +514,100 @@ fn sync_batch_sqlite_snapshot_and_explicit_missing_vault_dir_status_error() -> T
 
     Ok(())
 }
+
+#[test]
+fn export_streams_training_reviews_larger_than_4_mib() -> TestResult {
+    let fx = ScaleFixture::new()?;
+    fx.run(&["init"], 0)?;
+    fs::write(
+        fx.path("home/policy.toml"),
+        "schema_version = \"0.2\"\ndata_rights = \"own_open\"\nallow_export = true\n",
+    )?;
+
+    let claude_dir = fx.path("claude/proj");
+    fs::create_dir_all(&claude_dir)?;
+    write_claude_session(
+        &claude_dir,
+        "stream-reviews",
+        &fx.path("repo"),
+        "2026-12-03T10:00:00Z",
+        "streaming training review export test",
+    )?;
+    let synced = fx.json(&[
+        "sync",
+        "--source",
+        "claude",
+        "--claude-dir",
+        "claude",
+        "--upload",
+        "--purge-staging",
+    ])?;
+    assert_eq!(synced["uploaded"], 1);
+
+    let listed = fx.json(&["list", "--limit", "10"])?;
+    let case_id = listed
+        .as_array()
+        .and_then(|rows| rows.first())
+        .and_then(|row| row["case_id"].as_str())
+        .ok_or("missing synced case")?
+        .to_owned();
+    let conn = Connection::open(fx.path("home/index.sqlite"))?;
+    let manifest_sha: String = conn.query_row(
+        "SELECT manifest_sha256 FROM revisions WHERE case_id = ?1 AND revision = 1",
+        [case_id.as_str()],
+        |row| row.get(0),
+    )?;
+    drop(conn);
+
+    // Write > 4 MiB (~22,000 lines) of private 0600 training-review JSONL, placing the matching
+    // record at the very end to prove full streaming parse + streaming BLAKE3 re-hash.
+    let reviews_path = fx.path("large-training-reviews.jsonl");
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut writer = std::io::BufWriter::new(opts.open(&reviews_path)?);
+    let dummy_sha = "a".repeat(64);
+    for idx in 0..22_000_u32 {
+        writeln!(
+            writer,
+            r#"{{"case_id":"2026-12-03_t3_{idx:08x}","revision":1,"manifest_sha256":"{dummy_sha}","training_eligibility":"approved","provider":"openai","terms_reference":"tos/enterprise-2026:v1"}}"#
+        )?;
+    }
+    writeln!(
+        writer,
+        r#"{{"case_id":"{case_id}","revision":1,"manifest_sha256":"{manifest_sha}","training_eligibility":"approved","provider":"openai","terms_reference":"tos/enterprise-2026:v1"}}"#
+    )?;
+    writer.flush()?;
+    drop(writer);
+
+    let reviews_len = fs::metadata(&reviews_path)?.len();
+    assert!(
+        reviews_len > 4 * 1024 * 1024,
+        "expected > 4 MiB reviews file, got {reviews_len}"
+    );
+
+    let export_out = fx.path("sft-reviewed.jsonl");
+    let exported = fx.json(&[
+        "export",
+        "--format",
+        "sft",
+        "--output",
+        &export_out.to_string_lossy(),
+        "--allow-rights",
+        "own-open",
+        "--case-id",
+        &case_id,
+        "--training-reviews",
+        &reviews_path.to_string_lossy(),
+    ])?;
+    assert_eq!(exported["exported_cases"], 1);
+    assert_eq!(exported["skipped_unapproved"], 0);
+    let row: Value = serde_json::from_slice(&fs::read(&export_out)?)?;
+    assert_eq!(row["provenance"]["training_eligibility"], "approved");
+    assert_eq!(row["provenance"]["provider"], "openai");
+    Ok(())
+}

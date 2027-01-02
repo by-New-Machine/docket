@@ -37,7 +37,7 @@ fn checked_sidecar(path: &Path, suffix: &str) -> Result<Option<std::fs::Metadata
         .map_err(|_| IndexError::Storage("invalid index journal".into()))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SidecarStamp {
     #[cfg(unix)]
     device: u64,
@@ -68,7 +68,7 @@ fn sidecar_stamp(path: &Path, suffix: &str) -> Result<Option<SidecarStamp>, Inde
     }))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
     #[cfg(unix)]
     device: u64,
@@ -151,6 +151,7 @@ impl PooledReader {
 struct PoolState {
     generation: u64,
     last_dev_ino: (u64, u64),
+    swept_stamp: Option<FileStamp>,
     in_use: usize,
     idle: Vec<PooledReader>,
 }
@@ -158,14 +159,32 @@ struct PoolState {
 #[cfg(not(unix))]
 #[derive(Debug)]
 struct PoolState {
+    swept_stamp: Option<FileStamp>,
     in_use: usize,
 }
 
 #[derive(Debug)]
 struct ReloadingIndex {
     path: PathBuf,
+    cache: SecureCache,
     pool: Mutex<PoolState>,
     available: Condvar,
+}
+
+fn sweep_vault_only_cache(
+    cache: &SecureCache,
+    index: &ReadOnlySqliteIndex,
+) -> Result<(), IndexError> {
+    for case_id in cache.cached_case_ids()? {
+        let should_purge = match index.get_case(&case_id)? {
+            None => true,
+            Some(case) => case.classification.is_vault_only(),
+        };
+        if should_purge {
+            cache.purge_case(&case_id)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -205,18 +224,30 @@ impl Drop for SlotLease<'_> {
     }
 }
 
+#[cfg(unix)]
+struct CheckedOutReader<'a> {
+    lease: ReaderLease<'a>,
+    generation: u64,
+    last_dev_ino: (u64, u64),
+    swept_stamp: Option<FileStamp>,
+}
+
 impl ReloadingIndex {
-    fn new(path: &Path) -> Result<Self, IndexError> {
+    fn new(path: &Path, cache: SecureCache) -> Result<Self, IndexError> {
         let stamp = FileStamp::read(path)?;
         #[cfg(unix)]
         {
             let initial = PooledReader::open(path, &stamp, 0)?;
+            sweep_vault_only_cache(&cache, &initial.index)?;
             let last_dev_ino = initial.stamp.dev_ino();
+            let swept_stamp = Some(initial.stamp.clone());
             Ok(Self {
                 path: path.into(),
+                cache,
                 pool: Mutex::new(PoolState {
                     generation: 0,
                     last_dev_ino,
+                    swept_stamp,
                     in_use: 0,
                     idle: vec![initial],
                 }),
@@ -227,17 +258,22 @@ impl ReloadingIndex {
         {
             let index = ReadOnlySqliteIndex::open(path)?;
             stamp.verify(path)?;
+            sweep_vault_only_cache(&cache, &index)?;
             drop(index);
             Ok(Self {
                 path: path.into(),
-                pool: Mutex::new(PoolState { in_use: 0 }),
+                cache,
+                pool: Mutex::new(PoolState {
+                    swept_stamp: Some(stamp),
+                    in_use: 0,
+                }),
                 available: Condvar::new(),
             })
         }
     }
 
     #[cfg(unix)]
-    fn checkout(&self) -> Result<(ReaderLease<'_>, u64, (u64, u64)), IndexError> {
+    fn checkout(&self) -> Result<CheckedOutReader<'_>, IndexError> {
         let mut state = self
             .pool
             .lock()
@@ -252,15 +288,17 @@ impl ReloadingIndex {
         let reader = state.idle.pop();
         let generation = state.generation;
         let last_dev_ino = state.last_dev_ino;
+        let swept_stamp = state.swept_stamp.clone();
         drop(state);
-        Ok((
-            ReaderLease {
+        Ok(CheckedOutReader {
+            lease: ReaderLease {
                 owner: self,
                 reader,
             },
             generation,
             last_dev_ino,
-        ))
+            swept_stamp,
+        })
     }
 
     #[cfg(unix)]
@@ -276,13 +314,26 @@ impl ReloadingIndex {
         if state.generation == expected_gen || state.last_dev_ino != new_dev_ino {
             state.generation = state.generation.wrapping_add(1);
             state.last_dev_ino = new_dev_ino;
+            state.swept_stamp = None;
             state.idle.clear();
         }
         Ok(state.generation)
     }
 
+    #[cfg(unix)]
+    fn mark_swept(&self, generation: u64, stamp: FileStamp) -> Result<(), IndexError> {
+        let mut state = self
+            .pool
+            .lock()
+            .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+        if state.generation == generation {
+            state.swept_stamp = Some(stamp);
+        }
+        Ok(())
+    }
+
     #[cfg(not(unix))]
-    fn acquire_slot(&self) -> Result<SlotLease<'_>, IndexError> {
+    fn acquire_slot(&self) -> Result<(SlotLease<'_>, Option<FileStamp>), IndexError> {
         let mut state = self
             .pool
             .lock()
@@ -294,7 +345,35 @@ impl ReloadingIndex {
                 .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
         }
         state.in_use += 1;
-        Ok(SlotLease { owner: self })
+        let swept_stamp = state.swept_stamp.clone();
+        Ok((SlotLease { owner: self }, swept_stamp))
+    }
+
+    #[cfg(not(unix))]
+    fn mark_swept(&self, stamp: FileStamp) -> Result<(), IndexError> {
+        let mut state = self
+            .pool
+            .lock()
+            .map_err(|_| IndexError::Storage("index lock unavailable".into()))?;
+        state.swept_stamp = Some(stamp);
+        Ok(())
+    }
+
+    fn sweep_current(&self) -> Result<(), IndexError> {
+        let stamp = FileStamp::read(&self.path)?;
+        #[cfg(unix)]
+        {
+            let last_dev_ino = self
+                .pool
+                .lock()
+                .map_err(|_| IndexError::Storage("index lock unavailable".into()))?
+                .last_dev_ino;
+            if stamp.dev_ino() != last_dev_ino {
+                self.reject_old_journals()?;
+            }
+        }
+        let index = ReadOnlySqliteIndex::open(&self.path)?;
+        sweep_vault_only_cache(&self.cache, &index)
     }
 
     fn read<T>(
@@ -303,7 +382,12 @@ impl ReloadingIndex {
     ) -> Result<T, IndexError> {
         #[cfg(unix)]
         {
-            let (mut lease, mut generation, last_dev_ino) = self.checkout()?;
+            let CheckedOutReader {
+                mut lease,
+                mut generation,
+                last_dev_ino,
+                swept_stamp,
+            } = self.checkout()?;
             let stamp = FileStamp::read(&self.path)?;
             let needs_reopen = match lease.reader.as_ref() {
                 Some(reader) => reader.stamp != stamp,
@@ -319,10 +403,21 @@ impl ReloadingIndex {
                     self.reject_old_journals()?;
                 }
                 lease.reader = None;
+                let should_sweep = had_stale_reader || swept_stamp.as_ref() != Some(&stamp);
                 if had_stale_reader || stamp.dev_ino() != last_dev_ino {
                     generation = self.invalidate_pool(generation, stamp.dev_ino())?;
                 }
-                lease.reader = Some(PooledReader::open(&self.path, &stamp, generation)?);
+                let fresh = PooledReader::open(&self.path, &stamp, generation)?;
+                if should_sweep {
+                    sweep_vault_only_cache(&self.cache, &fresh.index)?;
+                    self.mark_swept(generation, fresh.stamp.clone())?;
+                }
+                lease.reader = Some(fresh);
+            } else if swept_stamp.as_ref() != Some(&stamp)
+                && let Some(reader) = lease.reader.as_ref()
+            {
+                sweep_vault_only_cache(&self.cache, &reader.index)?;
+                self.mark_swept(reader.generation, reader.stamp.clone())?;
             }
             let Some(reader) = lease.reader.as_ref() else {
                 return Err(IndexError::Storage("index reader missing".into()));
@@ -339,11 +434,14 @@ impl ReloadingIndex {
             lease.reader = None;
             if next.dev_ino() == current_dev_ino {
                 let _ = self.invalidate_pool(current_gen, current_dev_ino);
+                let _ = self.sweep_current();
                 return Err(IndexError::Storage("index changed during read".into()));
             }
             self.reject_old_journals()?;
             let next_gen = self.invalidate_pool(current_gen, next.dev_ino())?;
             let fresh = PooledReader::open(&self.path, &next, next_gen)?;
+            sweep_vault_only_cache(&self.cache, &fresh.index)?;
+            self.mark_swept(next_gen, fresh.stamp.clone())?;
             let retried = query(&fresh.index)?;
             fresh.stamp.verify(&self.path)?;
             lease.reader = Some(fresh);
@@ -351,22 +449,31 @@ impl ReloadingIndex {
         }
         #[cfg(not(unix))]
         {
-            let _slot = self.acquire_slot()?;
+            let (_slot, mut swept_stamp) = self.acquire_slot()?;
             for attempt in 0..2 {
                 let stamp = FileStamp::read(&self.path)?;
                 let index = ReadOnlySqliteIndex::open(&self.path)?;
                 if stamp.verify(&self.path).is_err() {
+                    let _ = self.sweep_current();
                     if attempt == 0 && !FileStamp::read(&self.path)?.has_active_journal() {
+                        swept_stamp = None;
                         continue;
                     }
                     return Err(IndexError::Storage("index changed during read".into()));
+                }
+                if swept_stamp.as_ref() != Some(&stamp) {
+                    sweep_vault_only_cache(&self.cache, &index)?;
+                    self.mark_swept(stamp.clone())?;
+                    swept_stamp = Some(stamp.clone());
                 }
                 let value = query(&index)?;
                 drop(index);
                 if stamp.verify(&self.path).is_ok() {
                     return Ok(value);
                 }
+                let _ = self.sweep_current();
                 if attempt == 0 && !FileStamp::read(&self.path)?.has_active_journal() {
+                    swept_stamp = None;
                     continue;
                 }
                 return Err(IndexError::Storage("index changed during read".into()));
@@ -458,12 +565,12 @@ impl Gateway {
         cache: PathBuf,
         jobs: BlockingPool,
     ) -> Result<Self, DaemonError> {
+        let cache = SecureCache::new(cache, DEFAULT_CACHE_MAX_BYTES)?;
         let deps = GatewayDeps {
-            index: ReloadingIndex::new(index)?,
+            index: ReloadingIndex::new(index, cache.clone())?,
             vault: store.vault.clone(),
             key_ring: SharedKeys(keys),
         };
-        let cache = SecureCache::new(cache, DEFAULT_CACHE_MAX_BYTES)?;
         Ok(Self {
             reader: Arc::new(AgentReadGateway::new(deps, cache)),
             jobs,
@@ -510,6 +617,7 @@ impl ServerHandler for Gateway {
                 if stamp.verify(path).is_ok() {
                     return Ok(result);
                 }
+                let sweep_res = index.sweep_current();
                 let next = FileStamp::read(path).map_err(|_| read_error())?;
                 #[cfg(unix)]
                 {
@@ -523,8 +631,12 @@ impl ServerHandler for Gateway {
                         return Err(read_error());
                     }
                 }
+                sweep_res.map_err(|_| read_error())?;
                 let retried = runtime.block_on(gateway.server().call_tool(request, context))?;
-                next.verify(path).map_err(|_| read_error())?;
+                if next.verify(path).is_err() {
+                    let _ = index.sweep_current();
+                    return Err(read_error());
+                }
                 Ok(retried)
             })
             .await
@@ -622,7 +734,9 @@ mod tests {
         SqliteIndex::open(&index_path)?.finalize_standalone()?;
         SqliteIndex::open(&replacement)?.finalize_standalone()?;
 
-        let reloading = ReloadingIndex::new(&index_path)?;
+        let cache =
+            super::SecureCache::new(dir.path().join("cache"), super::DEFAULT_CACHE_MAX_BYTES)?;
+        let reloading = ReloadingIndex::new(&index_path, cache)?;
         let calls = AtomicUsize::new(0);
         let stats = reloading.read(|idx| {
             let n = calls.fetch_add(1, Ordering::SeqCst);
@@ -648,6 +762,181 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(calls2.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn seed_test_case(
+        db: &docket_index::SqliteIndex,
+        case_id: &docket_spec::CaseId,
+        rights: docket_spec::DataRights,
+        sensitivity: docket_spec::Sensitivity,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeMap;
+
+        use docket_index::{DistilledRevisionWrite, IndexWriter};
+        use docket_spec::{
+            Blake3Digest, CaseCard, CaseManifest, CaseManifestInit, CaseMetrics, CaseSignals,
+            Classification, HexDigest64, LinkConfidence, ProjectMetadata, ProvenanceMetadata,
+            RevisionNumber, SafeRelPath,
+        };
+
+        let rev = RevisionNumber::new(1)?;
+        let rel = SafeRelPath::parse("distilled/card.json")?;
+        let sha = HexDigest64::parse("sha256", "a".repeat(64))?;
+        let b3 = Blake3Digest::parse(blake3::hash(b"{}").to_hex().to_string())?;
+        let card = CaseCard {
+            evidence: None,
+            case_id: case_id.clone(),
+            title: "cache sweep test".to_owned(),
+            repo_id: None,
+            parent_session_id: None,
+            stack: Vec::new(),
+            goal: "goal".to_owned(),
+            outcome: "success".to_owned(),
+            what_worked: Vec::new(),
+            dead_ends: Vec::new(),
+            error_tags: Vec::new(),
+            verification_commands: Vec::new(),
+            metrics: CaseMetrics {
+                event_count: 1,
+                tool_calls: 0,
+                duration_sec: 1,
+                models: Vec::new(),
+                total_tokens: None,
+                canonical_models: Vec::new(),
+                estimated_cost_micros: None,
+            },
+        };
+        let manifest = CaseManifest::new(CaseManifestInit {
+            schema_version: "0.2".to_owned(),
+            case_id: case_id.clone(),
+            revision: rev,
+            data_rights: rights,
+            sensitivity: Classification::new(rights, sensitivity).sensitivity(),
+            allow_export: true,
+            link_confidence: LinkConfidence::Exact,
+            project: ProjectMetadata {
+                repo_id: None,
+                cwd_hash: None,
+                branch: None,
+                base_commit: None,
+                final_commit: None,
+            },
+            provenance: ProvenanceMetadata {
+                clients: vec!["t3".to_owned()],
+                models: None,
+                home_rules_sha: None,
+                dotfiles_sha: None,
+                parent_session_id: None,
+            },
+            signals: CaseSignals {
+                outcome: "success".to_owned(),
+                verification_ran: false,
+                tests_passed: false,
+                human_corrections: 0,
+                benchmark_candidate: false,
+            },
+            artifacts: Vec::new(),
+            files_sha256: BTreeMap::from([(rel.clone(), sha.clone())]),
+            files_blake3: BTreeMap::from([(rel, b3)]),
+        })?;
+        db.record_distilled_revision(&DistilledRevisionWrite {
+            manifest,
+            manifest_sha256: sha,
+            card,
+            sanitized_excerpt: "excerpt".to_owned(),
+            created_at: "2026-12-03T09:00:00Z".to_owned(),
+            updated_at: "2026-12-03T09:05:00Z".to_owned(),
+        })?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_swap_to_vault_only_purges_cached_case_on_next_read_and_startup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use docket_index::{IndexReader, ReadOnlySqliteIndex, SqliteIndex};
+        use docket_spec::{
+            Blake3Digest, CaseId, DataRights, RevisionNumber, SafeRelPath, Sensitivity,
+        };
+
+        use super::{DEFAULT_CACHE_MAX_BYTES, ReloadingIndex, SecureCache};
+
+        let dir = TempDir::new()?;
+        let index_path = dir.path().join("index.sqlite");
+        let replacement = dir.path().join("replacement.sqlite");
+        let cache = SecureCache::new(dir.path().join("cache"), DEFAULT_CACHE_MAX_BYTES)?;
+
+        let case_open = CaseId::parse("2026-12-03_t3_11111111")?;
+        let case_ratchet = CaseId::parse("2026-12-03_t3_22222222")?;
+        let case_gone = CaseId::parse("2026-12-03_t3_99999999")?;
+        let rev = RevisionNumber::new(1)?;
+        let rel = SafeRelPath::parse("distilled/card.json")?;
+        let payload = b"{}";
+        let b3 = Blake3Digest::parse(blake3::hash(payload).to_hex().to_string())?;
+
+        {
+            let db = SqliteIndex::open(&index_path)?;
+            seed_test_case(&db, &case_open, DataRights::OwnOpen, Sensitivity::Normal)?;
+            seed_test_case(&db, &case_ratchet, DataRights::OwnOpen, Sensitivity::Normal)?;
+            db.finalize_standalone()?;
+        }
+
+        cache.write_verified_atomic(&case_open, rev, &rel, payload, Some(&b3), None)?;
+        cache.write_verified_atomic(&case_ratchet, rev, &rel, payload, Some(&b3), None)?;
+        cache.write_verified_atomic(&case_gone, rev, &rel, payload, Some(&b3), None)?;
+
+        // Startup sweep must immediately purge `case_gone` (not present in index) while retaining
+        // authorized open cases.
+        let reloading = ReloadingIndex::new(&index_path, cache.clone())?;
+        assert!(!cache.root().join(case_gone.as_str()).exists());
+        assert!(cache.root().join(case_open.as_str()).exists());
+        assert!(cache.root().join(case_ratchet.as_str()).exists());
+
+        // Hot-swap `index.sqlite` with a standalone snapshot where `case_ratchet` is now
+        // `client_nda` (`vault_only`).
+        {
+            let db = SqliteIndex::open(&replacement)?;
+            seed_test_case(&db, &case_open, DataRights::OwnOpen, Sensitivity::Normal)?;
+            seed_test_case(
+                &db,
+                &case_ratchet,
+                DataRights::ClientNda,
+                Sensitivity::Normal,
+            )?;
+            db.finalize_standalone()?;
+        }
+        fs::rename(&replacement, &index_path)?;
+
+        // Querying `stats()` (not `case_ratchet`) must still sweep and purge `case_ratchet`.
+        let stats = reloading.read(ReadOnlySqliteIndex::stats)?;
+        assert_eq!(stats.total_cases, 2);
+        assert!(
+            !cache.root().join(case_ratchet.as_str()).exists(),
+            "vault_only case must be purged from SecureCache on next read after hot-swap"
+        );
+        assert!(cache.root().join(case_open.as_str()).exists());
+
+        // Querying an unrelated case after a second hot-swap where `case_open` becomes `secret`
+        // must also purge `case_open`.
+        let replacement2 = dir.path().join("replacement2.sqlite");
+        {
+            let db = SqliteIndex::open(&replacement2)?;
+            seed_test_case(&db, &case_open, DataRights::OwnOpen, Sensitivity::Secret)?;
+            seed_test_case(
+                &db,
+                &case_ratchet,
+                DataRights::ClientNda,
+                Sensitivity::Normal,
+            )?;
+            db.finalize_standalone()?;
+        }
+        fs::rename(&replacement2, &index_path)?;
+
+        let summary = reloading.get_case(&case_ratchet)?;
+        assert!(summary.is_some());
+        assert!(!cache.root().join(case_open.as_str()).exists());
         Ok(())
     }
 }

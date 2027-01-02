@@ -72,20 +72,18 @@ impl LruState {
         }
     }
 
-    fn touch(&mut self, path: &Path, size: u64) {
-        if let Some((old_tick, old_size)) = self.entries.remove(path) {
-            self.order.remove(&(old_tick, path.to_path_buf()));
-            self.total_bytes = self.total_bytes.saturating_sub(old_size);
-        }
+    fn touch(&mut self, path: &Path) {
+        let Some((old_tick, size)) = self.entries.remove(path) else {
+            return;
+        };
+        self.order.remove(&(old_tick, path.to_path_buf()));
         let tick = self.alloc_tick();
         let owned = path.to_path_buf();
         self.order.insert((tick, owned.clone()), size);
         self.entries.insert(owned, (tick, size));
-        self.total_bytes = self.total_bytes.saturating_add(size);
     }
 
-    pub(super) fn purge(&mut self, root: &Path, dir: &Path) -> io::Result<()> {
-        fs::remove_dir_all(dir)?;
+    pub(super) fn forget_dir(&mut self, dir: &Path) {
         let matching: Vec<PathBuf> = self
             .entries
             .keys()
@@ -95,6 +93,15 @@ impl LruState {
         for path in matching {
             self.record_remove(&path);
         }
+    }
+
+    pub(super) fn purge(&mut self, root: &Path, dir: &Path) -> io::Result<()> {
+        if let Err(e) = fs::remove_dir_all(dir)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        self.forget_dir(dir);
         if self.total_bytes > self.max_bytes {
             self.evict_lru(root)?;
         }
@@ -141,9 +148,9 @@ impl Budget {
             .map_err(|_| io::Error::other("cache lock poisoned"))
     }
 
-    pub(super) fn touch(&self, path: &Path, size: u64) {
+    pub(super) fn touch(&self, path: &Path) {
         if let Ok(mut state) = self.state.lock() {
-            state.touch(path, size);
+            state.touch(path);
         }
     }
 }
@@ -180,6 +187,7 @@ fn cleanup_orphaned_temps(root: &Path, case_dir: &Path, now: SystemTime) -> io::
 }
 
 fn scan_initial(root: &Path) -> io::Result<Vec<(SystemTime, PathBuf, u64)>> {
+    let now = SystemTime::now();
     let mut files = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -189,12 +197,13 @@ fn scan_initial(root: &Path) -> io::Result<Vec<(SystemTime, PathBuf, u64)>> {
         };
         for entry in entries {
             let entry = entry?;
-            let meta = match entry.metadata() {
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 result => result?,
             };
             if meta.is_dir() {
-                dirs.push(entry.path());
+                dirs.push(path);
             } else if meta.is_file() {
                 if (dir == root || dir.parent() == Some(root))
                     && entry
@@ -202,10 +211,13 @@ fn scan_initial(root: &Path) -> io::Result<Vec<(SystemTime, PathBuf, u64)>> {
                         .as_encoded_bytes()
                         .starts_with(CACHE_TMP_PREFIX.as_bytes())
                 {
+                    if orphaned(&meta, now) {
+                        remove(root, &path)?;
+                    }
                     continue;
                 }
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                files.push((modified, entry.path(), meta.len()));
+                files.push((modified, path, meta.len()));
             }
         }
     }
@@ -221,9 +233,15 @@ fn remove(root: &Path, path: &Path) -> io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    checked_directory(parent, MissingDirectory::Reject)?;
-    if checked_file(path)?.is_some() {
-        fs::remove_file(path)?;
+    checked_directory(parent, MissingDirectory::Allow)?;
+    if !parent.exists() {
+        return Ok(());
+    }
+    if checked_file(path)?.is_some()
+        && let Err(e) = fs::remove_file(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
     }
     for dir in parent.ancestors() {
         if dir == root || fs::remove_dir(dir).is_err() {
@@ -231,4 +249,38 @@ fn remove(root: &Path, path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_does_not_resurrect_evicted_or_purged_paths() {
+        let mut lru = LruState::from_initial(100, Vec::new());
+        let p = PathBuf::from("/tmp/nonexistent-case/rev-1/distilled/card.json");
+        lru.touch(&p);
+        assert_eq!(lru.total_bytes, 0);
+        assert!(lru.entries.is_empty());
+        assert!(lru.order.is_empty());
+
+        lru.order.insert((1, p.clone()), 40);
+        lru.entries.insert(p.clone(), (1, 40));
+        lru.total_bytes = 40;
+        lru.next_tick = 2;
+
+        lru.touch(&p);
+        assert_eq!(lru.total_bytes, 40);
+        assert_eq!(lru.entries.get(&p), Some(&(2, 40)));
+        assert_eq!(lru.order.get(&(2, p.clone())), Some(&40));
+
+        lru.forget_dir(Path::new("/tmp/nonexistent-case"));
+        assert_eq!(lru.total_bytes, 0);
+        assert!(lru.entries.is_empty());
+
+        lru.touch(&p);
+        assert_eq!(lru.total_bytes, 0);
+        assert!(lru.entries.is_empty());
+        assert!(lru.order.is_empty());
+    }
 }

@@ -89,6 +89,28 @@ where
         Ok(revision)
     }
 
+    fn reverify_access(
+        &self,
+        case_id: &CaseId,
+        revision: RevisionNumber,
+    ) -> Result<(), GatewayError> {
+        let index = &self.deps.index;
+        let Some(case) = index.get_case(case_id)? else {
+            let _ = self.cache.purge_case(case_id);
+            return Err(GatewayError::NotFound(case_id.as_str().to_owned()));
+        };
+        self.check_access(case_id, case.classification)?;
+        let Some(rev) = index.get_revision(case_id, Some(revision))? else {
+            let _ = self.cache.purge_case(case_id);
+            return Err(GatewayError::NotFound(case_id.as_str().to_owned()));
+        };
+        let effective = case
+            .classification
+            .ratchet(rev.classification)
+            .ratchet(rev.original_classification);
+        self.check_access(case_id, effective)
+    }
+
     async fn verified_payload(
         &self,
         record: &IndexedRevisionRecord,
@@ -126,6 +148,7 @@ where
             &self.deps.key_ring,
             DEFAULT_MAX_DECOMPRESSED_BYTES,
         )?;
+        self.reverify_access(&record.case_id, record.revision)?;
         self.cache.write_verified_atomic(
             &record.case_id,
             record.revision,

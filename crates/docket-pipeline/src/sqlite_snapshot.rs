@@ -584,11 +584,17 @@ where
     }
 }
 
-#[cfg(unix)]
-fn restrict_dir_mode(path: &Path) -> Result<(), AdapterError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|e| AdapterError::SourceIo(format!("chmod temp dir failed: {e}")))
+fn create_private_snapshot_dir() -> Result<TempDir, AdapterError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("docket-sqlite-snap-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .map_err(|e| AdapterError::SourceIo(format!("create temp snapshot dir failed: {e}")))
 }
 
 fn resolve_and_validate_sqlite(
@@ -624,10 +630,7 @@ fn open_temp_snapshot(
     resolved: &Path,
     effective_backup_max: u64,
 ) -> Result<(TempDir, Connection), AdapterError> {
-    let tmp = TempDir::new()
-        .map_err(|e| AdapterError::SourceIo(format!("create temp snapshot dir failed: {e}")))?;
-    #[cfg(unix)]
-    restrict_dir_mode(tmp.path())?;
+    let tmp = create_private_snapshot_dir()?;
     let snap_path = tmp.path().join("snapshot.sqlite");
 
     let mut copied = false;

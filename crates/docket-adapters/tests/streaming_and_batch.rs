@@ -173,6 +173,143 @@ fn gemini_cli_spools_chunked_jsonl_beyond_single_object_limit() -> TestResult {
 }
 
 #[test]
+fn gemini_cli_spooled_jsonl_rejects_oversized_conversation_memory() -> TestResult {
+    let tmp = TempDir::new()?;
+    let chats = tmp.path().join("proj/chats");
+    fs::create_dir_all(&chats)?;
+    let path = chats.join("mem-cap.jsonl");
+    let mut file = fs::File::create(&path)?;
+    writeln!(
+        file,
+        "{}",
+        json!({"sessionId": "gem-mem", "projectHash": "p", "startTime": "2026-06-01T00:00:00Z"})
+    )?;
+    for i in 0..30usize {
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "id": format!("m-{i}"),
+                "type": if i % 2 == 0 { "user" } else { "gemini" },
+                "timestamp": format!("2026-06-01T00:00:{:02}Z", i % 60),
+                "content": format!("m-{i}-{}", "z".repeat(3000))
+            })
+        )?;
+    }
+    file.flush()?;
+
+    let limits = RolloutLimits {
+        single_object_bytes: 32 * 1024,
+        chunk_bytes: 16 * 1024,
+        max_raw_bytes: 1024 * 1024,
+        max_stream_bytes: 1024 * 1024,
+        max_line_bytes: 64 * 1024,
+        max_extracted_events_bytes: 16 * 1024,
+    };
+    let adapter = GeminiCliAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(limits);
+    let err = adapter
+        .load_session("gem-mem")
+        .err()
+        .ok_or("expected OversizedRecord when Conversation exceeds max_extracted_events_bytes")?;
+    assert!(
+        matches!(err, AdapterError::OversizedRecord(ref msg) if msg.contains("extracted events exceed")),
+        "unexpected error: {err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn gemini_cli_large_jsonl_discovery_returns_tail_updated_at_matching_load() -> TestResult {
+    let tmp = TempDir::new()?;
+    let chats = tmp.path().join("proj/chats");
+    fs::create_dir_all(&chats)?;
+
+    // Session 1: > 128 KiB so tail is well past the 64 KiB header window; updated_at comes from
+    // the final message timestamp in the tail.
+    let path1 = chats.join("tail-msg.jsonl");
+    let mut f1 = fs::File::create(&path1)?;
+    writeln!(
+        f1,
+        "{}",
+        json!({"sessionId": "gem-tail-msg", "projectHash": "p", "startTime": "2026-06-01T00:00:00Z"})
+    )?;
+    for i in 0..50usize {
+        writeln!(
+            f1,
+            "{}",
+            json!({
+                "id": format!("m-{i}"),
+                "type": if i % 2 == 0 { "user" } else { "gemini" },
+                "timestamp": format!("2026-06-01T00:{:02}:{:02}Z", i / 60, i % 60),
+                "content": format!("msg-{i}-{}", "q".repeat(3000))
+            })
+        )?;
+    }
+    f1.flush()?;
+    assert!(fs::metadata(&path1)?.len() > 128 * 1024);
+
+    // Session 2: > 128 KiB with a trailing `$set` updating `lastUpdated`.
+    let path2 = chats.join("tail-set.jsonl");
+    let mut f2 = fs::File::create(&path2)?;
+    writeln!(
+        f2,
+        "{}",
+        json!({"sessionId": "gem-tail-set", "projectHash": "p", "startTime": "2026-06-01T00:00:00Z"})
+    )?;
+    for i in 0..45usize {
+        writeln!(
+            f2,
+            "{}",
+            json!({
+                "id": format!("m-{i}"),
+                "type": if i % 2 == 0 { "user" } else { "gemini" },
+                "timestamp": format!("2026-06-01T01:00:{:02}Z", i % 60),
+                "content": format!("set-{i}-{}", "r".repeat(3000))
+            })
+        )?;
+    }
+    writeln!(
+        f2,
+        "{}",
+        json!({"$set": {"lastUpdated": "2026-06-01T09:30:00Z"}})
+    )?;
+    f2.flush()?;
+    assert!(fs::metadata(&path2)?.len() > 128 * 1024);
+
+    let limits = RolloutLimits {
+        single_object_bytes: 32 * 1024,
+        chunk_bytes: 16 * 1024,
+        max_raw_bytes: 1024 * 1024,
+        max_stream_bytes: 1024 * 1024,
+        max_line_bytes: 64 * 1024,
+        max_extracted_events_bytes: 2 * 1024 * 1024,
+    };
+    let adapter = GeminiCliAdapter::new(tmp.path().to_path_buf()).with_rollout_limits(limits);
+    let discovered = adapter.discover()?;
+    assert_eq!(discovered.len(), 2);
+
+    for disc in &discovered {
+        let loaded = adapter.load_session(&disc.native_id)?;
+        assert_eq!(
+            disc.updated_at, loaded.updated_at,
+            "discovery updated_at must match load_session for {}",
+            disc.native_id
+        );
+    }
+    let msg_disc = discovered
+        .iter()
+        .find(|s| s.native_id == "gem-tail-msg")
+        .ok_or("missing gem-tail-msg")?;
+    assert_eq!(msg_disc.updated_at, "2026-06-01T00:00:49Z");
+    let set_disc = discovered
+        .iter()
+        .find(|s| s.native_id == "gem-tail-set")
+        .ok_or("missing gem-tail-set")?;
+    assert_eq!(set_disc.updated_at, "2026-06-01T09:30:00Z");
+    Ok(())
+}
+
+#[test]
 fn t3_and_zed_stream_canonical_exports_and_share_sqlite_snapshots() -> TestResult {
     // T3
     let t3_dir = TempDir::new()?;

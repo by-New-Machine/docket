@@ -277,3 +277,22 @@ fn shared_sqlite_snapshot_isolates_from_subsequent_writes_and_checks_large_idle_
     assert!(matches!(err, AdapterError::SourceIo(ref msg) if msg.contains("torn snapshot")));
     Ok(())
 }
+
+#[test]
+fn spool_writer_spools_on_first_write_when_hint_exceeds_limit() -> TestResult {
+    let limits = RolloutLimits {
+        single_object_bytes: 64,
+        chunk_bytes: 32,
+        max_raw_bytes: 1024,
+        ..RolloutLimits::default()
+    };
+    let mut writer = SpoolWriter::new(128, limits);
+    writer.write_all(b"small-first-write")?;
+    let (raw_data, _) = writer.finish()?;
+    assert!(
+        raw_data.is_chunked(),
+        "hint > single_object_bytes must spool on first write without buffering in RAM"
+    );
+    assert_eq!(raw_data.read_all_bytes()?, b"small-first-write");
+    Ok(())
+}

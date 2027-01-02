@@ -1339,3 +1339,182 @@ async fn outline_and_events_pagination_skip_out_of_window_lines_without_json_par
     assert!(lines[9].contains("#2510 ") && lines[9].contains("Window event 2509"));
     Ok(())
 }
+
+struct RatchetingVault {
+    inner: OpenDalVault,
+    index: Arc<SqliteIndex>,
+    case_id: CaseId,
+}
+
+impl docket_vault::SanitizedVaultReader for RatchetingVault {
+    fn backend_id(&self) -> &str {
+        self.inner.backend_id()
+    }
+
+    fn get_sanitized_object<'a>(
+        &'a self,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<bytes::Bytes, docket_vault::VaultError>> {
+        Box::pin(async move {
+            let _ = self.index.ratchet_classification(
+                &self.case_id,
+                Classification::new(DataRights::ClientNda, Sensitivity::Normal),
+            );
+            self.inner.get_sanitized_object(digest).await
+        })
+    }
+
+    fn head_sanitized_object<'a>(
+        &'a self,
+        digest: &'a docket_spec::Blake3Digest,
+    ) -> docket_vault::BoxFuture<'a, Result<Option<u64>, docket_vault::VaultError>> {
+        self.inner.head_sanitized_object(digest)
+    }
+
+    fn get_ref<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> docket_vault::BoxFuture<'a, Result<bytes::Bytes, docket_vault::VaultError>> {
+        self.inner.get_ref(case_id, revision)
+    }
+
+    fn get_proof<'a>(
+        &'a self,
+        case_id: &'a CaseId,
+        revision: RevisionNumber,
+    ) -> docket_vault::BoxFuture<'a, Result<bytes::Bytes, docket_vault::VaultError>> {
+        self.inner.get_proof(case_id, revision)
+    }
+
+    fn list_refs<'a>(
+        &'a self,
+        case_id: Option<&'a CaseId>,
+    ) -> docket_vault::BoxFuture<'a, Result<Vec<docket_vault::RefKey>, docket_vault::VaultError>>
+    {
+        self.inner.list_refs(case_id)
+    }
+
+    fn get_vault_meta(
+        &self,
+    ) -> docket_vault::BoxFuture<'_, Result<docket_vault::VaultMeta, docket_vault::VaultError>>
+    {
+        self.inner.get_vault_meta()
+    }
+
+    fn health_check(
+        &self,
+    ) -> docket_vault::BoxFuture<'_, Result<docket_vault::BackendHealth, docket_vault::VaultError>>
+    {
+        self.inner.health_check()
+    }
+}
+
+struct SharedIndexReader(Arc<SqliteIndex>);
+
+impl IndexReader for SharedIndexReader {
+    fn search_fts(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, IndexError> {
+        self.0.search_fts(query)
+    }
+
+    fn search_events(
+        &self,
+        query: &docket_index::EventSearchQuery,
+    ) -> Result<Vec<docket_index::EventSearchHit>, IndexError> {
+        self.0.search_events(query)
+    }
+
+    fn get_case(&self, case_id: &CaseId) -> Result<Option<IndexedCaseSummary>, IndexError> {
+        self.0.get_case(case_id)
+    }
+
+    fn get_revision(
+        &self,
+        case_id: &CaseId,
+        revision: Option<RevisionNumber>,
+    ) -> Result<Option<IndexedRevisionRecord>, IndexError> {
+        self.0.get_revision(case_id, revision)
+    }
+}
+
+#[tokio::test]
+async fn concurrent_vault_only_ratchet_during_fetch_refuses_cache_write_and_purges() -> TestResult {
+    let tmp = TempDir::new()?;
+    let vault = OpenDalVault::memory("mem")?;
+    let keys = AgeSanitizedKeyRing::generate();
+    let idx = Arc::new(SqliteIndex::open(&tmp.path().join("index.sqlite"))?);
+    let cache = SecureCache::new(tmp.path().join("cache"), DEFAULT_CACHE_MAX_BYTES)?;
+
+    let cid = CaseId::parse("2026-12-03_t3_33333333")?;
+    let rev1 = RevisionNumber::new(1)?;
+    let card = sample_card(&cid);
+    let card_bytes = serde_json::to_vec_pretty(&card)?;
+    let events_bytes = event_bytes(&card)?;
+    let card_rel = SafeRelPath::parse("distilled/card.json")?;
+    let events_rel = SafeRelPath::parse("sanitized/events.jsonl")?;
+    let sha_dummy = HexDigest64::parse("sha256", "a".repeat(64))?;
+
+    let (card_b3, card_cipher) = seal_sanitized_object(&card_bytes, &keys)?;
+    let (events_b3, events_cipher) = seal_sanitized_object(&events_bytes, &keys)?;
+    vault
+        .put_object(KeyDomain::Sanitized, &card_b3, card_cipher)
+        .await?;
+    vault
+        .put_object(KeyDomain::Sanitized, &events_b3, events_cipher)
+        .await?;
+
+    let manifest = build_test_manifest(
+        &card,
+        rev1,
+        DataRights::OwnOpen,
+        BTreeMap::from([
+            (card_rel.clone(), sha_dummy.clone()),
+            (events_rel.clone(), sha_dummy.clone()),
+        ]),
+        BTreeMap::from([(card_rel, card_b3), (events_rel.clone(), events_b3.clone())]),
+    )?;
+    idx.record_distilled_revision(&DistilledRevisionWrite {
+        manifest,
+        manifest_sha256: sha_dummy,
+        card,
+        sanitized_excerpt: "concurrent ratchet test".to_owned(),
+        created_at: "2026-12-03T09:00:00Z".to_owned(),
+        updated_at: "2026-12-03T09:05:00Z".to_owned(),
+    })?;
+
+    // Pre-seed another cached file under the same case to ensure the post-decrypt re-check
+    // purges the entire case directory and never writes the newly decrypted card.
+    cache.write_verified_atomic(
+        &cid,
+        rev1,
+        &events_rel,
+        &events_bytes,
+        Some(&events_b3),
+        None,
+    )?;
+    assert!(cache.root().join(cid.as_str()).exists());
+
+    let gw = AgentReadGateway::new(
+        GatewayDeps {
+            index: SharedIndexReader(Arc::clone(&idx)),
+            vault: RatchetingVault {
+                inner: vault,
+                index: Arc::clone(&idx),
+                case_id: cid.clone(),
+            },
+            key_ring: keys,
+        },
+        cache.clone(),
+    );
+
+    let result = gw.read_case(&card_request(&cid)).await;
+    assert!(
+        matches!(result, Err(GatewayError::AccessDenied(msg)) if msg.contains("vault_only")),
+        "expected vault_only AccessDenied, got {result:?}"
+    );
+    assert!(
+        !cache.root().join(cid.as_str()).exists(),
+        "plaintext must never be written to SecureCache and prior cached entries must be purged"
+    );
+    Ok(())
+}
