@@ -251,3 +251,46 @@ fn case_metrics_optional_fields_round_trip_and_omit_when_absent() -> TestResult 
     assert_eq!(serde_json::from_value::<CaseMetrics>(json)?, populated);
     Ok(())
 }
+
+#[test]
+fn pseudonymize_defaults_off_and_persists_across_policy_resolution() -> TestResult {
+    assert!(!ArchivePolicy::default().pseudonymize());
+    assert!(!ArchivePolicy::parse_toml("")?.pseudonymize());
+    assert!(!ArchivePolicy::parse_toml("pseudonymize = false\n")?.pseudonymize());
+    assert!(matches!(
+        ArchivePolicy::parse_toml("pseudonymize = \"yes\"\n"),
+        Err(SpecError::PolicyParse(_))
+    ));
+
+    let enabled = ArchivePolicy::parse_toml(
+        r#"
+schema_version = "0.2"
+pseudonymize = true
+data_rights = "own_private"
+
+[[repo_rules]]
+pattern = "github.com/loutab4k/*"
+allow_export = false
+"#,
+    )?;
+    assert!(enabled.pseudonymize());
+    assert!(
+        enabled
+            .apply_matched_rules(&[&enabled.repo_rules()[0]])?
+            .pseudonymize()
+    );
+    assert!(enabled.materialize_resolution(&[], true)?.pseudonymize());
+    assert!(enabled.escalate_client_nda()?.pseudonymize());
+
+    let disabled = ArchivePolicy::parse_toml(
+        r#"
+schema_version = "0.2"
+pseudonymize = false
+data_rights = "own_private"
+"#,
+    )?;
+    assert!(!disabled.pseudonymize());
+    assert!(!disabled.materialize_resolution(&[], true)?.pseudonymize());
+    assert!(!disabled.escalate_client_nda()?.pseudonymize());
+    Ok(())
+}
