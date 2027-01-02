@@ -18,12 +18,16 @@ use tempfile::tempdir;
 type Error = Box<dyn std::error::Error>;
 type TestResult = Result<(), Error>;
 
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
 fn git(repo: &Path, args: &[&str]) -> Result<String, Error> {
     let out = Command::new("git")
         .current_dir(repo)
         .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_device())
+        .env("GIT_CONFIG_SYSTEM", null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
@@ -414,8 +418,7 @@ fn rejects_symlinks_and_hardlinks() -> TestResult {
 
 #[cfg(unix)]
 #[test]
-fn rejects_type_changes_symlink_parents_gitlinks_nested_repos_and_accepts_worktrees() -> TestResult
-{
+fn rejects_type_changes_and_symlink_parents() -> TestResult {
     use std::os::unix::fs::symlink;
 
     let surface = default_surface()?;
@@ -461,6 +464,14 @@ fn rejects_type_changes_symlink_parents_gitlinks_nested_repos_and_accepts_worktr
             Err(SurfaceError::UnsafeGitEntry(_))
         ));
     }
+
+    Ok(())
+}
+
+#[test]
+fn rejects_gitlinks_nested_repos_and_accepts_worktrees() -> TestResult {
+    let surface = default_surface()?;
+    let protected = default_protected()?;
 
     // 2g. Submodule / gitlink (160000) staged in index.
     {
@@ -653,6 +664,16 @@ fn rejects_malicious_git_config_and_info_attributes() -> TestResult {
         "[core]\n\texcludesFile = /tmp/ex\n",
         "[core]\n\tattributesFile = /tmp/attr\n",
         "[core]\n\treplaceObjects = true\n",
+        "[core] [include]\n\tpath = /tmp/evil\n",
+        "[core]\n\tbare = false # comment \\\n[include]\n\tpath = /tmp/evil\n",
+        "[core]\n\t# comment \\\n[include]\n\tpath = /tmp/evil\n",
+        "[attr]\n\ttree = HEAD\n",
+        "[core]\n\tcheckStat = minimal\n",
+        "[core]\n\ttrustctime = false\n",
+        "[core]\n\tuntrackedCache = true\n",
+        "[core]\n\tsparseCheckout = true\n",
+        "[core]\n\tsparseCheckoutCone = true\n",
+        "[index]\n\tsparse = true\n",
     ];
     for snippet in bad_configs {
         let dir = tempdir()?;
@@ -1441,5 +1462,379 @@ fn eval_scope_binds_proposer_checkpoints_and_scoped_proposals() -> TestResult {
         assert!(p2.exists());
     }
 
+    Ok(())
+}
+
+// =========================================================================
+// 8. R1 security hardening regressions
+// =========================================================================
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut schedule = [0u32; 80];
+        for (idx, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            schedule[idx] = u32::from_be_bytes(*word);
+        }
+        for idx in 16..80 {
+            schedule[idx] =
+                (schedule[idx - 3] ^ schedule[idx - 8] ^ schedule[idx - 14] ^ schedule[idx - 16])
+                    .rotate_left(1);
+        }
+        let [mut va, mut vb, mut vc, mut vd, mut ve] = state;
+        for (idx, &word) in schedule.iter().enumerate() {
+            let (mix, round_const) = match idx {
+                0..=19 => ((vb & vc) | ((!vb) & vd), 0x5A82_7999),
+                20..=39 => (vb ^ vc ^ vd, 0x6ED9_EBA1),
+                40..=59 => ((vb & vc) | (vb & vd) | (vc & vd), 0x8F1B_BCDC),
+                _ => (vb ^ vc ^ vd, 0xCA62_C1D6),
+            };
+            let temp = va
+                .rotate_left(5)
+                .wrapping_add(mix)
+                .wrapping_add(ve)
+                .wrapping_add(round_const)
+                .wrapping_add(word);
+            ve = vd;
+            vd = vc;
+            vc = vb.rotate_left(30);
+            vb = va;
+            va = temp;
+        }
+        state[0] = state[0].wrapping_add(va);
+        state[1] = state[1].wrapping_add(vb);
+        state[2] = state[2].wrapping_add(vc);
+        state[3] = state[3].wrapping_add(vd);
+        state[4] = state[4].wrapping_add(ve);
+    }
+
+    let mut out = [0u8; 20];
+    for (idx, word) in state.iter().enumerate() {
+        out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, Error> {
+    if !hex.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair)?;
+        out.push(u8::from_str_radix(s, 16)?);
+    }
+    Ok(out)
+}
+
+#[test]
+fn temp_index_defeats_forged_git_index_stat_cache() -> TestResult {
+    let surface = default_surface()?;
+    let protected = default_protected()?;
+    let dir = tempdir()?;
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo)?;
+    init_repo(&repo)?;
+
+    let orig_blob_hex = git(&repo, &["rev-parse", "HEAD:other.rs"])?;
+    // Overwrite other.rs with identical byte length (18 bytes), backdate its mtime
+    // past Git's racy-git window, and stage it so .git/index records the exact real
+    // ctime/mtime/ino/size of the modified file.
+    let other_path = repo.join("other.rs");
+    fs::write(&other_path, "pub fn pwned() {}\n")?;
+    let past = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(60))
+        .ok_or("clock before UNIX epoch")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&other_path)?
+        .set_modified(past)?;
+    git(&repo, &["add", "other.rs"])?;
+    let pwned_blob_hex = git(&repo, &["rev-parse", ":other.rs"])?;
+    assert_ne!(orig_blob_hex, pwned_blob_hex);
+
+    let orig_oid = decode_hex_bytes(&orig_blob_hex)?;
+    let pwned_oid = decode_hex_bytes(&pwned_blob_hex)?;
+    let index_path = repo.join(".git/index");
+    let mut index_bytes = fs::read(&index_path)?;
+    let hash_len = orig_oid.len();
+    assert_eq!(hash_len, 20, "expected SHA-1 git index");
+    let body_len = index_bytes.len() - hash_len;
+    let pos = index_bytes[..body_len]
+        .windows(hash_len)
+        .position(|w| w == pwned_oid.as_slice())
+        .ok_or("could not locate staged blob OID in .git/index")?;
+    index_bytes[pos..pos + hash_len].copy_from_slice(&orig_oid);
+    let checksum = sha1_digest(&index_bytes[..body_len]);
+    index_bytes[body_len..].copy_from_slice(&checksum);
+    fs::write(&index_path, &index_bytes)?;
+
+    // Sanity check: both naive worktree diff and cached diff are completely fooled.
+    assert_eq!(git(&repo, &["diff", "--name-only", "HEAD"])?, "");
+    assert_eq!(
+        git(&repo, &["diff", "--cached", "--name-only", "HEAD"])?,
+        ""
+    );
+
+    // Our clean temp-index read-tree detects the forged edit on other.rs.
+    assert!(matches!(
+        surface.attribute_git_diff(&repo, "HEAD", &protected),
+        Err(SurfaceError::OutsideAllowlist(ref p)) if p == "other.rs"
+    ));
+    Ok(())
+}
+
+#[test]
+fn overrides_core_ignorecase_to_catch_case_rename_and_case_sibling() -> TestResult {
+    let surface = default_surface()?;
+    let protected = default_protected()?;
+
+    // 8a. Setting core.ignoreCase = true is permitted in .git/config (git init default
+    //     on macOS/Windows), and clean repo still succeeds.
+    {
+        let dir = tempdir()?;
+        let repo = dir.path().join("repo-clean-ic");
+        fs::create_dir(&repo)?;
+        init_repo(&repo)?;
+        git(&repo, &["config", "core.ignoreCase", "true"])?;
+        let attr = surface.attribute_git_diff(&repo, "HEAD", &protected)?;
+        assert_eq!(attr.touched_paths, Vec::<String>::new());
+    }
+
+    // 8b. Case-rename smuggling (`other.rs` -> `OTHER.rs`) with core.ignoreCase = true.
+    {
+        let dir = tempdir()?;
+        let repo = dir.path().join("repo-case-rename");
+        fs::create_dir(&repo)?;
+        init_repo(&repo)?;
+        git(&repo, &["config", "core.ignoreCase", "true"])?;
+        fs::rename(repo.join("other.rs"), repo.join("OTHER.rs"))?;
+        assert!(matches!(
+            surface.attribute_git_diff(&repo, "HEAD", &protected),
+            Err(SurfaceError::OutsideAllowlist(ref p)) if p.eq_ignore_ascii_case("other.rs")
+        ));
+    }
+
+    // 8c. Case-sibling file (`OTHER.rs` alongside `other.rs`) with core.ignoreCase = true.
+    {
+        let dir = tempdir()?;
+        let repo = dir.path().join("repo-case-sibling");
+        fs::create_dir(&repo)?;
+        init_repo(&repo)?;
+        git(&repo, &["config", "core.ignoreCase", "true"])?;
+        fs::write(repo.join("OTHER.rs"), "pub fn case_sibling() {}\n")?;
+        assert!(matches!(
+            surface.attribute_git_diff(&repo, "HEAD", &protected),
+            Err(SurfaceError::OutsideAllowlist(ref p)) if p.eq_ignore_ascii_case("other.rs")
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn accepts_staged_then_deleted_allowlisted_files_and_rejects_disallowed() -> TestResult {
+    let surface = default_surface()?;
+    let protected = default_protected()?;
+
+    // Staged new allowlisted file then deleted from worktree.
+    {
+        let dir = tempdir()?;
+        let repo = dir.path().join("repo-staged-del-new");
+        fs::create_dir(&repo)?;
+        init_repo(&repo)?;
+        fs::write(repo.join("src/new.rs"), "pub fn ephemeral() {}\n")?;
+        git(&repo, &["add", "src/new.rs"])?;
+        fs::remove_file(repo.join("src/new.rs"))?;
+        let attr = surface.attribute_git_diff(&repo, "HEAD", &protected)?;
+        assert_eq!(attr.touched_paths, vec!["src/new.rs"]);
+    }
+
+    // Staged modified tracked allowlisted file then deleted from worktree.
+    {
+        let dir = tempdir()?;
+        let repo = dir.path().join("repo-staged-del-mod");
+        fs::create_dir(&repo)?;
+        init_repo(&repo)?;
+        fs::write(repo.join("src/lib.rs"), "pub fn updated() {}\n")?;
+        git(&repo, &["add", "src/lib.rs"])?;
+        fs::remove_file(repo.join("src/lib.rs"))?;
+        let attr = surface.attribute_git_diff(&repo, "HEAD", &protected)?;
+        assert_eq!(attr.touched_paths, vec!["src/lib.rs"]);
+    }
+
+    // Staged disallowed file then deleted from worktree -> still rejected!
+    {
+        let dir = tempdir()?;
+        let repo = dir.path().join("repo-staged-del-bad");
+        fs::create_dir(&repo)?;
+        init_repo(&repo)?;
+        fs::write(repo.join("other.rs"), "pub fn bad() {}\n")?;
+        git(&repo, &["add", "other.rs"])?;
+        fs::remove_file(repo.join("other.rs"))?;
+        assert!(matches!(
+            surface.attribute_git_diff(&repo, "HEAD", &protected),
+            Err(SurfaceError::OutsideAllowlist(ref p)) if p == "other.rs"
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn eval_loop_run_with_surface_checks_surface_before_persisting_checkpoint() -> TestResult {
+    let dir = tempdir()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let c1 = insert_case(&index, "case-ckpt-surf-1", "lint")?;
+    let c2 = insert_case(&index, "case-ckpt-surf-2", "lint")?;
+    let surface = default_surface()?;
+    let protected = default_protected()?;
+    let filter = ImproveFilter::default();
+
+    let repo = dir.path().join("repo-ckpt-order");
+    fs::create_dir(&repo)?;
+    init_repo(&repo)?;
+    let ckpt = dir.path().join("ckpt_order/run.json");
+    let cfg = EvalLoopConfig {
+        checkpoint_path: Some(ckpt.clone()),
+        ..Default::default()
+    };
+    let inputs = [scenario(&c1, "s1", &[]), scenario(&c2, "s2", &[])];
+
+    // Run 1: scenario 1 mutates disallowed other.rs; must fail BEFORE writing checkpoint!
+    {
+        let proposer = driver_with_provider("openai", LlmRole::Proposer, "gpt-5");
+        let evaluator = driver_with_provider("anthropic", LlmRole::Evaluator, "claude-4");
+        proposer.push(Ok(ok_response("gpt-5", "understanding")));
+        proposer.push(Ok(ok_response("gpt-5", "proposal")));
+        evaluator.push(Ok(ok_response(
+            "claude-4",
+            r#"{"passed":true,"score_bps":9500,"rationale":"ok"}"#,
+        )));
+        let rollout = MutatingDriver {
+            identity: DriverIdentity {
+                provider: "openai".into(),
+                model: "gpt-5-mini".into(),
+                role: LlmRole::Rollout,
+            },
+            target_path: repo.join("other.rs"),
+            contents: "pub fn escaped_before_ckpt() {}\n".into(),
+            calls: Mutex::new(0),
+        };
+        let runner = EvalLoop {
+            source: &index,
+            filter: &filter,
+            proposer: &proposer,
+            evaluator: &evaluator,
+            rollout: &rollout,
+            protected: &protected,
+            baseline: None,
+        };
+        let res = runner.run_with_surface(&cfg, &inputs, &surface, &repo, "HEAD");
+        assert!(res.is_err(), "disallowed mutation during s1 must fail");
+        assert!(
+            !ckpt.exists(),
+            "checkpoint must NOT be persisted when scenario 1 violated surface"
+        );
+    }
+
+    // Clean up other.rs and resume: scenario 1 MUST be re-run (not skipped as poisoned).
+    fs::write(repo.join("other.rs"), "pub fn other() {}\n")?;
+    {
+        let proposer = driver_with_provider("openai", LlmRole::Proposer, "gpt-5");
+        let rollout = driver_with_provider("openai", LlmRole::Rollout, "gpt-5-mini");
+        let evaluator = driver_with_provider("anthropic", LlmRole::Evaluator, "claude-4");
+        push_passing_run(&proposer, &rollout, &evaluator);
+        push_passing_run(&proposer, &rollout, &evaluator);
+        let runner = EvalLoop {
+            source: &index,
+            filter: &filter,
+            proposer: &proposer,
+            evaluator: &evaluator,
+            rollout: &rollout,
+            protected: &protected,
+            baseline: None,
+        };
+        let report = runner.run_with_surface(&cfg, &inputs, &surface, &repo, "HEAD")?;
+        assert_eq!(report.judged_count, 2);
+        assert_eq!(
+            rollout.call_count(),
+            2,
+            "both s1 and s2 must run cleanly after failed uncheckpointed run"
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_fifo_at_git_head_and_git_index_immediately() -> TestResult {
+    let surface = default_surface()?;
+    let protected = default_protected()?;
+
+    for target in [".git/HEAD", ".git/index"] {
+        let dir = tempdir()?;
+        let repo = dir.path().join("repo-fifo");
+        fs::create_dir(&repo)?;
+        init_repo(&repo)?;
+        let path = repo.join(target);
+        fs::remove_file(&path)?;
+        let status = Command::new("mkfifo").arg(&path).status()?;
+        assert!(status.success(), "mkfifo failed for {target}");
+        assert!(
+            matches!(
+                surface.attribute_git_diff(&repo, "HEAD", &protected),
+                Err(SurfaceError::UnsafeGitEntry(_))
+            ),
+            "expected immediate UnsafeGitEntry for FIFO at {target}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn proposal_id_domain_separates_scope_from_case_id_named_scope() -> TestResult {
+    let dir = tempdir()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let c_a1 = insert_case(&index, "case-a1", "lint")?;
+    let c_scope = insert_case(&index, "scope", "lint")?;
+    let c_model = insert_case(&index, "t-model", "lint")?;
+    let c_domain = insert_case(&index, "z-domain", "lint")?;
+    let filter = ImproveFilter::default();
+
+    let unscoped_cluster = FailureCluster {
+        error_tag: "lint".into(),
+        case_ids: vec![c_a1.clone(), c_scope, c_model, c_domain],
+        summary: "lint".into(),
+    };
+    let scoped_cluster = FailureCluster {
+        error_tag: "lint".into(),
+        case_ids: vec![c_a1],
+        summary: "lint".into(),
+    };
+    let scope = EvalScope::new("t-model", "z-domain")?;
+
+    let unscoped = draft_proposal(&index, &unscoped_cluster, &filter)?;
+    let scoped = draft_proposal_scoped(&index, &scoped_cluster, &filter, &scope)?;
+    assert_ne!(
+        unscoped.proposal_id, scoped.proposal_id,
+        "scoped proposal_id must be domain-separated from CaseId(\"scope\")"
+    );
     Ok(())
 }

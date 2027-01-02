@@ -1,6 +1,6 @@
 use crate::{
     DriverError, EditableSurface, EvalScope, ExpectedToolCall, ImproveError, ImproveFilter,
-    LlmDriver, LlmRequest, LlmRole, MatchMode, ProtectedBaseline, ProtectedPaths,
+    LlmDriver, LlmRequest, LlmRole, MatchMode, ModelCatalog, ProtectedBaseline, ProtectedPaths,
     SurfaceAttribution, TamperError, TrajectoryScore,
     checkpoint::{Checkpoint, SurfaceCheckpointBinding},
     evaluate_trajectory,
@@ -267,9 +267,44 @@ impl EvalLoop<'_> {
         }
         let p = self.proposer.identity();
         let e = self.evaluator.identity();
-        let same_provider = p.provider.eq_ignore_ascii_case(&e.provider);
-        let same_model = p.model.eq_ignore_ascii_case(&e.model);
-        if (distinct || same_provider) && same_model {
+        let catalog = ModelCatalog::embedded()?;
+        let p_qual = format!("{}/{}", p.provider, p.model);
+        let e_qual = format!("{}/{}", e.provider, e.model);
+        let p_q = catalog.normalize_model_id(&p_qual);
+        let e_q = catalog.normalize_model_id(&e_qual);
+        let p_m = catalog.normalize_model_id(&p.model);
+        let e_m = catalog.normalize_model_id(&e.model);
+
+        let p_catalog = p_q
+            .entry
+            .map(|m| m.canonical_id.as_str())
+            .or_else(|| p_m.entry.map(|m| m.canonical_id.as_str()));
+        let e_catalog = e_q
+            .entry
+            .map(|m| m.canonical_id.as_str())
+            .or_else(|| e_m.entry.map(|m| m.canonical_id.as_str()));
+
+        let (p_eff_provider, p_bare_model) = match p_m.canonical_id.rsplit_once('/') {
+            Some((prov, model)) => (prov.to_owned(), model.to_owned()),
+            None => (p.provider.to_ascii_lowercase(), p_m.canonical_id.clone()),
+        };
+        let (e_eff_provider, e_bare_model) = match e_m.canonical_id.rsplit_once('/') {
+            Some((prov, model)) => (prov.to_owned(), model.to_owned()),
+            None => (e.provider.to_ascii_lowercase(), e_m.canonical_id.clone()),
+        };
+
+        let same_provider =
+            p.provider.eq_ignore_ascii_case(&e.provider) || p_eff_provider == e_eff_provider;
+        let same_catalog = p_catalog.is_some() && p_catalog == e_catalog;
+        let same_qualified = p_q.canonical_id == e_q.canonical_id
+            || p_qual.eq_ignore_ascii_case(&e.model)
+            || e_qual.eq_ignore_ascii_case(&p.model);
+        let same_model = p.model.eq_ignore_ascii_case(&e.model)
+            || p_bare_model == e_bare_model
+            || same_qualified
+            || same_catalog;
+
+        if same_catalog || same_qualified || ((distinct || same_provider) && same_model) {
             return Err(ImproveError::EvalFailed("self-grading is forbidden".into()));
         }
         Ok(())
@@ -319,8 +354,31 @@ impl EvalLoop<'_> {
         self.run_inner(config, inputs, None)
     }
 
+    fn verify_post_surface(
+        &self,
+        ctx: &SurfaceRun<'_>,
+        verified: &VerifiedSurface,
+    ) -> Result<SurfaceAttribution, ImproveError> {
+        let post = ctx
+            .surface
+            .attribute_git_diff(&verified.canonical_repo_root, ctx.base_ref, self.protected)
+            .map_err(|e| ImproveError::EvalFailed(e.to_string()))?;
+        if post.base_oid.as_deref() != Some(verified.base_oid.as_str()) {
+            return Err(ImproveError::EvalFailed(
+                "base git ref changed during evaluation".into(),
+            ));
+        }
+        Ok(post)
+    }
+
     /// Runs the evaluation loop while verifying actual `git diff` edits against `surface`
     /// before and after scenarios, ignoring agent self-reported path claims.
+    ///
+    /// # Security Precondition
+    /// When `.git` is writable by the candidate, callers must pass a pre-captured immutable
+    /// 40- or 64-character hex commit OID as `base_ref` (and/or protect `.git` in
+    /// `self.baseline`) so a candidate cannot move a symbolic ref or branch pointer before
+    /// verification runs.
     pub fn run_with_surface(
         &self,
         config: &EvalLoopConfig,
@@ -397,6 +455,7 @@ impl EvalLoop<'_> {
             self.verify()
                 .map_err(|_| ImproveError::EvalFailed("baseline mismatch on resume".into()))?;
         }
+        let mut latest_attribution: Option<SurfaceAttribution> = None;
         for input in &inputs[records.len()..] {
             let mut usage = Usage::default();
             let outcome = self.evaluate(input, &mut usage)?;
@@ -407,6 +466,9 @@ impl EvalLoop<'_> {
                 output_tokens: usage.output,
                 outcome,
             });
+            if let (Some(ctx), Some(verified)) = (surface_run, verified_surface.as_ref()) {
+                latest_attribution = Some(self.verify_post_surface(ctx, verified)?);
+            }
             if let Some(store) = &checkpoint {
                 store.save(inputs, &records)?;
             }
@@ -415,15 +477,10 @@ impl EvalLoop<'_> {
         let mut report = EvalLoopReport::summarize(records);
         report.scope.clone_from(&config.scope);
         if let (Some(ctx), Some(verified)) = (surface_run, verified_surface.as_ref()) {
-            let post = ctx
-                .surface
-                .attribute_git_diff(&verified.canonical_repo_root, ctx.base_ref, self.protected)
-                .map_err(|e| ImproveError::EvalFailed(e.to_string()))?;
-            if post.base_oid.as_deref() != Some(verified.base_oid.as_str()) {
-                return Err(ImproveError::EvalFailed(
-                    "base git ref changed during evaluation".into(),
-                ));
-            }
+            let post = match latest_attribution {
+                Some(post) => post,
+                None => self.verify_post_surface(ctx, verified)?,
+            };
             report.surface_attribution = Some(post);
         }
         Ok(report)

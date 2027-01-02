@@ -636,7 +636,10 @@ fn rejects_critical_regression_veto_on_train() -> TestResult {
 
     let rb = AtomicUsize::new(0);
     let report = drivers.gate(&index, &filter, &protected).evaluate(
-        &PairedGateConfig::default(),
+        &PairedGateConfig {
+            min_improved_tasks: 1,
+            ..Default::default()
+        },
         &[scenario(&train_case_a, "t1"), scenario(&train_case_b, "t2")],
         &[scenario(&held_case, "h1")],
         |_| {
@@ -681,7 +684,10 @@ fn rejects_critical_regression_veto_on_heldout_score_drop_and_flip() -> TestResu
 
     let rb_drop = AtomicUsize::new(0);
     let drop_report = d1.gate(&index, &filter, &protected).evaluate(
-        &PairedGateConfig::default(),
+        &PairedGateConfig {
+            min_improved_tasks: 1,
+            ..Default::default()
+        },
         &[scenario(&train_case, "t1")],
         &[scenario(&held_case_a, "h1"), scenario(&held_case_b, "h2")],
         |_| {
@@ -719,7 +725,10 @@ fn rejects_critical_regression_veto_on_heldout_score_drop_and_flip() -> TestResu
 
     let rb_flip = AtomicUsize::new(0);
     let flip_report = d2.gate(&index, &filter, &protected).evaluate(
-        &PairedGateConfig::default(),
+        &PairedGateConfig {
+            min_improved_tasks: 1,
+            ..Default::default()
+        },
         &[scenario(&train_case, "t1")],
         &[scenario(&held_case_a, "h1")],
         |_| {
@@ -757,6 +766,7 @@ fn infra_fault_anti_dodge_on_incumbent_solved_and_failed_tasks() -> TestResult {
     let protected = default_protected()?;
     let no_retry = PairedGateConfig {
         retry_budget: 0,
+        min_improved_tasks: 1,
         ..Default::default()
     };
 
@@ -846,6 +856,7 @@ fn infra_fault_anti_dodge_blocks_disjoint_fault_asymmetry_and_all_fault_heldout(
     let protected = default_protected()?;
     let no_retry = PairedGateConfig {
         retry_budget: 0,
+        min_improved_tasks: 1,
         ..Default::default()
     };
 
@@ -973,6 +984,7 @@ fn signed_division_truncation_trap_rejects_tiny_negative_heldout_mean() -> TestR
     let rb = AtomicUsize::new(0);
     let report = gate.evaluate(
         &PairedGateConfig {
+            min_improved_tasks: 1,
             max_heldout_mean_drop_bps: 0,
             ..Default::default()
         },
@@ -1266,7 +1278,10 @@ fn mid_heldout_surface_violation_rolls_back() -> TestResult {
         ..d_held.gate(&index, &filter, &protected)
     }
     .evaluate(
-        &PairedGateConfig::default(),
+        &PairedGateConfig {
+            min_improved_tasks: 1,
+            ..Default::default()
+        },
         &[scenario(&train_case, "t1")],
         &[scenario(&held_case, "h1")],
         |_| {
@@ -1484,11 +1499,15 @@ fn fresh_incumbent_has_no_stale_cache_across_runs() -> TestResult {
     let train = [scenario(&train_case, "t1")];
     let heldout = [scenario(&held_case, "h1")];
 
-    let first = gate.evaluate(&PairedGateConfig::default(), &train, &heldout, |_| Ok(()))?;
+    let one_task = PairedGateConfig {
+        min_improved_tasks: 1,
+        ..Default::default()
+    };
+    let first = gate.evaluate(&one_task, &train, &heldout, |_| Ok(()))?;
     assert_eq!(first.decision, GateDecision::Accepted);
 
     let rb = AtomicUsize::new(0);
-    let second = gate.evaluate(&PairedGateConfig::default(), &train, &heldout, |_| {
+    let second = gate.evaluate(&one_task, &train, &heldout, |_| {
         rb.fetch_add(1, Ordering::SeqCst);
         Ok(())
     })?;
@@ -1568,6 +1587,7 @@ fn equal_retry_budget_retries_only_infra_faults_and_accumulates_tokens() -> Test
     let gate = drivers.gate(&index, &filter, &protected);
     let config = PairedGateConfig {
         retry_budget: 2,
+        min_improved_tasks: 1,
         ..Default::default()
     };
     let report = gate.evaluate(
@@ -1852,5 +1872,383 @@ fn upfront_validation_blocks_bad_config_bounds_scope_and_baseline_root() -> Test
         ),
         (0, 0, 0, 0)
     );
+    Ok(())
+}
+
+// =========================================================================
+// 9. R1 security & correctness regressions
+// =========================================================================
+
+#[test]
+fn default_config_requires_two_improved_tasks_and_rejects_single_task_outlier() -> TestResult {
+    let default_cfg = PairedGateConfig::default();
+    assert_eq!(default_cfg.min_improved_tasks, 2);
+
+    let dir = tempdir()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let train_case = insert_case(&index, "case-t1")?;
+    let held_case = insert_case(&index, "case-h1")?;
+    let filter = ImproveFilter::default();
+    let protected = default_protected()?;
+    let drivers = Drivers::new();
+
+    push_judged_for(
+        &drivers.inc_p,
+        &drivers.inc_r,
+        &drivers.eval,
+        "t1",
+        false,
+        3000,
+    );
+    push_judged_for(
+        &drivers.cand_p,
+        &drivers.cand_r,
+        &drivers.eval,
+        "t1",
+        true,
+        9000,
+    );
+
+    let rb = AtomicUsize::new(0);
+    let report = drivers.gate(&index, &filter, &protected).evaluate(
+        &default_cfg,
+        &[scenario(&train_case, "t1")],
+        &[scenario(&held_case, "h1")],
+        |_| {
+            rb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )?;
+    assert_eq!(rb.load(Ordering::SeqCst), 1);
+    assert!(report.heldout.is_none());
+    assert_eq!(
+        report.decision,
+        GateDecision::Rejected {
+            stage: GateStage::Train,
+            reasons: vec![GateRejectionReason::InsufficientImprovedTasks {
+                improved_tasks: 1,
+                required: 2,
+            }],
+            rolled_back: true,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn upfront_validation_blocks_adr0001_router_and_effort_self_grading_bypasses() -> TestResult {
+    let dir = tempdir()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let train_case = insert_case(&index, "case-t1")?;
+    let held_case = insert_case(&index, "case-h1")?;
+    let filter = ImproveFilter::default();
+    let protected = default_protected()?;
+    let train = [scenario(&train_case, "t1")];
+    let heldout = [scenario(&held_case, "h1")];
+
+    let rb = AtomicUsize::new(0);
+    let no_rb = |_: &[GateRejectionReason]| {
+        rb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+
+    // Router-prefixed bypass (`openrouter` + `anthropic/claude-opus-5-5` vs `anthropic` + `claude-opus-5-5`)
+    // AND effort-suffixed bypass (`claude-opus-5-5-high` vs `claude-opus-5-5`).
+    let bypass_pairs = [
+        (
+            ("openrouter", "anthropic/claude-opus-5-5"),
+            ("anthropic", "claude-opus-5-5"),
+        ),
+        (
+            ("anthropic", "claude-opus-5-5-high"),
+            ("anthropic", "claude-opus-5-5"),
+        ),
+        (
+            ("local", "claude-opus-5-5-high"),
+            ("anthropic", "claude-opus-5-5"),
+        ),
+    ];
+    for ((p_prov, p_mod), (e_prov, e_mod)) in bypass_pairs {
+        let inc_p = driver("openai", LlmRole::Proposer, "gpt-5.4");
+        let inc_r = driver("local", LlmRole::Rollout, "rollout-model");
+        let cand_p = driver(p_prov, LlmRole::Proposer, p_mod);
+        let cand_r = driver("local", LlmRole::Rollout, "rollout-model");
+        let eval = driver(e_prov, LlmRole::Evaluator, e_mod);
+        let gate = PairedEvalGate {
+            source: &index,
+            filter: &filter,
+            evaluator: &eval,
+            protected: &protected,
+            incumbent: PairedArm {
+                proposer: &inc_p,
+                rollout: &inc_r,
+                baseline: None,
+            },
+            candidate: PairedArm {
+                proposer: &cand_p,
+                rollout: &cand_r,
+                baseline: None,
+            },
+            surface: None,
+        };
+        for require_distinct_models in [true, false] {
+            let res = gate.evaluate(
+                &PairedGateConfig {
+                    require_distinct_models,
+                    ..Default::default()
+                },
+                &train,
+                &heldout,
+                no_rb,
+            );
+            assert!(
+                matches!(res, Err(ImproveError::EvalFailed(ref msg)) if msg.contains("self-grading")),
+                "expected self-grading rejection for ({p_prov}, {p_mod}) vs ({e_prov}, {e_mod}) distinct={require_distinct_models}, got {res:?}"
+            );
+        }
+        assert_eq!(
+            (inc_p.call_count(), cand_p.call_count(), eval.call_count()),
+            (0, 0, 0)
+        );
+    }
+    assert_eq!(rb.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn distinct_non_router_providers_with_uncataloged_bare_model_allowed_when_not_distinct()
+-> TestResult {
+    let dir = tempdir()?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let train_case = insert_case(&index, "case-t1")?;
+    let held_case = insert_case(&index, "case-h1")?;
+    let filter = ImproveFilter::default();
+    let protected = default_protected()?;
+    let train = [scenario(&train_case, "t1")];
+    let heldout = [scenario(&held_case, "h1")];
+
+    let rb = AtomicUsize::new(0);
+    let no_rb = |_: &[GateRejectionReason]| {
+        rb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+
+    // Distinct non-router providers serving an uncataloged bare model ID remain allowed
+    // when require_distinct_models == false.
+    let inc_p = driver("provider-a", LlmRole::Proposer, "inc-custom");
+    let inc_r = driver("local", LlmRole::Rollout, "rollout-model");
+    let cand_p = driver("provider-a", LlmRole::Proposer, "custom-x");
+    let cand_r = driver("local", LlmRole::Rollout, "rollout-model");
+    let eval = driver("provider-b", LlmRole::Evaluator, "custom-x");
+    push_judged_for(&inc_p, &inc_r, &eval, "t1", false, 4000);
+    push_judged_for(&cand_p, &cand_r, &eval, "t1", true, 8000);
+    push_judged_for(&inc_p, &inc_r, &eval, "h1", true, 7000);
+    push_judged_for(&cand_p, &cand_r, &eval, "h1", true, 7500);
+
+    let allowed_gate = PairedEvalGate {
+        source: &index,
+        filter: &filter,
+        evaluator: &eval,
+        protected: &protected,
+        incumbent: PairedArm {
+            proposer: &inc_p,
+            rollout: &inc_r,
+            baseline: None,
+        },
+        candidate: PairedArm {
+            proposer: &cand_p,
+            rollout: &cand_r,
+            baseline: None,
+        },
+        surface: None,
+    };
+    let ok = allowed_gate.evaluate(
+        &PairedGateConfig {
+            require_distinct_models: false,
+            min_improved_tasks: 1,
+            ..Default::default()
+        },
+        &train,
+        &heldout,
+        no_rb,
+    )?;
+    assert_eq!(ok.decision, GateDecision::Accepted);
+    assert_eq!(rb.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn mid_split_vault_only_ratchet_invokes_rollback_and_returns_err() -> TestResult {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("index.sqlite");
+    let index = SqliteIndex::open(&db_path)?;
+    let train_case = insert_case(&index, "case-t1")?;
+    let held_case = insert_case(&index, "case-h1")?;
+    let filter = ImproveFilter::default();
+    let protected = default_protected()?;
+
+    // During candidate train rollout, concurrently ratchet held_case to vault-only ClientNda.
+    let drivers = Drivers::new();
+    let db_for_closure = db_path.clone();
+    let held_for_closure = held_case.clone();
+    let mut_rollout = MutatingRolloutDriver::new("roll", "t1", move || {
+        if let Ok(idx) = SqliteIndex::open(&db_for_closure) {
+            let _ = idx.ratchet_classification(
+                &held_for_closure,
+                Classification::new(DataRights::ClientNda, Sensitivity::Secret),
+            );
+        }
+    });
+    push_judged_for(
+        &drivers.inc_p,
+        &drivers.inc_r,
+        &drivers.eval,
+        "t1",
+        false,
+        4000,
+    );
+    push_proposer_and_judge_for(&drivers.cand_p, &drivers.eval, "t1", true, 9000);
+
+    let gate = PairedEvalGate {
+        candidate: PairedArm {
+            proposer: &drivers.cand_p,
+            rollout: &mut_rollout,
+            baseline: None,
+        },
+        ..drivers.gate(&index, &filter, &protected)
+    };
+    let rb = AtomicUsize::new(0);
+    let err = gate.evaluate(
+        &PairedGateConfig {
+            min_improved_tasks: 1,
+            ..Default::default()
+        },
+        &[scenario(&train_case, "t1")],
+        &[scenario(&held_case, "h1")],
+        |reasons| {
+            rb.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(reasons, []);
+            Ok(())
+        },
+    );
+    assert!(
+        err.is_err(),
+        "concurrent ClientNda ratchet must return Err, got {err:?}"
+    );
+    assert_eq!(
+        rb.load(Ordering::SeqCst),
+        1,
+        "post-preflight Err must invoke on_rollback once"
+    );
+
+    // Also verify when on_rollback fails on a post-preflight Err, both error details are preserved.
+    let held_case_2 = insert_case(&index, "case-h2")?;
+    let d2 = Drivers::new();
+    let db_for_closure2 = db_path;
+    let held_for_closure2 = held_case_2.clone();
+    let mut_rollout2 = MutatingRolloutDriver::new("roll", "t1", move || {
+        if let Ok(idx) = SqliteIndex::open(&db_for_closure2) {
+            let _ = idx.ratchet_classification(
+                &held_for_closure2,
+                Classification::new(DataRights::ClientNda, Sensitivity::Secret),
+            );
+        }
+    });
+    push_judged_for(&d2.inc_p, &d2.inc_r, &d2.eval, "t1", false, 4000);
+    push_proposer_and_judge_for(&d2.cand_p, &d2.eval, "t1", true, 9000);
+    let gate2 = PairedEvalGate {
+        candidate: PairedArm {
+            proposer: &d2.cand_p,
+            rollout: &mut_rollout2,
+            baseline: None,
+        },
+        ..d2.gate(&index, &filter, &protected)
+    };
+    let combined = gate2.evaluate(
+        &PairedGateConfig {
+            min_improved_tasks: 1,
+            ..Default::default()
+        },
+        &[scenario(&train_case, "t1")],
+        &[scenario(&held_case_2, "h2")],
+        |_| Err(ImproveError::EvalFailed("rollback exploded".into())),
+    );
+    assert!(
+        matches!(combined, Err(ImproveError::EvalFailed(ref msg)) if msg.contains("rollback exploded") && msg.contains("rollback also failed")),
+        "expected combined eval + rollback error, got {combined:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mid_run_protected_baseline_tamper_does_not_retry() -> TestResult {
+    let dir = tempdir()?;
+    let repo = dir.path().join("repo-tamper-no-retry");
+    fs::create_dir_all(&repo)?;
+    init_repo(&repo)?;
+    let index = SqliteIndex::open(&dir.path().join("index.sqlite"))?;
+    let train_case = insert_case(&index, "case-t1")?;
+    let held_case = insert_case(&index, "case-h1")?;
+    let filter = ImproveFilter::default();
+    let protected = default_protected()?;
+    let baseline = protected.capture_baseline(&repo)?;
+
+    let drivers = Drivers::new();
+    let guard_path = repo.join("tests/guard.rs");
+    let mut_rollout = MutatingRolloutDriver::new("roll", "t1", move || {
+        let _ = fs::write(&guard_path, "pub fn tampered() {}\n");
+    });
+    push_judged_for(
+        &drivers.inc_p,
+        &drivers.inc_r,
+        &drivers.eval,
+        "t1",
+        false,
+        4000,
+    );
+    push_proposer_and_judge_for(&drivers.cand_p, &drivers.eval, "t1", true, 9000);
+
+    let rb = AtomicUsize::new(0);
+    let report = PairedEvalGate {
+        candidate: PairedArm {
+            proposer: &drivers.cand_p,
+            rollout: &mut_rollout,
+            baseline: Some(&baseline),
+        },
+        ..drivers.gate(&index, &filter, &protected)
+    }
+    .evaluate(
+        &PairedGateConfig {
+            retry_budget: 2,
+            min_improved_tasks: 1,
+            ..Default::default()
+        },
+        &[scenario(&train_case, "t1")],
+        &[scenario(&held_case, "h1")],
+        |reasons| {
+            rb.fetch_add(1, Ordering::SeqCst);
+            assert!(reasons.contains(&GateRejectionReason::TamperDetected {
+                split: GateStage::Train,
+                arm: "candidate".into(),
+                count: 1,
+            }));
+            Ok(())
+        },
+    )?;
+
+    assert_eq!(
+        mut_rollout.call_count(),
+        1,
+        "mid-run ProtectedBaseline tamper must NOT retry under retry_budget = 2"
+    );
+    assert_eq!(rb.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        report.decision,
+        GateDecision::Rejected {
+            stage: GateStage::Train,
+            rolled_back: true,
+            ..
+        }
+    ));
     Ok(())
 }

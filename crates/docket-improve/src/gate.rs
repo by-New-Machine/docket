@@ -8,6 +8,7 @@ use docket_spec::CaseId;
 use serde::{Deserialize, Serialize};
 
 use crate::scope::verify_proposer_matches_scope;
+use crate::surface::validate_base_ref;
 use crate::{
     EditableSurface, EvalLoop, EvalLoopReport, EvalScope, ImproveError, ImproveFilter, LlmDriver,
     ProtectedBaseline, ProtectedPaths, ScenarioInput, ScenarioOutcome, ScenarioRecord,
@@ -38,7 +39,7 @@ impl Default for PairedGateConfig {
             max_scenarios: 100,
             retry_budget: 1,
             min_mean_gain_bps: 100,
-            min_improved_tasks: 1,
+            min_improved_tasks: 2,
             critical_regression_drop_bps: 2_000,
             max_heldout_mean_drop_bps: 0,
             scope: None,
@@ -46,6 +47,13 @@ impl Default for PairedGateConfig {
     }
 }
 
+/// Repository surface check parameters for [`PairedEvalGate`].
+///
+/// # Security Precondition
+/// When `.git` is writable by the candidate, callers must pass a pre-captured immutable
+/// 40- or 64-character hex commit OID as `base_ref` (and/or protect `.git` in the
+/// candidate's [`ProtectedBaseline`]) so a candidate cannot move a symbolic ref or branch
+/// pointer before attribution runs.
 #[derive(Debug, Clone, Copy)]
 pub struct SurfaceCheck<'a> {
     pub surface: &'a EditableSurface,
@@ -166,6 +174,12 @@ impl fmt::Debug for PairedEvalGate<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairedEvalGate").finish_non_exhaustive()
     }
+}
+
+struct PreflightState<'a> {
+    incumbent_loop: EvalLoop<'a>,
+    candidate_loop: EvalLoop<'a>,
+    canonical_repo_root: Option<PathBuf>,
 }
 
 enum SurfaceCheckOutcome {
@@ -499,12 +513,14 @@ fn reject_report<F>(
     heldout: Option<SplitComparison>,
     scope: Option<EvalScope>,
     surface_attribution: Option<SurfaceAttribution>,
-    on_rollback: F,
+    on_rollback: &mut Option<F>,
 ) -> Result<PairedGateReport, ImproveError>
 where
     F: FnOnce(&[GateRejectionReason]) -> Result<(), ImproveError>,
 {
-    on_rollback(&reasons)?;
+    if let Some(rollback) = on_rollback.take() {
+        rollback(&reasons)?;
+    }
     Ok(PairedGateReport {
         decision: GateDecision::Rejected {
             stage,
@@ -553,7 +569,7 @@ impl<'a> PairedEvalGate<'a> {
         config: &PairedGateConfig,
         train_inputs: &[ScenarioInput],
         heldout_inputs: &[ScenarioInput],
-    ) -> Result<(EvalLoop<'a>, EvalLoop<'a>, Option<PathBuf>), ImproveError> {
+    ) -> Result<PreflightState<'a>, ImproveError> {
         validate_config(config)?;
         if let Some(scope) = config.scope.as_ref() {
             verify_proposer_matches_scope(scope, self.candidate.proposer.identity())?;
@@ -568,6 +584,7 @@ impl<'a> PairedEvalGate<'a> {
         candidate_loop.validate_drivers(config.require_distinct_models)?;
 
         let canonical_repo_root = if let Some(ctx) = self.surface {
+            validate_base_ref(ctx.base_ref).map_err(|e| ImproveError::EvalFailed(e.to_string()))?;
             let root = checked_directory(ctx.repo_root, MissingDirectory::Reject)
                 .map_err(|e| ImproveError::EvalFailed(format!("invalid repo root: {e}")))?;
             if let Some(base) = self.candidate.baseline
@@ -582,25 +599,27 @@ impl<'a> PairedEvalGate<'a> {
             None
         };
 
-        Ok((incumbent_loop, candidate_loop, canonical_repo_root))
+        Ok(PreflightState {
+            incumbent_loop,
+            candidate_loop,
+            canonical_repo_root,
+        })
     }
 
-    pub fn evaluate<F>(
+    fn evaluate_after_preflight<F>(
         &self,
+        state: &PreflightState<'a>,
         config: &PairedGateConfig,
         train_inputs: &[ScenarioInput],
         heldout_inputs: &[ScenarioInput],
-        on_rollback: F,
+        on_rollback: &mut Option<F>,
     ) -> Result<PairedGateReport, ImproveError>
     where
         F: FnOnce(&[GateRejectionReason]) -> Result<(), ImproveError>,
     {
-        let (incumbent_loop, candidate_loop, canonical_repo_root) =
-            self.preflight(config, train_inputs, heldout_inputs)?;
-
         let mut expected_base_oid: Option<String> = None;
         let mut latest_attribution: Option<SurfaceAttribution> = None;
-        if let (Some(ctx), Some(root)) = (self.surface, canonical_repo_root.as_deref()) {
+        if let (Some(ctx), Some(root)) = (self.surface, state.canonical_repo_root.as_deref()) {
             match check_surface_step(ctx, root, self.protected, None)? {
                 SurfaceCheckOutcome::Clean(attr) => {
                     expected_base_oid.clone_from(&attr.base_oid);
@@ -620,8 +639,13 @@ impl<'a> PairedEvalGate<'a> {
             }
         }
 
-        let train_cmp = run_paired_split(&incumbent_loop, &candidate_loop, train_inputs, config)?;
-        if let (Some(ctx), Some(root)) = (self.surface, canonical_repo_root.as_deref()) {
+        let train_cmp = run_paired_split(
+            &state.incumbent_loop,
+            &state.candidate_loop,
+            train_inputs,
+            config,
+        )?;
+        if let (Some(ctx), Some(root)) = (self.surface, state.canonical_repo_root.as_deref()) {
             match check_surface_step(ctx, root, self.protected, expected_base_oid.as_deref())? {
                 SurfaceCheckOutcome::Clean(attr) => latest_attribution = Some(attr),
                 SurfaceCheckOutcome::Violated(reason) => {
@@ -651,9 +675,13 @@ impl<'a> PairedEvalGate<'a> {
             );
         }
 
-        let heldout_cmp =
-            run_paired_split(&incumbent_loop, &candidate_loop, heldout_inputs, config)?;
-        if let (Some(ctx), Some(root)) = (self.surface, canonical_repo_root.as_deref()) {
+        let heldout_cmp = run_paired_split(
+            &state.incumbent_loop,
+            &state.candidate_loop,
+            heldout_inputs,
+            config,
+        )?;
+        if let (Some(ctx), Some(root)) = (self.surface, state.canonical_repo_root.as_deref()) {
             match check_surface_step(ctx, root, self.protected, expected_base_oid.as_deref())? {
                 SurfaceCheckOutcome::Clean(attr) => latest_attribution = Some(attr),
                 SurfaceCheckOutcome::Violated(reason) => {
@@ -690,5 +718,39 @@ impl<'a> PairedEvalGate<'a> {
             scope: config.scope.clone(),
             surface_attribution: latest_attribution,
         })
+    }
+
+    pub fn evaluate<F>(
+        &self,
+        config: &PairedGateConfig,
+        train_inputs: &[ScenarioInput],
+        heldout_inputs: &[ScenarioInput],
+        on_rollback: F,
+    ) -> Result<PairedGateReport, ImproveError>
+    where
+        F: FnOnce(&[GateRejectionReason]) -> Result<(), ImproveError>,
+    {
+        let state = self.preflight(config, train_inputs, heldout_inputs)?;
+
+        let mut on_rollback = Some(on_rollback);
+        match self.evaluate_after_preflight(
+            &state,
+            config,
+            train_inputs,
+            heldout_inputs,
+            &mut on_rollback,
+        ) {
+            Ok(report) => Ok(report),
+            Err(eval_err) => {
+                if let Some(rollback) = on_rollback.take()
+                    && let Err(rb_err) = rollback(&[])
+                {
+                    return Err(ImproveError::EvalFailed(format!(
+                        "{eval_err}; rollback also failed: {rb_err}"
+                    )));
+                }
+                Err(eval_err)
+            }
+        }
     }
 }

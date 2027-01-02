@@ -1,4 +1,7 @@
 mod git;
+mod git_config;
+
+pub(crate) use git::validate_base_ref;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -270,6 +273,13 @@ impl EditableSurface {
         })
     }
 
+    /// Attributes all working-tree, staged, and untracked changes against `base_ref`.
+    ///
+    /// # Security Precondition
+    /// When `.git` is writable by the candidate, callers must pass a pre-captured immutable
+    /// 40- or 64-character hex commit OID as `base_ref` (and/or protect `.git` in a
+    /// [`crate::ProtectedBaseline`]) so a candidate cannot move a symbolic ref or branch
+    /// pointer before attribution runs.
     pub fn attribute_git_diff(
         &self,
         repo_root: &Path,

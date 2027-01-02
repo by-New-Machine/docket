@@ -1,40 +1,105 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use docket_index::directory::{MissingDirectory, checked_directory};
+use docket_spec::join_rel_components;
 
 use crate::ProtectedPaths;
-use crate::protected::{open_regular, valid_path};
+use crate::protected::valid_path;
+use crate::surface::git_config::{inspect_git_metadata, resolve_git_dirs};
 use crate::surface::{
     EditableSurface, MAX_DIFF_PATHS, SurfaceAttribution, SurfaceError, is_forbidden_git_segment,
 };
 
 const MAX_BASE_REF_LEN: usize = 256;
-const MAX_GITDIR_FILE_BYTES: u64 = 4096;
-const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
 const STDOUT_LIMIT: u64 = 16 * 1024 * 1024;
 const STDERR_LIMIT: u64 = 64 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const MAX_TEMP_INDEX_ATTEMPTS: u64 = 64;
 
 #[cfg(windows)]
 const NULL_DEVICE: &str = "NUL";
 #[cfg(not(windows))]
 const NULL_DEVICE: &str = "/dev/null";
 
+static TEMP_INDEX_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Default, Clone, Copy)]
 struct PathPresence {
-    has_add_or_modify: bool,
+    worktree_live: bool,
+    worktree_deleted: bool,
 }
 
-struct GitDirs {
-    git_dir: PathBuf,
-    common_dir: PathBuf,
+struct TempGitIndex {
+    dir: PathBuf,
+    index_path: PathBuf,
 }
 
-fn validate_base_ref(base_ref: &str) -> Result<(), SurfaceError> {
+impl TempGitIndex {
+    fn new() -> Result<Self, SurfaceError> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+
+        for _ in 0..MAX_TEMP_INDEX_ATTEMPTS {
+            let seq = TEMP_INDEX_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("docket-git-idx-{pid}-{nanos}-{seq}"));
+            let builder = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = DirBuilder::new();
+                    builder.mode(0o700);
+                    builder
+                }
+                #[cfg(not(unix))]
+                {
+                    DirBuilder::new()
+                }
+            };
+            match builder.create(&dir) {
+                Ok(()) => {
+                    let index_path = dir.join("index");
+                    return Ok(Self { dir, index_path });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(SurfaceError::GitFailed(format!(
+                        "failed to create private temporary git index directory: {e}"
+                    )));
+                }
+            }
+        }
+        Err(SurfaceError::GitFailed(
+            "exhausted attempts creating private temporary git index directory".into(),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.index_path
+    }
+}
+
+impl Drop for TempGitIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.index_path);
+        let _ = fs::remove_file(self.dir.join("index.lock"));
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+pub(crate) fn validate_base_ref(base_ref: &str) -> Result<(), SurfaceError> {
     if base_ref.is_empty() || base_ref.len() > MAX_BASE_REF_LEN {
         return Err(SurfaceError::InvalidBaseRef(
             "base_ref must be 1..=256 bytes".into(),
@@ -66,338 +131,28 @@ fn validate_base_ref(base_ref: &str) -> Result<(), SurfaceError> {
     Ok(())
 }
 
-fn read_bounded_text(path: &Path, limit: u64) -> Result<String, io::Error> {
-    let file = open_regular(path, limit)?;
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::other("file exceeds size limit"));
-    }
-    String::from_utf8(bytes).map_err(|_| io::Error::other("file is not valid UTF-8"))
-}
-
-fn parse_single_line(text: &str) -> Result<&str, SurfaceError> {
-    let trimmed = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
-    if trimmed.is_empty() || trimmed.contains(['\n', '\r', '\0']) {
-        return Err(SurfaceError::UnsafeGitEntry(
-            "expected a single non-empty line in git pointer file".into(),
+fn sanitize_path_env() -> Result<OsString, SurfaceError> {
+    let raw = std::env::var_os("PATH")
+        .ok_or_else(|| SurfaceError::GitFailed("PATH environment variable is missing".into()))?;
+    let abs_paths: Vec<PathBuf> = std::env::split_paths(&raw)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .collect();
+    if abs_paths.is_empty() {
+        return Err(SurfaceError::GitFailed(
+            "PATH contains no absolute directories".into(),
         ));
     }
-    Ok(trimmed)
+    std::env::join_paths(abs_paths)
+        .map_err(|e| SurfaceError::GitFailed(format!("invalid sanitized PATH: {e}")))
 }
 
-fn resolve_checked_git_path(base_canonical: &Path, raw: &str) -> Result<PathBuf, SurfaceError> {
-    let candidate = Path::new(raw);
-    if candidate.is_absolute() {
-        return checked_directory(candidate, MissingDirectory::Reject)
-            .map_err(|e| SurfaceError::UnsafeGitEntry(format!("invalid git directory path: {e}")));
-    }
-    let mut current = base_canonical.to_path_buf();
-    for comp in candidate.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !current.pop() {
-                    return Err(SurfaceError::UnsafeGitEntry(
-                        "git pointer escapes filesystem root".into(),
-                    ));
-                }
-                current = checked_directory(&current, MissingDirectory::Reject).map_err(|e| {
-                    SurfaceError::UnsafeGitEntry(format!("invalid git directory ancestor: {e}"))
-                })?;
-            }
-            Component::Normal(seg) => {
-                current.push(seg);
-                let meta = fs::symlink_metadata(&current).map_err(|e| {
-                    SurfaceError::UnsafeGitEntry(format!("cannot inspect git directory: {e}"))
-                })?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(SurfaceError::UnsafeGitEntry(
-                        "git directory component is not a real directory".into(),
-                    ));
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(SurfaceError::UnsafeGitEntry(
-                    "unexpected root component in relative git pointer".into(),
-                ));
-            }
-        }
-    }
-    checked_directory(&current, MissingDirectory::Reject)
-        .map_err(|e| SurfaceError::UnsafeGitEntry(format!("invalid git directory: {e}")))
-}
-
-fn resolve_git_dirs(canonical_root: &Path) -> Result<GitDirs, SurfaceError> {
-    let dot_git = canonical_root.join(".git");
-    let meta = fs::symlink_metadata(&dot_git)
-        .map_err(|e| SurfaceError::GitFailed(format!("cannot inspect .git: {e}")))?;
-    if meta.file_type().is_symlink() {
-        return Err(SurfaceError::UnsafeGitEntry(
-            ".git must not be a symlink".into(),
-        ));
-    }
-    if meta.is_dir() {
-        let git_dir = checked_directory(&dot_git, MissingDirectory::Reject)
-            .map_err(|e| SurfaceError::UnsafeGitEntry(format!("invalid .git directory: {e}")))?;
-        return Ok(GitDirs {
-            common_dir: git_dir.clone(),
-            git_dir,
-        });
-    }
-    if !meta.is_file() {
-        return Err(SurfaceError::UnsafeGitEntry(
-            ".git must be a directory or regular file".into(),
-        ));
-    }
-
-    let text = read_bounded_text(&dot_git, MAX_GITDIR_FILE_BYTES)
-        .map_err(|e| SurfaceError::UnsafeGitEntry(format!("cannot read .git file: {e}")))?;
-    let line = parse_single_line(&text)?;
-    let Some(raw_gitdir) = line.strip_prefix("gitdir: ") else {
-        return Err(SurfaceError::UnsafeGitEntry(
-            ".git file must begin with `gitdir: `".into(),
-        ));
-    };
-    if raw_gitdir.is_empty() {
-        return Err(SurfaceError::UnsafeGitEntry(
-            ".git file has empty gitdir".into(),
-        ));
-    }
-    let git_dir = resolve_checked_git_path(canonical_root, raw_gitdir)?;
-
-    let commondir_path = git_dir.join("commondir");
-    let common_dir = match fs::symlink_metadata(&commondir_path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => git_dir.clone(),
-        Err(e) => {
-            return Err(SurfaceError::UnsafeGitEntry(format!(
-                "cannot inspect git commondir: {e}"
-            )));
-        }
-        Ok(common_meta) => {
-            if common_meta.file_type().is_symlink() || !common_meta.is_file() {
-                return Err(SurfaceError::UnsafeGitEntry(
-                    "git commondir must be a regular file".into(),
-                ));
-            }
-            let common_text =
-                read_bounded_text(&commondir_path, MAX_GITDIR_FILE_BYTES).map_err(|e| {
-                    SurfaceError::UnsafeGitEntry(format!("cannot read git commondir: {e}"))
-                })?;
-            let raw_common = parse_single_line(&common_text)?;
-            resolve_checked_git_path(&git_dir, raw_common)?
-        }
-    };
-
-    Ok(GitDirs {
-        git_dir,
-        common_dir,
-    })
-}
-
-fn join_continued_lines(text: &str) -> Vec<String> {
-    let mut joined = Vec::new();
-    let mut current = String::new();
-    let mut continuing = false;
-
-    for raw_line in text.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if !continuing && line.trim_start().starts_with(['#', ';']) {
-            continue;
-        }
-        if continuing {
-            current.push_str(line);
-        } else {
-            current.clear();
-            current.push_str(line);
-        }
-        let trailing_backslashes = current.bytes().rev().take_while(|&b| b == b'\\').count();
-        if trailing_backslashes % 2 == 1 {
-            current.pop();
-            continuing = true;
-        } else {
-            joined.push(std::mem::take(&mut current));
-            continuing = false;
-        }
-    }
-    if continuing {
-        joined.push(current);
-    }
-    joined
-}
-
-fn find_section_close(after_open: &str) -> Option<usize> {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, ch) in after_open.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_quotes {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == ']' {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-fn is_forbidden_config_section(section: &str) -> bool {
-    matches!(section, "filter" | "include" | "includeif" | "diff")
-}
-
-fn is_forbidden_config_key(section: &str, key: &str) -> bool {
-    matches!(
-        key,
-        "worktreeconfig"
-            | "fsmonitor"
-            | "hookspath"
-            | "excludesfile"
-            | "attributesfile"
-            | "clean"
-            | "smudge"
-            | "process"
-            | "textconv"
-            | "command"
-            | "external"
-            | "sshcommand"
-            | "askpass"
-            | "editor"
-            | "pager"
-            | "replaceobjects"
-    ) || (section == "core" && key == "worktree")
-        || (section == "credential" && key == "helper")
-}
-
-fn inspect_git_config_file(path: &Path) -> Result<(), SurfaceError> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(SurfaceError::UnsafeGitConfig(format!(
-                "cannot inspect git config: {e}"
-            )));
-        }
-        Ok(_) => {}
-    }
-    let text = read_bounded_text(path, MAX_GIT_CONFIG_BYTES)
-        .map_err(|e| SurfaceError::UnsafeGitConfig(format!("cannot read git config: {e}")))?;
-    if text.contains('\0') {
-        return Err(SurfaceError::UnsafeGitConfig(
-            "git config contains NUL byte".into(),
-        ));
-    }
-
-    let mut current_section: Option<String> = None;
-    for line in join_continued_lines(&text) {
-        let mut rest = line.trim_start();
-        if rest.is_empty() || rest.starts_with(['#', ';']) {
-            continue;
-        }
-        if let Some(after_open) = rest.strip_prefix('[') {
-            let Some(close_idx) = find_section_close(after_open) else {
-                return Err(SurfaceError::UnsafeGitConfig(
-                    "unterminated section header in git config".into(),
-                ));
-            };
-            let header = &after_open[..close_idx];
-            let sec_end = header
-                .find(|c: char| c.is_ascii_whitespace() || c == '.' || c == '"')
-                .unwrap_or(header.len());
-            let section = header[..sec_end].trim().to_ascii_lowercase();
-            if section.is_empty() {
-                return Err(SurfaceError::UnsafeGitConfig(
-                    "empty section name in git config".into(),
-                ));
-            }
-            if is_forbidden_config_section(&section) {
-                return Err(SurfaceError::UnsafeGitConfig(format!(
-                    "forbidden git config section [{section}]"
-                )));
-            }
-            current_section = Some(section);
-            rest = after_open[close_idx + 1..].trim_start();
-            if rest.is_empty() || rest.starts_with(['#', ';']) {
-                continue;
-            }
-        }
-
-        let Some(section) = current_section.as_deref() else {
-            return Err(SurfaceError::UnsafeGitConfig(
-                "git config key outside section".into(),
-            ));
-        };
-        let key_end = rest.find(['=', '#', ';']).unwrap_or(rest.len());
-        let key = rest[..key_end].trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return Err(SurfaceError::UnsafeGitConfig(
-                "empty key in git config".into(),
-            ));
-        }
-        if is_forbidden_config_key(section, &key) {
-            return Err(SurfaceError::UnsafeGitConfig(format!(
-                "forbidden git config key {section}.{key}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn inspect_info_attributes(dir: &Path) -> Result<(), SurfaceError> {
-    let info_dir = dir.join("info");
-    checked_directory(&info_dir, MissingDirectory::Allow)
-        .map_err(|e| SurfaceError::UnsafeGitConfig(format!("invalid git info directory: {e}")))?;
-    let attr_path = info_dir.join("attributes");
-    match fs::symlink_metadata(&attr_path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(SurfaceError::UnsafeGitConfig(format!(
-                "cannot inspect git info/attributes: {e}"
-            )));
-        }
-        Ok(_) => {}
-    }
-    let text = read_bounded_text(&attr_path, MAX_GIT_CONFIG_BYTES).map_err(|e| {
-        SurfaceError::UnsafeGitConfig(format!("cannot read git info/attributes: {e}"))
-    })?;
-    if text.contains('\0') {
-        return Err(SurfaceError::UnsafeGitConfig(
-            "git info/attributes contains NUL byte".into(),
-        ));
-    }
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            return Err(SurfaceError::UnsafeGitConfig(
-                "non-empty git info/attributes is forbidden".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn inspect_git_metadata(dirs: &GitDirs) -> Result<(), SurfaceError> {
-    inspect_git_config_file(&dirs.git_dir.join("config"))?;
-    inspect_git_config_file(&dirs.git_dir.join("config.worktree"))?;
-    inspect_info_attributes(&dirs.git_dir)?;
-    if dirs.common_dir != dirs.git_dir {
-        inspect_git_config_file(&dirs.common_dir.join("config"))?;
-        inspect_git_config_file(&dirs.common_dir.join("config.worktree"))?;
-        inspect_info_attributes(&dirs.common_dir)?;
-    }
-    Ok(())
-}
-
-fn build_sanitized_git_command(canonical_root: &Path, git_dir: &Path, args: &[&str]) -> Command {
+fn build_sanitized_git_command(
+    canonical_root: &Path,
+    git_dir: &Path,
+    index_file: Option<&Path>,
+    args: &[&str],
+) -> Result<Command, SurfaceError> {
+    let sanitized_path = sanitize_path_env()?;
     let mut cmd = Command::new("git");
     cmd.current_dir(canonical_root);
     for (key, _) in std::env::vars_os() {
@@ -406,12 +161,16 @@ fn build_sanitized_git_command(canonical_root: &Path, git_dir: &Path, args: &[&s
             cmd.env_remove(&key);
         }
     }
-    cmd.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+    cmd.env("PATH", sanitized_path)
+        .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
         .env("GIT_CONFIG_SYSTEM", NULL_DEVICE)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(index_path) = index_file {
+        cmd.env("GIT_INDEX_FILE", index_path);
+    }
 
     let hooks_arg = format!("core.hooksPath={NULL_DEVICE}");
     cmd.arg("--git-dir")
@@ -437,6 +196,16 @@ fn build_sanitized_git_command(canonical_root: &Path, git_dir: &Path, args: &[&s
             "-c",
             "core.ignoreStat=false",
             "-c",
+            "core.checkStat=default",
+            "-c",
+            "core.trustctime=true",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.sparseCheckout=false",
+            "-c",
+            "core.ignoreCase=false",
+            "-c",
             "core.pager=cat",
             "-c",
             "core.quotepath=false",
@@ -449,15 +218,31 @@ fn build_sanitized_git_command(canonical_root: &Path, git_dir: &Path, args: &[&s
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    cmd
+    Ok(cmd)
+}
+
+fn spawn_capped_reader<R: Read + Send + 'static>(
+    pipe: R,
+    limit: u64,
+    cap_exceeded: Arc<AtomicBool>,
+) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        pipe.take(limit + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > limit {
+            cap_exceeded.store(true, Ordering::Release);
+        }
+        Ok(buf)
+    })
 }
 
 fn run_sanitized_git(
     canonical_root: &Path,
     git_dir: &Path,
+    index_file: Option<&Path>,
     args: &[&str],
 ) -> Result<Vec<u8>, SurfaceError> {
-    let mut cmd = build_sanitized_git_command(canonical_root, git_dir, args);
+    let mut cmd = build_sanitized_git_command(canonical_root, git_dir, index_file, args)?;
 
     let mut child = cmd
         .spawn()
@@ -473,56 +258,75 @@ fn run_sanitized_git(
         return Err(SurfaceError::GitFailed("missing git stderr pipe".into()));
     };
 
-    let stderr_handle = thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        stderr_pipe.take(STDERR_LIMIT + 1).read_to_end(&mut buf)?;
-        Ok(buf)
-    });
+    let cap_exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_handle = spawn_capped_reader(stdout_pipe, STDOUT_LIMIT, Arc::clone(&cap_exceeded));
+    let stderr_handle = spawn_capped_reader(stderr_pipe, STDERR_LIMIT, Arc::clone(&cap_exceeded));
 
-    let mut stdout = Vec::new();
-    let stdout_res = stdout_pipe.take(STDOUT_LIMIT + 1).read_to_end(&mut stdout);
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        if cap_exceeded.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(SurfaceError::GitFailed(
+                "git output exceeded size limit".into(),
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(SurfaceError::GitFailed("git subprocess timed out".into()));
+                }
+                thread::sleep(GIT_POLL_INTERVAL);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(SurfaceError::GitFailed(format!(
+                    "failed waiting on git: {e}"
+                )));
+            }
+        }
+    };
 
-    if stdout_res.is_err() || stdout.len() as u64 > STDOUT_LIMIT {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_handle.join();
-        return match stdout_res {
-            Err(e) => Err(SurfaceError::GitFailed(format!(
+    let stdout = match stdout_handle.join() {
+        Ok(Ok(buf)) => buf,
+        Ok(Err(e)) => {
+            return Err(SurfaceError::GitFailed(format!(
                 "failed reading git stdout: {e}"
-            ))),
-            Ok(_) => Err(SurfaceError::GitFailed(
-                "git stdout exceeded 16 MiB cap".into(),
-            )),
-        };
+            )));
+        }
+        Err(_) => return Err(SurfaceError::GitFailed("git stdout reader failed".into())),
+    };
+    if stdout.len() as u64 > STDOUT_LIMIT {
+        return Err(SurfaceError::GitFailed(
+            "git stdout exceeded 16 MiB cap".into(),
+        ));
     }
 
     let stderr = match stderr_handle.join() {
         Ok(Ok(buf)) => buf,
         Ok(Err(e)) => {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(SurfaceError::GitFailed(format!(
                 "failed reading git stderr: {e}"
             )));
         }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SurfaceError::GitFailed("git stderr reader failed".into()));
-        }
+        Err(_) => return Err(SurfaceError::GitFailed("git stderr reader failed".into())),
     };
-
     if stderr.len() as u64 > STDERR_LIMIT {
-        let _ = child.kill();
-        let _ = child.wait();
         return Err(SurfaceError::GitFailed(
             "git stderr exceeded 64 KiB cap".into(),
         ));
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| SurfaceError::GitFailed(format!("failed waiting on git: {e}")))?;
     if !status.success() {
         let msg = String::from_utf8_lossy(&stderr).trim().to_owned();
         return Err(SurfaceError::GitFailed(format!(
@@ -559,25 +363,21 @@ fn check_index_entries(stdout: &[u8]) -> Result<(), SurfaceError> {
     Ok(())
 }
 
-fn insert_collected(
+fn entry_for_path(
     collected: &mut BTreeMap<String, PathPresence>,
     path: String,
-    add_or_modify: bool,
-) -> Result<(), SurfaceError> {
+) -> Result<&mut PathPresence, SurfaceError> {
     if !collected.contains_key(&path) && collected.len() >= MAX_DIFF_PATHS {
         return Err(SurfaceError::InvalidPath(format!(
             "git diff path count exceeds {MAX_DIFF_PATHS}"
         )));
     }
-    let entry = collected.entry(path).or_default();
-    if add_or_modify {
-        entry.has_add_or_modify = true;
-    }
-    Ok(())
+    Ok(collected.entry(path).or_default())
 }
 
 fn parse_raw_diff(
     stdout: &[u8],
+    is_worktree_diff: bool,
     collected: &mut BTreeMap<String, PathPresence>,
 ) -> Result<(), SurfaceError> {
     if stdout.is_empty() {
@@ -622,7 +422,14 @@ fn parse_raw_diff(
         let path = std::str::from_utf8(path_bytes)
             .map_err(|_| SurfaceError::InvalidPath("non-UTF8 path in git diff".into()))?
             .to_owned();
-        insert_collected(collected, path, *status != "D")?;
+        let entry = entry_for_path(collected, path)?;
+        if is_worktree_diff {
+            if *status == "D" {
+                entry.worktree_deleted = true;
+            } else {
+                entry.worktree_live = true;
+            }
+        }
     }
     Ok(())
 }
@@ -647,7 +454,8 @@ fn parse_untracked(
                 "untracked directory or nested git repository `{path}`"
             )));
         }
-        insert_collected(collected, path.to_owned(), true)?;
+        let entry = entry_for_path(collected, path.to_owned())?;
+        entry.worktree_live = true;
     }
     Ok(())
 }
@@ -663,7 +471,7 @@ fn verify_on_disk_entry(
     if rel_path.split('/').any(is_forbidden_git_segment) {
         return Err(SurfaceError::UnsafeGitEntry(rel_path.to_owned()));
     }
-    let full_path = canonical_root.join(rel_path);
+    let full_path = join_rel_components(canonical_root, rel_path);
     let parent = full_path.parent().unwrap_or(canonical_root);
     let resolved_parent = checked_directory(parent, MissingDirectory::Allow).map_err(|e| {
         SurfaceError::UnsafeGitEntry(format!("invalid parent directory for `{rel_path}`: {e}"))
@@ -675,18 +483,12 @@ fn verify_on_disk_entry(
     }
 
     match fs::symlink_metadata(&full_path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if presence.has_add_or_modify {
+        Ok(meta) => {
+            if presence.worktree_deleted && !presence.worktree_live {
                 return Err(SurfaceError::UnsafeGitEntry(format!(
-                    "expected on-disk file for `{rel_path}`"
+                    "deleted path `{rel_path}` unexpectedly exists on disk"
                 )));
             }
-            Ok(())
-        }
-        Err(e) => Err(SurfaceError::UnsafeGitEntry(format!(
-            "cannot inspect `{rel_path}`: {e}"
-        ))),
-        Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(SurfaceError::UnsafeGitEntry(format!(
                     "non-regular file `{rel_path}`"
@@ -703,25 +505,29 @@ fn verify_on_disk_entry(
             }
             Ok(())
         }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if presence.worktree_live {
+                return Err(SurfaceError::UnsafeGitEntry(format!(
+                    "expected on-disk file for `{rel_path}`"
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(SurfaceError::GitFailed(format!(
+            "cannot inspect `{rel_path}`: {err}"
+        ))),
     }
 }
 
-pub(super) fn attribute_git_diff(
-    surface: &EditableSurface,
-    repo_root: &Path,
+fn verify_toplevel_and_resolve_base(
+    canonical_root: &Path,
+    git_dir: &Path,
     base_ref: &str,
-    protected: &ProtectedPaths,
-) -> Result<SurfaceAttribution, SurfaceError> {
-    validate_base_ref(base_ref)?;
-    let canonical_root = checked_directory(repo_root, MissingDirectory::Reject)
-        .map_err(|e| SurfaceError::GitFailed(format!("invalid repo root: {e}")))?;
-    let dirs = resolve_git_dirs(&canonical_root)?;
-    inspect_git_metadata(&dirs)?;
-
-    // 1. Verify git agrees on toplevel.
+) -> Result<String, SurfaceError> {
     let toplevel_bytes = run_sanitized_git(
-        &canonical_root,
-        &dirs.git_dir,
+        canonical_root,
+        git_dir,
+        None,
         &["rev-parse", "--show-toplevel"],
     )?;
     let toplevel_raw = std::str::from_utf8(&toplevel_bytes)
@@ -738,11 +544,11 @@ pub(super) fn attribute_git_diff(
         ));
     }
 
-    // 2. Resolve base_ref to a verified commit OID.
     let commit_spec = format!("{base_ref}^{{commit}}");
     let oid_bytes = run_sanitized_git(
-        &canonical_root,
-        &dirs.git_dir,
+        canonical_root,
+        git_dir,
+        None,
         &["rev-parse", "--verify", "--end-of-options", &commit_spec],
     )?;
     let oid_raw = std::str::from_utf8(&oid_bytes)
@@ -761,37 +567,38 @@ pub(super) fn attribute_git_diff(
             "unexpected base commit OID `{base_oid}`"
         )));
     }
+    Ok(base_oid)
+}
 
-    // 3. Reject assume-unchanged, skip-worktree, or other non-H index entries.
+pub(super) fn attribute_git_diff(
+    surface: &EditableSurface,
+    repo_root: &Path,
+    base_ref: &str,
+    protected: &ProtectedPaths,
+) -> Result<SurfaceAttribution, SurfaceError> {
+    validate_base_ref(base_ref)?;
+    let canonical_root = checked_directory(repo_root, MissingDirectory::Reject)
+        .map_err(|e| SurfaceError::GitFailed(format!("invalid repo root: {e}")))?;
+    let dirs = resolve_git_dirs(&canonical_root)?;
+    inspect_git_metadata(&dirs)?;
+
+    // 1-2. Verify git agrees on toplevel and resolve base_ref to a verified commit OID.
+    let base_oid = verify_toplevel_and_resolve_base(&canonical_root, &dirs.git_dir, base_ref)?;
+
+    // 3. Inspect real index for assume-unchanged/skip-worktree flags and staged edits.
     let index_bytes = run_sanitized_git(
         &canonical_root,
         &dirs.git_dir,
+        None,
         &["ls-files", "-v", "--full-name", "-z"],
     )?;
     check_index_entries(&index_bytes)?;
 
-    // 4. Collect worktree and staged diffs against base_oid.
     let mut collected = BTreeMap::new();
-    let diff_bytes = run_sanitized_git(
-        &canonical_root,
-        &dirs.git_dir,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--ignore-submodules=none",
-            "--raw",
-            "-z",
-            &base_oid,
-            "--",
-        ],
-    )?;
-    parse_raw_diff(&diff_bytes, &mut collected)?;
-
     let cached_bytes = run_sanitized_git(
         &canonical_root,
         &dirs.git_dir,
+        None,
         &[
             "diff",
             "--cached",
@@ -805,12 +612,41 @@ pub(super) fn attribute_git_diff(
             "--",
         ],
     )?;
-    parse_raw_diff(&cached_bytes, &mut collected)?;
+    parse_raw_diff(&cached_bytes, false, &mut collected)?;
 
-    // 5. Collect all untracked files (including ignored/excluded ones).
+    // 4. Populate a clean private temporary index from base_oid to defeat stat-cache
+    //    and untracked-cache poisoning without mutating the repository's real index.
+    let temp_index = TempGitIndex::new()?;
+    run_sanitized_git(
+        &canonical_root,
+        &dirs.git_dir,
+        Some(temp_index.path()),
+        &["read-tree", &base_oid],
+    )?;
+
+    let diff_bytes = run_sanitized_git(
+        &canonical_root,
+        &dirs.git_dir,
+        Some(temp_index.path()),
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--raw",
+            "-z",
+            &base_oid,
+            "--",
+        ],
+    )?;
+    parse_raw_diff(&diff_bytes, true, &mut collected)?;
+
+    // 5. Collect all untracked files (including ignored/excluded ones) against the clean index.
     let untracked_bytes = run_sanitized_git(
         &canonical_root,
         &dirs.git_dir,
+        Some(temp_index.path()),
         &["ls-files", "--others", "--full-name", "-z"],
     )?;
     parse_untracked(&untracked_bytes, &mut collected)?;

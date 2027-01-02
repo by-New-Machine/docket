@@ -164,7 +164,7 @@ fn proposal_id(tag: &str, cards: &[CaseCard], scope: Option<&EvalScope>) -> Stri
         hash.update(card.case_id.as_str().as_bytes());
     }
     if let Some(scope) = scope {
-        hash.update(b"\0scope\0");
+        hash.update(b"\0\0scope\0");
         hash.update(scope.model_id().as_bytes());
         hash.update(b"\0");
         hash.update(scope.domain().as_bytes());
