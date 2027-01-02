@@ -28,16 +28,20 @@ fn scale_constants_allow_64_gib_raw_while_keeping_128_mib_single_object() {
 
 fn assert_private_spool(spool: &SpoolArtifact) -> TestResult {
     let spool_dir = spool.dir_path();
-    assert!(spool_dir.is_dir());
+    let dir_meta = fs::metadata(spool_dir)?;
+    assert!(dir_meta.is_dir());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(spool_dir)?.permissions().mode() & 0o777, 0o700);
-        for idx in 0..spool.len() {
-            assert_eq!(
-                fs::metadata(spool.chunk_path(idx))?.permissions().mode() & 0o777,
-                0o600
-            );
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+    }
+    for idx in 0..spool.len() {
+        let chunk_meta = fs::metadata(spool.chunk_path(idx))?;
+        assert!(chunk_meta.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(chunk_meta.permissions().mode() & 0o777, 0o600);
         }
     }
     Ok(())
