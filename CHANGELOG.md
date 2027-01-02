@@ -4,6 +4,8 @@ All notable changes to Docket (formerly TraceVault) are documented here followin
 
 ## [Unreleased]
 
+## [0.4.2] - 2027-01-03
+
 ### Added
 
 - **Single-node scale hardening across the full stack ([ADR-0006](docs/adr/0006-single-node-scale-hardening.md)):**
